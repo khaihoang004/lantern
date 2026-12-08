@@ -74,7 +74,7 @@ async function savePolicy() {
     allow_gamepad: !viewOnly && currentPerm("gamepad"),
     allow_clipboard: currentPerm("clipboard"),
     block_public_relay: Boolean(noRelayCheckbox?.checked),
-    coord_url: ($("host-coord")?.value || $("code-coord")?.value || "http://127.0.0.1:4180").trim(),
+    coord_url: ($("host-coord")?.value || $("code-coord")?.value || "https://lantern-coord-edge.khaihoang004.workers.dev").trim(),
     custom_relay: ($("custom-relay")?.value || "").trim(),
     update_url: ($("update-manifest-url")?.value || "").trim(),
     update_pubkey_hex: lastState?.policy?.update_pubkey_hex || "",

@@ -36,8 +36,10 @@ const STYLES_CSS: &str = include_str!("../ui/styles.css");
 const WATCH_HTML: &str = include_str!("../ui/watch.html");
 const WATCH_JS: &str = include_str!("../ui/watch.js");
 
+pub const DEFAULT_COORD_URL: &str = "https://lantern-coord-edge.khaihoang004.workers.dev";
+
 pub fn default_coord_url() -> String {
-    std::env::var("LANTERN_COORD_URL").unwrap_or_else(|_| "http://127.0.0.1:4180".to_string())
+    std::env::var("LANTERN_COORD_URL").unwrap_or_else(|_| DEFAULT_COORD_URL.to_string())
 }
 
 pub fn unix_ms_now() -> u64 {

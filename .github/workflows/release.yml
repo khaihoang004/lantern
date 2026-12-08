@@ -42,12 +42,26 @@ jobs:
             libsdl2-dev libpipewire-0.3-dev libdbus-1-dev libpulse-dev \
             libegl1-dev libgles2-mesa-dev libgl1-mesa-dev libgbm-dev libdrm-dev
 
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: brew install pkg-config openssl@3 ffmpeg sdl2 opus
+
       - name: Fetch Moonlight C protocol sources
+        if: runner.os != 'Windows'
         shell: bash
         run: sh scripts/fetch-engines.sh client
 
-      - name: Build release binaries
+      - name: Build Linux full workspace
+        if: runner.os == 'Linux'
         run: cargo build --release --workspace
+
+      - name: Build macOS receiver and coordinator
+        if: runner.os == 'macOS'
+        run: cargo build --release -p lantern-client -p lantern-cli -p lantern-coord
+
+      - name: Build Windows coordinator
+        if: runner.os == 'Windows'
+        run: cargo build --release -p lantern-coord
 
       - name: Package platform archive
         shell: bash
@@ -55,8 +69,11 @@ jobs:
           mkdir -p dist
           VERSION="${GITHUB_REF_NAME#v}"
           ARCHIVE="lantern-stream-${VERSION}-${{ matrix.target }}.tar.gz"
-          cp "target/release/lantern-app${{ matrix.bin_ext }}" dist/
-          cp "target/release/lantern-coord${{ matrix.bin_ext }}" dist/
+          for b in lantern-app lantern-host lantern lantern-coord; do
+            if [ -f "target/release/${b}${{ matrix.bin_ext }}" ]; then
+              cp "target/release/${b}${{ matrix.bin_ext }}" dist/
+            fi
+          done
           cp packaging/linux/lantern-stream.desktop dist/ || true
           tar -czf "dist/${ARCHIVE}" -C dist .
 
