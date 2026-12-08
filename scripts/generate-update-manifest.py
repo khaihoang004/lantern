@@ -45,6 +45,17 @@ def infer_platform_key(filename: str) -> str | None:
     return None
 
 
+def asset_priority(filename: str) -> int:
+    lower = filename.lower()
+    if lower.endswith(("-setup.exe", ".exe", ".msi")):
+        return 3
+    if lower.endswith((".appimage", ".dmg", ".deb")):
+        return 2
+    if lower.endswith((".tar.gz", ".zip")):
+        return 1
+    return 0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--version", required=True)
@@ -55,6 +66,7 @@ def main() -> None:
 
     priv_pem = os.environ.get("LANTERN_ED25519_PRIVKEY_PEM", "")
     platforms = {}
+    best_priority: dict[str, int] = {}
     for name in sorted(os.listdir(args.artifacts_dir)):
         if name == "latest.json" or name.endswith((".sha256", ".sig")):
             continue
@@ -63,6 +75,9 @@ def main() -> None:
             continue
         plat = infer_platform_key(name)
         if not plat:
+            continue
+        prio = asset_priority(name)
+        if prio <= best_priority.get(plat, -1):
             continue
         digest = sha256_file(full_path)
         url = f"https://github.com/{args.repo}/releases/download/v{args.version}/{name}"
@@ -73,10 +88,11 @@ def main() -> None:
             "sha256": digest,
             "signature": sig_hex,
         }
+        best_priority[plat] = prio
 
     manifest = {
         "version": args.version,
-        "notes": f"Lantern Stream v{args.version} (Dual-Mode LAN/WAN, P2P + Relay)",
+        "notes": f"Lantern Stream v{args.version} (Windows 1-Click Installer, Dual-Mode LAN/WAN, P2P + Relay)",
         "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "platforms": platforms,
     }

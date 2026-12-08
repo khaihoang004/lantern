@@ -17,8 +17,13 @@ jobs:
 
       - name: Install Linux media dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete || true
+          APT_OPTS="-o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=2"
+          if ! sudo apt-get $APT_OPTS update; then
+            sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list 2>/dev/null || true
+            sudo apt-get $APT_OPTS update
+          fi
+          sudo DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS install -y \
             build-essential pkg-config libssl-dev \
             libavcodec-dev libavutil-dev libswscale-dev libopus-dev \
             libsdl2-dev libpipewire-0.3-dev libdbus-1-dev libpulse-dev \
@@ -110,11 +115,40 @@ jobs:
           EOF
           (cd dist && zip -9 -r "../${ARCHIVE}" .)
 
+      - name: Build Windows Setup Installer (.exe)
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          $iscc = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install -y innosetup
+            $iscc = @(
+              'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+              'C:\Program Files\Inno Setup 6\ISCC.exe'
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            Write-Output "::error::ISCC.exe (Inno Setup 6) not found"
+            exit 1
+          }
+          & $iscc "/DMyAppVersion=$version" "packaging\windows\lantern-stream.iss"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Output "::error::ISCC.exe failed with exit code $LASTEXITCODE"
+            exit $LASTEXITCODE
+          }
+          Copy-Item "release-out\Lantern-Stream-$version-windows-x86_64-setup.exe" . -Force
+          Get-Item "Lantern-Stream-$version-windows-x86_64-setup.exe"
+
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: dist-windows-x86_64
-          path: "lantern-stream-*-windows-x86_64.zip"
+          path: |
+            lantern-stream-*-windows-x86_64.zip
+            Lantern-Stream-*-windows-x86_64-setup.exe
 
   publish:
     needs: [build-linux, build-windows]
