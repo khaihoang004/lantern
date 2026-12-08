@@ -18,6 +18,9 @@ fn main() {
         ml_root.display()
     );
 
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+
     let openssl = pkg_config::Config::new()
         .atleast_version("1.1")
         .probe("libcrypto")
@@ -27,12 +30,15 @@ fn main() {
     let swscale = pkg_config::probe_library("libswscale").expect("libswscale-dev required");
     let sdl2 = pkg_config::probe_library("sdl2").expect("libsdl2-dev required");
     let opus = pkg_config::probe_library("opus").expect("libopus-dev required");
-    #[cfg(target_os = "linux")]
-    let (egl, gl, drm) = (
-        pkg_config::probe_library("egl").expect("libegl-dev required"),
-        pkg_config::probe_library("gl").expect("libgl-dev required"),
-        pkg_config::probe_library("libdrm").expect("libdrm-dev required"),
-    );
+    let (egl, gl, drm) = if target_os == "linux" {
+        (
+            Some(pkg_config::probe_library("egl").expect("libegl-dev required")),
+            Some(pkg_config::probe_library("gl").expect("libgl-dev required")),
+            Some(pkg_config::probe_library("libdrm").expect("libdrm-dev required")),
+        )
+    } else {
+        (None, None, None)
+    };
 
     // 1. Compile moonlight-common-c + enet + nanors
     let mut ml_build = cc::Build::new();
@@ -48,8 +54,7 @@ fn main() {
         .define("NDEBUG", None)
         .define("HAS_SOCKLEN_T", "1");
 
-    #[cfg(unix)]
-    {
+    if target_os != "windows" {
         ml_build
             .define("HAS_FCNTL", "1")
             .define("HAS_IOCTL", "1")
@@ -59,10 +64,16 @@ fn main() {
             .define("HAS_INET_PTON", "1")
             .define("HAS_INET_NTOP", "1")
             .define("HAS_MSGHDR_FLAGS", "1");
+    } else {
+        ml_build
+            .define("WIN32_LEAN_AND_MEAN", None)
+            .define("HAS_GETNAMEINFO", "1")
+            .define("HAS_GETADDRINFO", "1")
+            .define("HAS_INET_PTON", "1")
+            .define("HAS_INET_NTOP", "1");
     }
 
-    #[cfg(target_os = "linux")]
-    {
+    if target_os == "linux" {
         ml_build.define("_GNU_SOURCE", None);
     }
 
@@ -106,24 +117,29 @@ fn main() {
         .includes(&swscale.include_paths)
         .includes(&sdl2.include_paths)
         .includes(&opus.include_paths);
-    #[cfg(target_os = "linux")]
-    media_build
-        .includes(&egl.include_paths)
-        .includes(&gl.include_paths)
-        .includes(&drm.include_paths);
+    if let (Some(e), Some(g), Some(d)) = (&egl, &gl, &drm) {
+        media_build
+            .includes(&e.include_paths)
+            .includes(&g.include_paths)
+            .includes(&d.include_paths);
+    }
     media_build.file(manifest_dir.join("csrc").join("lantern_media.c"));
     media_build.compile("lantern_media");
 
-    #[cfg(target_os = "linux")]
-    println!("cargo:rustc-link-lib=dl");
-    #[cfg(target_os = "windows")]
-    {
+    if target_os == "linux" {
+        println!("cargo:rustc-link-lib=dl");
+    }
+    if target_os == "windows" {
         println!("cargo:rustc-link-lib=opengl32");
         println!("cargo:rustc-link-lib=ws2_32");
         println!("cargo:rustc-link-lib=winmm");
+        println!("cargo:rustc-link-lib=gdi32");
+        println!("cargo:rustc-link-lib=user32");
+        if target_env == "gnu" {
+            println!("cargo:rustc-link-lib=pthread");
+        }
     }
-    #[cfg(target_os = "macos")]
-    {
+    if target_os == "macos" {
         println!("cargo:rustc-link-lib=framework=OpenGL");
         println!("cargo:rustc-link-lib=framework=VideoToolbox");
         println!("cargo:rustc-link-lib=framework=CoreFoundation");

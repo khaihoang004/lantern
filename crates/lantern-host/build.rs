@@ -18,6 +18,9 @@ fn main() {
         ml_root.display()
     );
 
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+
     let openssl = pkg_config::Config::new()
         .atleast_version("1.1")
         .probe("libcrypto")
@@ -26,16 +29,19 @@ fn main() {
     let avutil = pkg_config::probe_library("libavutil").expect("libavutil-dev required");
     let swscale = pkg_config::probe_library("libswscale").expect("libswscale-dev required");
     let opus = pkg_config::probe_library("opus").expect("libopus-dev required");
-    #[cfg(target_os = "linux")]
-    let (pipewire, dbus, pulse, egl, gles, gbm, drm) = (
-        pkg_config::probe_library("libpipewire-0.3").expect("libpipewire-0.3-dev required"),
-        pkg_config::probe_library("dbus-1").expect("libdbus-1-dev required"),
-        pkg_config::probe_library("libpulse-simple").expect("libpulse-dev required"),
-        pkg_config::probe_library("egl").expect("libegl-dev required"),
-        pkg_config::probe_library("glesv2").expect("libgles2-mesa-dev required"),
-        pkg_config::probe_library("gbm").expect("libgbm-dev required"),
-        pkg_config::probe_library("libdrm").expect("libdrm-dev required"),
-    );
+    let (pipewire, dbus, pulse, egl, gles, gbm, drm) = if target_os == "linux" {
+        (
+            Some(pkg_config::probe_library("libpipewire-0.3").expect("libpipewire-0.3-dev required")),
+            Some(pkg_config::probe_library("dbus-1").expect("libdbus-1-dev required")),
+            Some(pkg_config::probe_library("libpulse-simple").expect("libpulse-dev required")),
+            Some(pkg_config::probe_library("egl").expect("libegl-dev required")),
+            Some(pkg_config::probe_library("glesv2").expect("libgles2-mesa-dev required")),
+            Some(pkg_config::probe_library("gbm").expect("libgbm-dev required")),
+            Some(pkg_config::probe_library("libdrm").expect("libdrm-dev required")),
+        )
+    } else {
+        (None, None, None, None, None, None, None)
+    };
 
     // 1. Compile RTSP parser, ENet, and nanors FEC from upstream moonlight-common-c
     let mut proto_build = cc::Build::new();
@@ -49,16 +55,24 @@ fn main() {
         .include(ml_root.join("nanors").join("deps").join("obl"))
         .define("NDEBUG", None)
         .define("HAS_SOCKLEN_T", "1");
-    #[cfg(unix)]
-    proto_build
-        .define("HAS_FCNTL", "1")
-        .define("HAS_IOCTL", "1")
-        .define("HAS_POLL", "1")
-        .define("HAS_GETNAMEINFO", "1")
-        .define("HAS_GETADDRINFO", "1")
-        .define("HAS_INET_PTON", "1")
-        .define("HAS_INET_NTOP", "1")
-        .define("HAS_MSGHDR_FLAGS", "1");
+    if target_os != "windows" {
+        proto_build
+            .define("HAS_FCNTL", "1")
+            .define("HAS_IOCTL", "1")
+            .define("HAS_POLL", "1")
+            .define("HAS_GETNAMEINFO", "1")
+            .define("HAS_GETADDRINFO", "1")
+            .define("HAS_INET_PTON", "1")
+            .define("HAS_INET_NTOP", "1")
+            .define("HAS_MSGHDR_FLAGS", "1");
+    } else {
+        proto_build
+            .define("WIN32_LEAN_AND_MEAN", None)
+            .define("HAS_GETNAMEINFO", "1")
+            .define("HAS_GETADDRINFO", "1")
+            .define("HAS_INET_PTON", "1")
+            .define("HAS_INET_NTOP", "1");
+    }
 
     proto_build.file(ml_root.join("src").join("RtspParser.c"));
     for name in [
@@ -79,7 +93,7 @@ fn main() {
     proto_build.file(ml_root.join("nanors").join("deps").join("obl").join("oblas_lite.c"));
     proto_build.compile("lantern_host_proto");
 
-    // 2. Compile Lantern Host media + PipeWire/NVENC/ENet/FEC engine
+    // 2. Compile Lantern Host media engine (Linux PipeWire/NVENC/VAAPI or Windows DXGI/GDI)
     let mut host_build = cc::Build::new();
     host_build
         .std("gnu11")
@@ -95,38 +109,50 @@ fn main() {
         .includes(&avutil.include_paths)
         .includes(&swscale.include_paths)
         .includes(&opus.include_paths);
-    #[cfg(target_os = "linux")]
-    host_build
-        .includes(&pipewire.include_paths)
-        .includes(&dbus.include_paths)
-        .includes(&pulse.include_paths)
-        .includes(&egl.include_paths)
-        .includes(&gles.include_paths)
-        .includes(&gbm.include_paths)
-        .includes(&drm.include_paths);
-    host_build.file(manifest_dir.join("csrc").join("lantern_host_media.c"));
+    if target_os == "linux" {
+        if let (Some(pw), Some(db), Some(pa), Some(eg), Some(gl), Some(gb), Some(dr)) =
+            (&pipewire, &dbus, &pulse, &egl, &gles, &gbm, &drm)
+        {
+            host_build
+                .includes(&pw.include_paths)
+                .includes(&db.include_paths)
+                .includes(&pa.include_paths)
+                .includes(&eg.include_paths)
+                .includes(&gl.include_paths)
+                .includes(&gb.include_paths)
+                .includes(&dr.include_paths);
+        }
+        host_build.file(manifest_dir.join("csrc").join("lantern_host_media.c"));
+    } else if target_os == "windows" {
+        host_build.define("LANTERN_HAS_WIN_DXGI", "1");
+        host_build.file(manifest_dir.join("csrc").join("lantern_host_media_win.c"));
+    } else {
+        host_build.file(manifest_dir.join("csrc").join("lantern_host_media.c"));
+    }
     host_build.compile("lantern_host_media");
 
-    #[cfg(unix)]
-    {
+    if target_os != "windows" {
         println!("cargo:rustc-link-lib=m");
         println!("cargo:rustc-link-lib=pthread");
     }
-    #[cfg(target_os = "linux")]
-    println!("cargo:rustc-link-lib=dl");
-    #[cfg(target_os = "windows")]
-    {
-        host_build.define("LANTERN_HAS_WIN_DXGI", "1");
+    if target_os == "linux" {
+        println!("cargo:rustc-link-lib=dl");
+    }
+    if target_os == "windows" {
         println!("cargo:rustc-link-lib=d3d11");
         println!("cargo:rustc-link-lib=dxgi");
+        println!("cargo:rustc-link-lib=gdi32");
         println!("cargo:rustc-link-lib=user32");
         println!("cargo:rustc-link-lib=dwmapi");
+        println!("cargo:rustc-link-lib=ole32");
+        println!("cargo:rustc-link-lib=uuid");
         println!("cargo:rustc-link-lib=ws2_32");
         println!("cargo:rustc-link-lib=winmm");
+        if target_env == "gnu" {
+            println!("cargo:rustc-link-lib=pthread");
+        }
     }
-    #[cfg(target_os = "macos")]
-    {
-        host_build.define("LANTERN_HAS_MACOS_SCK", "1");
+    if target_os == "macos" {
         println!("cargo:rustc-link-lib=framework=CoreGraphics");
         println!("cargo:rustc-link-lib=framework=VideoToolbox");
         println!("cargo:rustc-link-lib=framework=CoreMedia");
@@ -137,4 +163,5 @@ fn main() {
     println!("cargo:rerun-if-changed=../../csrc/lantern_cuda_dl.h");
     println!("cargo:rerun-if-changed=csrc/lantern_host_media.h");
     println!("cargo:rerun-if-changed=csrc/lantern_host_media.c");
+    println!("cargo:rerun-if-changed=csrc/lantern_host_media_win.c");
 }

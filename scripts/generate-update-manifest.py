@@ -56,12 +56,14 @@ def main() -> None:
     priv_pem = os.environ.get("LANTERN_ED25519_PRIVKEY_PEM", "")
     platforms = {}
     for name in sorted(os.listdir(args.artifacts_dir)):
-        if name == "latest.json":
+        if name == "latest.json" or name.endswith((".sha256", ".sig")):
+            continue
+        full_path = os.path.join(args.artifacts_dir, name)
+        if not os.path.isfile(full_path):
             continue
         plat = infer_platform_key(name)
         if not plat:
             continue
-        full_path = os.path.join(args.artifacts_dir, name)
         digest = sha256_file(full_path)
         url = f"https://github.com/{args.repo}/releases/download/v{args.version}/{name}"
         canonical = f"{args.version}\n{url}\n{digest}".encode("utf-8")

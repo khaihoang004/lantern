@@ -545,8 +545,13 @@ pub fn probe_wan_qos_bench(frames: u32) -> Result<(u32, u32, u32, u32, u32, u32)
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn encodes_1080p_bgr0_directly_with_hevc_nvenc() {
+        if !std::path::Path::new("/dev/nvidia0").exists() {
+            println!("Skipping NVENC BGR0 test: /dev/nvidia0 not present");
+            return;
+        }
         let (enc_us, bytes) = probe_nvenc_bgr0(1920, 1080, true).expect("BGR0 HEVC NVENC 1080p failed");
         println!("HEVC NVENC BGR0 1080p: last_encode={} us, total_bytes={}", enc_us, bytes);
         assert!(bytes > 1024, "Expected non-empty HEVC bitstream, got {bytes} bytes");
@@ -560,8 +565,13 @@ mod tests {
         assert!(bytes_1440 > 1024);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn encodes_1080p_and_1440p_cuda_hwframes_with_hevc_nvenc() {
+        if !std::path::Path::new("/dev/nvidia0").exists() {
+            println!("Skipping CUDA HWFrames NVENC test: /dev/nvidia0 not present");
+            return;
+        }
         let (enc_1080, b_1080) =
             probe_cuda_hwframes(1920, 1080, true).expect("CUDA HWFrames HEVC NVENC 1080p failed");
         println!(
@@ -626,6 +636,7 @@ mod tests {
         assert!(fd_delta <= 0, "detected FD leak: fd_delta={fd_delta}");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn benchmarks_fec_1pass_sendmmsg_vs_legacy_sendto() {
         let (lp50, lp99, lms, fp50, fp99, fms) =
@@ -637,8 +648,13 @@ mod tests {
         assert!(fp50 <= lp50 && fms <= lms);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn benchmarks_cuda_cutexobject_vs_dev_bgr_copy() {
+        if !std::path::Path::new("/dev/nvidia0").exists() {
+            println!("Skipping CUDA CUtexObject bench: /dev/nvidia0 not present");
+            return;
+        }
         let (copy_us, tex_us, mismatch) =
             probe_cuda_tex_bench(1920, 1080).expect("CUDA CUtexObject bench failed");
         println!(
@@ -648,8 +664,13 @@ mod tests {
         assert_eq!(mismatch, 0, "CUtexObject Y-plane diverged by {mismatch} pixels");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn benchmarks_wan_pacer_abr_fec_vs_unpaced_burst() {
+        if !std::path::Path::new("/dev/nvidia0").exists() {
+            println!("Skipping WAN QoS NVENC bench: /dev/nvidia0 not present");
+            return;
+        }
         let frames = 120u32;
         let (abr_hi, abr_lo, unp_ap_drops, unp_dec, wan_ap_drops, wan_dec) =
             probe_wan_qos_bench(frames).expect("WAN QoS bench failed");
@@ -724,5 +745,27 @@ mod tests {
         );
         assert_eq!(rc, 0);
         assert_eq!(hdr10_enc, 1);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_host_synthetic_web_stream_and_clipboard() {
+        let svc = LanternHostService::start(HostOptions {
+            synthetic: true,
+            base_port: 55989,
+            advertise_mdns: false,
+            ..Default::default()
+        })
+        .expect("Windows host start failed");
+        assert!(svc.telemetry().server_running);
+        svc.set_clipboard("Lantern Win Host Test");
+        let (clip, seq) = svc.get_clipboard();
+        assert_eq!(clip, "Lantern Win Host Test");
+        assert!(seq >= 1);
+        svc.start_web_stream(1280, 720, 60, 8000, 0)
+            .expect("Windows synthetic web stream failed");
+        std::thread::sleep(Duration::from_millis(250));
+        let telem = svc.telemetry();
+        assert!(telem.sent_frames > 0, "Expected synthetic frames emitted on Windows");
     }
 }

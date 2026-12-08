@@ -21,12 +21,32 @@ fn spawn_desktop_window(url: &str) {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(250));
         let app_arg = format!("--app={url}");
-        for browser in ["google-chrome", "chromium", "chromium-browser", "microsoft-edge"] {
-            if std::process::Command::new(browser).arg(&app_arg).spawn().is_ok() {
-                return;
+        #[cfg(target_os = "windows")]
+        {
+            for browser in [
+                "msedge",
+                "chrome",
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            ] {
+                if std::process::Command::new(browser).arg(&app_arg).spawn().is_ok() {
+                    return;
+                }
             }
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", &url])
+                .spawn();
+            return;
         }
-        let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+        #[cfg(not(target_os = "windows"))]
+        {
+            for browser in ["google-chrome", "chromium", "chromium-browser", "microsoft-edge"] {
+                if std::process::Command::new(browser).arg(&app_arg).spawn().is_ok() {
+                    return;
+                }
+            }
+            let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+        }
     });
 }
 

@@ -1,0 +1,69 @@
+name: CI (Windows + Linux)
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux media dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config libssl-dev \
+            libavcodec-dev libavutil-dev libswscale-dev libopus-dev \
+            libsdl2-dev libpipewire-0.3-dev libdbus-1-dev libpulse-dev \
+            libegl1-dev libgles2-mesa-dev libgl1-mesa-dev libgbm-dev libdrm-dev
+
+      - name: Fetch Moonlight C protocol sources
+        run: sh scripts/fetch-engines.sh client
+
+      - name: Build Linux workspace
+        run: cargo build --release --workspace
+
+      - name: Run Linux tests
+        run: |
+          cargo test --release -p lantern-protocol -p lantern-net -p lantern-coord -p lantern-client -p lantern-host
+          cargo test --release -p lantern-app --lib --test e2e_coord --test e2e_web
+
+  windows-x86_64:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-rust
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-openssl
+            mingw-w64-x86_64-ffmpeg
+            mingw-w64-x86_64-SDL2
+            mingw-w64-x86_64-opus
+            zip
+
+      - name: Fetch Moonlight C protocol sources
+        run: sh scripts/fetch-engines.sh client
+
+      - name: Build Windows full workspace
+        env:
+          OPENSSL_NO_VENDOR: "1"
+        run: cargo build --release --workspace
+
+      - name: Run Windows tests
+        env:
+          OPENSSL_NO_VENDOR: "1"
+        run: |
+          cargo test --release -p lantern-protocol -p lantern-net -p lantern-coord -p lantern-client -p lantern-host
+          cargo test --release -p lantern-app --lib --test e2e_coord --test e2e_web
