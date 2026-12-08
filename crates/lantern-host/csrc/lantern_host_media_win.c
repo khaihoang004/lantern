@@ -844,9 +844,13 @@ static void* video_worker_fn(void* arg) {
     int kbps = g_host.bitrate_kbps;
     bool want_hevc = (g_host.video_format == 1);
 
-    const char* hevc_names[] = {"hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_mf", "libx265", NULL};
-    const char* h264_names[] = {"h264_nvenc", "h264_amf", "h264_qsv", "h264_mf", "libx264", NULL};
-    const char** list = want_hevc ? hevc_names : h264_names;
+    const char* hevc_names[] = {"hevc_nvenc", "hevc_amf", "hevc_qsv", "libx265", "hevc_mf", NULL};
+    const char* h264_names[] = {"h264_nvenc", "h264_amf", "h264_qsv", "libx264", "h264_mf", NULL};
+    const char* synth_hevc_names[] = {"libx265", "hevc_mf", NULL};
+    const char* synth_h264_names[] = {"libx264", "h264_mf", NULL};
+    const char** list = g_host.cfg.synthetic
+        ? (want_hevc ? synth_hevc_names : synth_h264_names)
+        : (want_hevc ? hevc_names : h264_names);
 
     const AVCodec* codec = NULL;
     bool is_hw = false;
@@ -861,6 +865,9 @@ static void* video_worker_fn(void* arg) {
         probe->framerate = (AVRational){fps, 1};
         probe->pix_fmt = AV_PIX_FMT_YUV420P;
         probe->bit_rate = (int64_t)kbps * 1000LL;
+        probe->rc_max_rate = probe->bit_rate;
+        probe->rc_buffer_size = (int)(probe->bit_rate / fps) * 3;
+        probe->gop_size = fps * 2;
         probe->max_b_frames = 0;
         probe->flags |= AV_CODEC_FLAG_LOW_DELAY;
         if (strstr(list[i], "nvenc")) {

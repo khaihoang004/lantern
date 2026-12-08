@@ -544,6 +544,9 @@ pub fn probe_wan_qos_bench(frames: u32) -> Result<(u32, u32, u32, u32, u32, u32)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static HOST_TEST_MUTEX: Mutex<()> = Mutex::new(());
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -691,6 +694,7 @@ mod tests {
 
     #[test]
     fn binds_dual_stack_ipv6_loopback_host() {
+        let _guard = HOST_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = HostOptions {
             bind_ip: IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
             base_port: 53989,
@@ -706,6 +710,7 @@ mod tests {
 
     #[test]
     fn verifies_c1_portal_surround_multimon_kms_clipboard() {
+        let _guard = HOST_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let (mut s51, mut s71, mut mm, mut clip, mut portal_rd, mut kms_cnt) = (0, 0, 0, 0, 0, 0);
         let rc = unsafe {
             lantern_host_test_c1_features(
@@ -750,6 +755,7 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_host_synthetic_web_stream_and_clipboard() {
+        let _guard = HOST_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let svc = LanternHostService::start(HostOptions {
             synthetic: true,
             base_port: 55989,
@@ -764,8 +770,17 @@ mod tests {
         assert!(seq >= 1);
         svc.start_web_stream(1280, 720, 60, 8000, 0)
             .expect("Windows synthetic web stream failed");
-        std::thread::sleep(Duration::from_millis(250));
-        let telem = svc.telemetry();
-        assert!(telem.sent_frames > 0, "Expected synthetic frames emitted on Windows");
+        let mut telem = svc.telemetry();
+        for _ in 0..50 {
+            if telem.sent_frames > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            telem = svc.telemetry();
+        }
+        assert!(
+            telem.sent_frames > 0,
+            "Expected synthetic frames emitted on Windows (telem={telem:?})"
+        );
     }
 }
