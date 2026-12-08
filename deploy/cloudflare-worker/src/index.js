@@ -39,14 +39,6 @@ export class RoomCoordinator extends DurableObject {
     const url = new URL(request.url);
     const now = Date.now();
 
-    if (request.headers.get("Upgrade") === "websocket" && url.pathname.startsWith("/v1/ws/")) {
-      const pair = new WebSocketPair();
-      const [client, server] = Object.values(pair);
-      // Use Cloudflare WebSocket Hibernation API (20:1 free request ratio, zero idle GB-s cost)
-      this.ctx.acceptWebSocket(server);
-      return new Response(null, { status: 101, webSocket: client });
-    }
-
     if (request.method === "POST" && url.pathname === "/v1/register") {
       const body = await request.json();
       const existing = await this.ctx.storage.get("ticket");
@@ -83,6 +75,25 @@ export class RoomCoordinator extends DurableObject {
       return json({ error: "Device code expired or not found" }, 404);
     }
 
+    if (request.headers.get("Upgrade") === "websocket" && url.pathname.startsWith("/v1/ws/")) {
+      const role = url.searchParams.get("role") || "client";
+      if (role === "host") {
+        const secret = url.searchParams.get("secret") || "";
+        if (!secret || secret !== ticket.hostSecret) {
+          return json({ error: "Invalid host secret" }, 403);
+        }
+        for (const existingHost of this.ctx.getWebSockets("host")) {
+          try {
+            existingHost.close(1000, "Replaced");
+          } catch {}
+        }
+        const pair = new WebSocketPair();
+        const [client, server] = Object.values(pair);
+        this.ctx.acceptWebSocket(server, ["host"]);
+        return new Response(null, { status: 101, webSocket: client });
+      }
+    }
+
     const clientIp = request.headers.get("CF-Connecting-IP") || "unknown";
     const failKey = `fail:${clientIp}`;
     const failState = (await this.ctx.storage.get(failKey)) || { count: 0, lockedUntilMs: 0 };
@@ -101,6 +112,21 @@ export class RoomCoordinator extends DurableObject {
       return json({ error: "Invalid PIN" }, 401);
     }
     await this.ctx.storage.delete(failKey);
+
+    if (request.headers.get("Upgrade") === "websocket" && url.pathname.startsWith("/v1/ws/")) {
+      const cid = randomHex(6);
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      // Use Cloudflare WebSocket Hibernation API with authenticated role tags
+      this.ctx.acceptWebSocket(server, ["client", cid]);
+      const notice = JSON.stringify({ type: "client_connected", clientId: cid });
+      for (const h of this.ctx.getWebSockets("host")) {
+        try {
+          h.send(notice);
+        } catch {}
+      }
+      return new Response(null, { status: 101, webSocket: client });
+    }
 
     if (request.method === "POST" && url.pathname === "/v1/resolve") {
       return json({
@@ -142,13 +168,37 @@ export class RoomCoordinator extends DurableObject {
   }
 
   async webSocketMessage(ws, message) {
-    for (const peer of this.ctx.getWebSockets()) {
-      if (peer !== ws) {
+    const tags = this.ctx.getTags(ws);
+    const targets = tags.includes("host")
+      ? this.ctx.getWebSockets("client")
+      : this.ctx.getWebSockets("host");
+    for (const peer of targets) {
+      try {
+        peer.send(message);
+      } catch {}
+    }
+  }
+
+  async webSocketClose(ws) {
+    const tags = this.ctx.getTags(ws);
+    if (tags.includes("host")) {
+      for (const c of this.ctx.getWebSockets("client")) {
         try {
-          peer.send(message);
+          c.close(1011, "Host disconnected");
+        } catch {}
+      }
+    } else {
+      const notice = JSON.stringify({ type: "client_disconnected", clientId: tags[1] || "" });
+      for (const h of this.ctx.getWebSockets("host")) {
+        try {
+          h.send(notice);
         } catch {}
       }
     }
+  }
+
+  async webSocketError(ws) {
+    await this.webSocketClose(ws);
   }
 
   async alarm() {

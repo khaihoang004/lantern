@@ -12,7 +12,7 @@ use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
 use openssl::pkey::PKey;
 use openssl::rsa::Rsa;
-use openssl::ssl::{ErrorCode, Ssl, SslAcceptor, SslMethod};
+use openssl::ssl::{ErrorCode, Ssl, SslAcceptor, SslConnector, SslMethod, SslOptions};
 use openssl::x509::extension::SubjectAlternativeName;
 use openssl::x509::{X509NameBuilder, X509};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -92,6 +92,7 @@ impl Write for TokioTcpSync {
 
 enum SslState {
     Accepting(openssl::ssl::SslStream<TokioTcpSync>),
+    Connecting(openssl::ssl::SslStream<TokioTcpSync>),
     Ready(openssl::ssl::SslStream<TokioTcpSync>),
     Broken,
 }
@@ -101,6 +102,29 @@ pub struct AsyncTlsStream {
 }
 
 impl AsyncTlsStream {
+    pub fn connect_client(tcp: TcpStream, sni_host: &str) -> io::Result<Self> {
+        let _ = tcp.set_nodelay(true);
+        let mut builder = SslConnector::builder(SslMethod::tls())
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        builder.set_options(SslOptions::IGNORE_UNEXPECTED_EOF);
+        let connector = builder.build();
+        let mut conf = connector
+            .configure()
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        conf.set_verify_hostname(true);
+        let mut ssl = conf
+            .into_ssl(sni_host)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        let _ = ssl.set_hostname(sni_host);
+        let sync = TokioTcpSync::new(tcp);
+        match openssl::ssl::SslStream::new(ssl, sync) {
+            Ok(s) => Ok(Self {
+                state: SslState::Connecting(s),
+            }),
+            Err(e) => Err(io::Error::new(io::ErrorKind::Other, e.to_string())),
+        }
+    }
+
     fn from_tcp(tcp: TcpStream, ssl: Ssl) -> Self {
         let _ = tcp.set_nodelay(true);
         let sync = TokioTcpSync::new(tcp);
@@ -119,6 +143,31 @@ impl AsyncTlsStream {
                 io::ErrorKind::ConnectionAborted,
                 "TLS stream broken",
             ))),
+            SslState::Connecting(_) => {
+                let SslState::Connecting(mut stream) = std::mem::replace(&mut self.state, SslState::Broken) else {
+                    unreachable!();
+                };
+                stream.get_mut().cx_ptr = (cx as *mut Context<'_>) as usize;
+                let res = stream.connect();
+                stream.get_mut().cx_ptr = 0;
+                match res {
+                    Ok(()) => {
+                        self.state = SslState::Ready(stream);
+                        Poll::Ready(Ok(()))
+                    }
+                    Err(e) if matches!(e.code(), ErrorCode::WANT_READ | ErrorCode::WANT_WRITE) => {
+                        self.state = SslState::Connecting(stream);
+                        Poll::Pending
+                    }
+                    Err(e) => {
+                        self.state = SslState::Broken;
+                        Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            format!("TLS client handshake error: {e}"),
+                        )))
+                    }
+                }
+            }
             SslState::Accepting(_) => {
                 let SslState::Accepting(mut stream) = std::mem::replace(&mut self.state, SslState::Broken) else {
                     unreachable!();

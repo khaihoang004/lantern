@@ -28,7 +28,9 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub mod tls;
 pub mod updater;
+pub mod wan_tunnel;
 pub mod ws;
+pub mod ws_client;
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_JS: &str = include_str!("../ui/app.js");
@@ -147,6 +149,8 @@ pub struct AppState {
     pub pending_guests: Arc<Mutex<Vec<GuestJoinRequest>>>,
     pub approved_guests: Arc<Mutex<HashMap<String, ApprovedGuest>>>,
     pub port_mapping: Arc<Mutex<Option<PortMapping>>>,
+    pub wan_agent_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    pub remote_sessions: Arc<Mutex<HashMap<String, wan_tunnel::RemoteWanSession>>>,
 }
 
 impl Default for AppState {
@@ -167,6 +171,8 @@ impl Default for AppState {
             pending_guests: Arc::new(Mutex::new(Vec::new())),
             approved_guests: Arc::new(Mutex::new(HashMap::new())),
             port_mapping: Arc::new(Mutex::new(None)),
+            wan_agent_cancel: Arc::new(Mutex::new(None)),
+            remote_sessions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -208,6 +214,8 @@ struct ConnectCodeReq {
     coord_url: Option<String>,
     device_code: String,
     pin: String,
+    force_wan: Option<bool>,
+    allow_udp_punch: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -328,6 +336,7 @@ pub fn build_app_router(state: AppState) -> Router {
             ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLES_CSS).into_response()
         }))
         .route("/ws", get(ws::get_ws))
+        .route("/ws/remote/{id}", get(ws::get_remote_ws))
         .route("/api/state", get(get_state))
         .route("/api/policy", get(get_policy).post(post_policy))
         .route("/api/host/start", post(post_host_start))
@@ -364,6 +373,7 @@ pub fn build_viewer_router(mut state: AppState) -> Router {
         .route("/api/guest/knock", post(post_guest_knock))
         .route("/api/guest/poll", get(get_guest_poll))
         .route("/ws", get(ws::get_ws))
+        .route("/ws/remote/{id}", get(ws::get_remote_ws))
         .with_state(state)
 }
 
@@ -464,6 +474,9 @@ async fn post_host_start(
 }
 
 async fn post_host_stop(State(state): State<AppState>) -> Json<serde_json::Value> {
+    if let Some(cancel) = state.wan_agent_cancel.lock().unwrap().take() {
+        cancel.store(true, Ordering::Release);
+    }
     if let Some(h) = state.host.lock().unwrap().as_ref() {
         h.set_frame_callback(None, std::ptr::null_mut());
     }
@@ -568,11 +581,28 @@ async fn post_host_register_code(
         .await
         .map_err(|(st, msg)| json_err(st, msg))?;
 
+    let mut registered_secret = String::new();
     if state.host.lock().unwrap().is_some() {
         *state.host_device_code.lock().unwrap() = Some(resp.device_code.clone());
         if !resp.host_secret.is_empty() {
+            registered_secret = resp.host_secret.clone();
             *state.host_secret.lock().unwrap() = Some(resp.host_secret);
+        } else if let Some(s) = state.host_secret.lock().unwrap().as_ref() {
+            registered_secret = s.clone();
         }
+    }
+    if !registered_secret.is_empty() {
+        if let Some(prev) = state.wan_agent_cancel.lock().unwrap().take() {
+            prev.store(true, Ordering::Release);
+        }
+        let cancel = wan_tunnel::spawn_host_wan_agent(
+            state.clone(),
+            coord_url,
+            resp.device_code.clone(),
+            registered_secret,
+            pin.clone(),
+        );
+        *state.wan_agent_cancel.lock().unwrap() = Some(cancel);
     }
 
     Ok(Json(serde_json::json!({
@@ -679,7 +709,10 @@ async fn post_host_quick_share(
             p
         } else {
             let p = format!("{:04}", rand::thread_rng().gen_range(0..10_000u32));
-            if let Some(h) = state.host.lock().unwrap().as_ref() {
+            if let Some(cancel) = state.wan_agent_cancel.lock().unwrap().take() {
+        cancel.store(true, Ordering::Release);
+    }
+    if let Some(h) = state.host.lock().unwrap().as_ref() {
                 h.set_pin(p.clone(), 900);
             }
             *g = Some(p.clone());
@@ -910,57 +943,81 @@ async fn post_connect_code(
             ));
         }
     }
-    if ips.is_empty() {
-        return Err(json_err(StatusCode::BAD_GATEWAY, "Coordinator không trả về IP ứng viên nào."));
-    }
+    if req.force_wan != Some(true) && !ips.is_empty() {
+        if let Ok(raced) = race_tcp_endpoints(&ips, resolved.http_port, Duration::from_millis(1200)).await {
+            let winning_ip = raced.addr.ip();
+            let mut ordered_ips = vec![winning_ip];
+            for ip in ips {
+                if ip != winning_ip {
+                    ordered_ips.push(ip);
+                }
+            }
+            let http_port = resolved.http_port;
+            let pin = req.pin.clone();
 
-    let raced = race_tcp_endpoints(&ips, resolved.http_port, Duration::from_secs(2))
-        .await
-        .map_err(|e| json_err(StatusCode::BAD_GATEWAY, format!("Không thể kết nối tới bất kỳ lộ trình nào: {e}")))?;
+            let paired = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
+                let identity = ClientIdentity::load_or_create()?;
+                let mut client = NvHttpClient::new(winning_ip, http_port, identity);
+                let info = client.server_info(Duration::from_secs(4))?;
+                let cert = pair_with_pin(&mut client, &info.app_version, &pin)?;
+                let cert_pem = String::from_utf8(cert.to_pem()?)?;
 
-    let winning_ip = raced.addr.ip();
-    let mut ordered_ips = vec![winning_ip];
-    for ip in ips {
-        if ip != winning_ip {
-            ordered_ips.push(ip);
+                let mut book = HostBook::load()?;
+                book.upsert(PairedHost {
+                    id: info.unique_id.clone(),
+                    name: info.hostname.clone(),
+                    addresses: ordered_ips.clone(),
+                    http_port,
+                    https_port: info.https_port,
+                    server_cert_pem: cert_pem,
+                });
+                book.save()?;
+                Ok(serde_json::json!({
+                    "mode": "direct",
+                    "hostname": info.hostname,
+                    "address": winning_ip,
+                    "addresses": ordered_ips,
+                    "httpPort": http_port,
+                    "httpsPort": info.https_port,
+                    "rttMs": raced.rtt_ms,
+                    "route": raced.route,
+                    "vpnProvider": raced.vpn_provider,
+                }))
+            })
+            .await
+            .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| json_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+            return Ok(Json(paired));
         }
     }
-    let http_port = resolved.http_port;
-    let pin = req.pin.clone();
 
-    let paired = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
-        let identity = ClientIdentity::load_or_create()?;
-        let mut client = NvHttpClient::new(winning_ip, http_port, identity);
-        let info = client.server_info(Duration::from_secs(4))?;
-        let cert = pair_with_pin(&mut client, &info.app_version, &pin)?;
-        let cert_pem = String::from_utf8(cert.to_pem()?)?;
+    if policy.block_public_relay && req.force_wan != Some(true) {
+        return Err(json_err(
+            StatusCode::FORBIDDEN,
+            "Không nối trực tiếp được và chính sách đang bật Chặn Relay công cộng.",
+        ));
+    }
 
-        let mut book = HostBook::load()?;
-        book.upsert(PairedHost {
-            id: info.unique_id.clone(),
-            name: info.hostname.clone(),
-            addresses: ordered_ips.clone(),
-            http_port,
-            https_port: info.https_port,
-            server_cert_pem: cert_pem,
-        });
-        book.save()?;
-        Ok(serde_json::json!({
-            "hostname": info.hostname,
-            "address": winning_ip,
-            "addresses": ordered_ips,
-            "httpPort": http_port,
-            "httpsPort": info.https_port,
-            "rttMs": raced.rtt_ms,
-            "route": raced.route,
-            "vpnProvider": raced.vpn_provider,
-        }))
-    })
+    wan_tunnel::cleanup_remote_sessions(&state.remote_sessions);
+    let wan = wan_tunnel::connect_wan_hybrid(
+        &state,
+        &coord_url,
+        &req.device_code,
+        &req.pin,
+        req.allow_udp_punch.unwrap_or(true),
+    )
     .await
-    .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| json_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    .map_err(|(st, msg)| json_err(st, msg))?;
 
-    Ok(Json(paired))
+    Ok(Json(serde_json::json!({
+        "mode": "wan",
+        "transport": wan.transport,
+        "rttMs": wan.rtt_ms,
+        "hostname": resolved.device_name,
+        "sessionId": wan.session_id,
+        "watchUrl": format!("/watch?remote={}&transport={}", wan.session_id, wan.transport),
+    })))
 }
 
 async fn post_discover() -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {

@@ -60,7 +60,13 @@
   }
 
   let ws = null;
-  let activeWsToken = new URLSearchParams(location.search).get('token') || '';
+  const pageParams = new URLSearchParams(location.search);
+  const remoteSessionId = pageParams.get('remote') || '';
+  const remoteTransport = pageParams.get('transport') || '';
+  let activeWsToken = pageParams.get('token') || '';
+  if (remoteTransport === 'wss-relay' && selBitrate) {
+    selBitrate.value = '4000';
+  }
   let wsOpenedOnce = false;
   let lobbyActive = false;
   let lobbyPollTimer = null;
@@ -308,7 +314,10 @@
       try { ws.close(); } catch (_) {}
     }
     const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-    ws = new WebSocket(proto + location.host + '/ws' + wsQuerySuffix());
+    const wsPath = remoteSessionId
+      ? `/ws/remote/${encodeURIComponent(remoteSessionId)}`
+      : '/ws' + wsQuerySuffix();
+    ws = new WebSocket(proto + location.host + wsPath);
     ws.binaryType = 'arraybuffer';
 
     ws.onopen = () => {
@@ -316,12 +325,22 @@
       lobbyActive = false;
       if (lobbyModal) lobbyModal.hidden = true;
       needKeyframe = true;
-      setStatus('ok', 'Đã kết nối');
+      const modeLabel = remoteTransport === 'p2p-udp'
+        ? 'Đã kết nối · P2P Direct (UDP)'
+        : remoteTransport === 'wss-relay'
+          ? 'Đã kết nối · Cloudflare Relay (WSS)'
+          : 'Đã kết nối';
+      setStatus('ok', modeLabel);
       showBanner('');
       startStream();
     };
 
     ws.onclose = async () => {
+      if (remoteSessionId) {
+        setStatus('err', 'Phiên từ xa đã ngắt kết nối');
+        showBanner('Phiên WAN đã đóng. Quay lại Trang chính để kết nối lại.');
+        return;
+      }
       if (!wsOpenedOnce && !lobbyActive) {
         try {
           const r = await fetch('/api/guest/info');

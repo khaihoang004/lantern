@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use axum::extract::{Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use hyper_util::rt::TokioIo;
@@ -85,7 +85,7 @@ pub unsafe extern "C" fn host_web_frame_trampoline(
     });
 }
 
-async fn write_ws_frame<W: AsyncWrite + Unpin>(
+pub(crate) async fn write_ws_frame<W: AsyncWrite + Unpin>(
     w: &mut W,
     opcode: u8,
     payload: &[u8],
@@ -109,7 +109,7 @@ async fn write_ws_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn read_ws_frame<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+pub(crate) async fn read_ws_frame<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Option<(u8, Vec<u8>)>> {
     let mut b = [0u8; 2];
     if r.read_exact(&mut b).await.is_err() {
         return Ok(None);
@@ -252,7 +252,7 @@ pub async fn get_ws(
     (StatusCode::SWITCHING_PROTOCOLS, headers).into_response()
 }
 
-fn handle_browser_cmd(
+pub(crate) fn handle_browser_cmd(
     state: &AppState,
     text: &str,
     text_tx: &tokio::sync::mpsc::Sender<String>,
@@ -500,4 +500,110 @@ async fn handle_ws_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
 
     send_task.abort();
+}
+
+pub async fn get_remote_ws(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+    req: Request,
+) -> impl IntoResponse {
+    if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+        if !origin_matches_host(origin, host) {
+            return (StatusCode::FORBIDDEN, "Origin mismatch").into_response();
+        }
+    }
+    let session = {
+        let guard = state.remote_sessions.lock().unwrap();
+        guard.get(&id).cloned()
+    };
+    let Some(session) = session else {
+        return (StatusCode::NOT_FOUND, "Remote session not found").into_response();
+    };
+    let Some(key_hdr) = req.headers().get("sec-websocket-key").and_then(|v| v.to_str().ok()) else {
+        return (StatusCode::BAD_REQUEST, "Missing Sec-WebSocket-Key").into_response();
+    };
+    let digest = openssl::sha::sha1(format!("{key_hdr}{WS_GUID}").as_bytes());
+    let accept = openssl::base64::encode_block(&digest);
+    let accept_val = match HeaderValue::from_str(&accept) {
+        Ok(v) => v,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+
+    tokio::spawn(async move {
+        if let Ok(upgraded) = hyper::upgrade::on(req).await {
+            handle_remote_ws_conn(TokioIo::new(upgraded), state, id, session).await;
+        }
+    });
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    headers.insert(
+        header::HeaderName::from_static("sec-websocket-accept"),
+        accept_val,
+    );
+    (StatusCode::SWITCHING_PROTOCOLS, headers).into_response()
+}
+
+async fn handle_remote_ws_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    io: S,
+    state: AppState,
+    session_id: String,
+    session: crate::wan_tunnel::RemoteWanSession,
+) {
+    let (mut reader, mut writer) = tokio::io::split(io);
+    let mut rx = session.from_remote_tx.subscribe();
+    let (pong_tx, mut pong_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+
+    let send_task = tokio::spawn(async move {
+        let write_budget = std::time::Duration::from_millis(450);
+        loop {
+            tokio::select! {
+                biased;
+                maybe_pong = pong_rx.recv() => {
+                    if let Some(p) = maybe_pong {
+                        if !matches!(tokio::time::timeout(write_budget, write_ws_frame(&mut writer, 0x0A, &p)).await, Ok(Ok(()))) {
+                            break;
+                        }
+                    }
+                }
+                res = rx.recv() => match res {
+                    Ok(crate::wan_tunnel::RemoteWsMsg::Binary(b)) => {
+                        if !matches!(tokio::time::timeout(write_budget, write_ws_frame(&mut writer, 0x02, &b)).await, Ok(Ok(()))) {
+                            break;
+                        }
+                    }
+                    Ok(crate::wan_tunnel::RemoteWsMsg::Text(t)) => {
+                        if !matches!(tokio::time::timeout(write_budget, write_ws_frame(&mut writer, 0x01, t.as_bytes())).await, Ok(Ok(()))) {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    });
+
+    while let Ok(Some((opcode, payload))) = read_ws_frame(&mut reader).await {
+        match opcode {
+            0x08 => break,
+            0x09 => {
+                let _ = pong_tx.try_send(payload);
+            }
+            0x01 => {
+                if let Ok(txt) = std::str::from_utf8(&payload) {
+                    if session.to_remote_tx.send(txt.to_string()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    send_task.abort();
+    session.cancel.store(true, std::sync::atomic::Ordering::Release);
+    state.remote_sessions.lock().unwrap().remove(&session_id);
 }

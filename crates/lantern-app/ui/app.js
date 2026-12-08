@@ -386,6 +386,12 @@ $("quick-join-form").onsubmit = async (e) => {
         device_code: digits,
         pin,
       });
+      if (res.mode === "wan" && res.watchUrl) {
+        const label = res.transport === "p2p-udp" ? "P2P Direct (UDP)" : "Cloudflare Relay (WSS)";
+        status.textContent = `Đã nối ${res.hostname} qua ${label} (${res.rttMs} ms). Đang mở màn hình…`;
+        window.location.href = res.watchUrl;
+        return;
+      }
       status.textContent = `Đã ghép ${res.hostname} qua ${res.address} (${res.route}, ${res.rttMs} ms).`;
     } else {
       if (!/^\d{4}$/.test(pin)) {
@@ -543,6 +549,12 @@ $("code-form").onsubmit = async (e) => {
       device_code: $("code-value").value.trim(),
       pin: $("code-pin").value.trim(),
     });
+    if (res.mode === "wan" && res.watchUrl) {
+      const label = res.transport === "p2p-udp" ? "P2P Direct (UDP)" : "Cloudflare Relay (WSS)";
+      $("code-status").textContent = `Đã nối ${res.hostname} qua ${label} (${res.rttMs} ms). Đang mở màn hình…`;
+      window.location.href = res.watchUrl;
+      return;
+    }
     const vpn = res.vpnProvider ? ` [${res.vpnProvider}]` : "";
     $("code-status").textContent = `Đã ghép ${res.hostname} qua ${res.address} (${res.route}${vpn}, ${res.rttMs} ms).`;
     await loadState();

@@ -35,7 +35,7 @@ jobs:
       - name: Run Linux tests
         run: |
           cargo test --release -p lantern-protocol -p lantern-net -p lantern-coord -p lantern-client -p lantern-host
-          cargo test --release -p lantern-app --lib --test e2e_coord --test e2e_web
+          cargo test --release -p lantern-app --lib --test e2e_coord --test e2e_web --test e2e_wan_hybrid
 
   windows-x86_64:
     runs-on: windows-latest
@@ -82,7 +82,7 @@ jobs:
           set -o pipefail
           if ! (
             cargo test --release -p lantern-protocol -p lantern-net -p lantern-coord -p lantern-client -p lantern-host -- --test-threads=1 &&
-            cargo test --release -p lantern-app --lib --test e2e_coord --test e2e_web -- --test-threads=1
+            cargo test --release -p lantern-app --lib --test e2e_coord --test e2e_web --test e2e_wan_hybrid -- --test-threads=1
           ) 2>&1 | tee win-test.log; then
             echo '```' >> "$GITHUB_STEP_SUMMARY"
             tail -n 120 win-test.log >> "$GITHUB_STEP_SUMMARY"

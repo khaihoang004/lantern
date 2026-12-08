@@ -17,13 +17,8 @@ jobs:
 
       - name: Install Linux media dependencies
         run: |
-          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete || true
-          APT_OPTS="-o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=2"
-          if ! sudo apt-get $APT_OPTS update; then
-            sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list 2>/dev/null || true
-            sudo apt-get $APT_OPTS update
-          fi
-          sudo DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS install -y \
+          sudo apt-get update
+          sudo apt-get install -y \
             build-essential pkg-config libssl-dev \
             libavcodec-dev libavutil-dev libswscale-dev libopus-dev \
             libsdl2-dev libpipewire-0.3-dev libdbus-1-dev libpulse-dev \
@@ -38,7 +33,7 @@ jobs:
       - name: Run Linux verification tests
         run: |
           cargo test --release -p lantern-protocol -p lantern-net -p lantern-coord -p lantern-client -p lantern-host
-          cargo test --release -p lantern-app --lib --test e2e_coord --test e2e_web
+          cargo test --release -p lantern-app --lib --test e2e_coord --test e2e_web --test e2e_wan_hybrid
 
       - name: Package Linux archive
         run: |
@@ -94,7 +89,7 @@ jobs:
           set -o pipefail
           if ! (
             cargo test --release -p lantern-protocol -p lantern-net -p lantern-coord -p lantern-client -p lantern-host -- --test-threads=1 &&
-            cargo test --release -p lantern-app --lib --test e2e_coord --test e2e_web -- --test-threads=1
+            cargo test --release -p lantern-app --lib --test e2e_coord --test e2e_web --test e2e_wan_hybrid -- --test-threads=1
           ) 2>&1 | tee win-test.log; then
             (grep -E 'error:|error\[|fatal error|undefined reference|panicked at|FAILED' win-test.log | tail -n 20; tail -n 10 win-test.log) | while IFS= read -r line; do echo "::error::${line}"; done
             exit 101
