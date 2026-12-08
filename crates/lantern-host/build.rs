@@ -68,6 +68,8 @@ fn main() {
     } else {
         proto_build
             .define("WIN32_LEAN_AND_MEAN", None)
+            .define("HAS_QOS_FLOWID", "1")
+            .define("HAS_PQOS_FLOWID", "1")
             .define("HAS_GETNAMEINFO", "1")
             .define("HAS_GETADDRINFO", "1")
             .define("HAS_INET_PTON", "1")
