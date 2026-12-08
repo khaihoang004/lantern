@@ -60,11 +60,28 @@ jobs:
       - name: Build Windows full workspace
         env:
           OPENSSL_NO_VENDOR: "1"
-        run: cargo build --release --workspace
+        run: |
+          set -o pipefail
+          if ! cargo build --release --workspace 2>&1 | tee win-build.log; then
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            tail -n 120 win-build.log >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            (grep -E 'error:|error\[|fatal error|undefined reference|panicked at|exit status' win-build.log | tail -n 20; tail -n 10 win-build.log) | while IFS= read -r line; do echo "::error::${line}"; done
+            exit 101
+          fi
 
       - name: Run Windows tests
         env:
           OPENSSL_NO_VENDOR: "1"
         run: |
-          cargo test --release -p lantern-protocol -p lantern-net -p lantern-coord -p lantern-client -p lantern-host
-          cargo test --release -p lantern-app --lib --test e2e_coord --test e2e_web
+          set -o pipefail
+          if ! (
+            cargo test --release -p lantern-protocol -p lantern-net -p lantern-coord -p lantern-client -p lantern-host &&
+            cargo test --release -p lantern-app --lib --test e2e_coord --test e2e_web
+          ) 2>&1 | tee win-test.log; then
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            tail -n 120 win-test.log >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            (grep -E 'error:|error\[|fatal error|undefined reference|panicked at|FAILED' win-test.log | tail -n 20; tail -n 10 win-test.log) | while IFS= read -r line; do echo "::error::${line}"; done
+            exit 101
+          fi
