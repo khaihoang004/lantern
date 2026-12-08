@@ -52,21 +52,38 @@ pub fn lantern_state_dir() -> PathBuf {
             return PathBuf::from(dir);
         }
     }
-    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("lantern-stream");
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if !local.is_empty() {
+                return PathBuf::from(local).join("lantern-stream");
+            }
         }
-    }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        if !local.is_empty() {
-            return PathBuf::from(local).join("lantern-stream");
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            if !profile.is_empty() {
+                return PathBuf::from(profile).join("AppData").join("Local").join("lantern-stream");
+            }
         }
+        return std::env::temp_dir().join("lantern-stream");
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home)
-        .join(".local")
-        .join("state")
-        .join("lantern-stream")
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+            if !xdg.is_empty() {
+                return PathBuf::from(xdg).join("lantern-stream");
+            }
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if !local.is_empty() {
+                return PathBuf::from(local).join("lantern-stream");
+            }
+        }
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("lantern-stream")
+    }
 }
 
 impl ClientIdentity {

@@ -55,6 +55,13 @@ pub fn host_state_dir() -> PathBuf {
 }
 
 fn system_hostname() -> String {
+    #[cfg(target_os = "windows")]
+    if let Ok(name) = std::env::var("COMPUTERNAME") {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
     fs::read_to_string("/etc/hostname")
         .map(|s| s.trim().to_string())
         .ok()
