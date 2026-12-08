@@ -22,7 +22,7 @@ jobs:
             build-essential pkg-config libssl-dev \
             libavcodec-dev libavutil-dev libswscale-dev libopus-dev \
             libsdl2-dev libpipewire-0.3-dev libdbus-1-dev libpulse-dev \
-            libegl1-dev libgles2-mesa-dev libgl1-mesa-dev libgbm-dev libdrm-dev
+            libegl-dev libgles-dev libgl-dev libgbm-dev libdrm-dev
 
       - name: Fetch Moonlight C protocol sources
         run: sh scripts/fetch-engines.sh client
@@ -64,6 +64,7 @@ jobs:
           msystem: MINGW64
           update: true
           install: >-
+            git
             mingw-w64-x86_64-rust
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-pkgconf
