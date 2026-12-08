@@ -91,8 +91,14 @@ jobs:
         env:
           OPENSSL_NO_VENDOR: "1"
         run: |
-          cargo test --release -p lantern-protocol -p lantern-net -p lantern-coord -p lantern-client -p lantern-host
-          cargo test --release -p lantern-app --lib --test e2e_coord --test e2e_web
+          set -o pipefail
+          if ! (
+            cargo test --release -p lantern-protocol -p lantern-net -p lantern-coord -p lantern-client -p lantern-host -- --test-threads=1 &&
+            cargo test --release -p lantern-app --lib --test e2e_coord --test e2e_web -- --test-threads=1
+          ) 2>&1 | tee win-test.log; then
+            (grep -E 'error:|error\[|fatal error|undefined reference|panicked at|FAILED' win-test.log | tail -n 20; tail -n 10 win-test.log) | while IFS= read -r line; do echo "::error::${line}"; done
+            exit 101
+          fi
 
       - name: Package portable Windows zip with runtime DLLs
         run: |

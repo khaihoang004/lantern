@@ -175,6 +175,8 @@ typedef struct LanternHostState {
     char clipboard_buf[4096];
     int clipboard_len;
     uint32_t clipboard_seq;
+    DWORD win_clip_seq;
+    bool clip_fallback_only;
 } LanternHostState;
 
 static LanternHostState g_host = {
@@ -1689,7 +1691,12 @@ void lantern_host_set_clipboard(const char* utf8, int len) {
         g_host.clipboard_buf[cp] = '\0';
         g_host.clipboard_len = cp;
 
-        if (OpenClipboard(NULL)) {
+        bool opened = false;
+        for (int tries = 0; tries < 3 && !opened; tries++) {
+            opened = OpenClipboard(NULL) != FALSE;
+            if (!opened) Sleep(2);
+        }
+        if (opened) {
             int wlen = MultiByteToWideChar(CP_UTF8, 0, g_host.clipboard_buf, cp, NULL, 0);
             if (wlen > 0) {
                 HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, ((SIZE_T)wlen + 1) * sizeof(wchar_t));
@@ -1707,6 +1714,11 @@ void lantern_host_set_clipboard(const char* utf8, int len) {
                 }
             }
             CloseClipboard();
+            g_host.win_clip_seq = GetClipboardSequenceNumber();
+            g_host.clip_fallback_only = false;
+        } else {
+            g_host.win_clip_seq = GetClipboardSequenceNumber();
+            g_host.clip_fallback_only = true;
         }
     }
     g_host.clipboard_seq++;
@@ -1716,19 +1728,27 @@ void lantern_host_set_clipboard(const char* utf8, int len) {
 int lantern_host_get_clipboard(char* out_buf, int out_cap, uint32_t* out_seq) {
     if (!out_buf || out_cap <= 0) return -1;
     pthread_mutex_lock(&g_host.clipboard_lock);
-    if (OpenClipboard(NULL)) {
-        HANDLE h = GetClipboardData(CF_UNICODETEXT);
-        if (h) {
-            const wchar_t* wp = (const wchar_t*)GlobalLock(h);
-            if (wp) {
-                int ulen = WideCharToMultiByte(CP_UTF8, 0, wp, -1, g_host.clipboard_buf, sizeof(g_host.clipboard_buf), NULL, NULL);
-                if (ulen > 1) {
-                    g_host.clipboard_len = ulen - 1;
+    DWORD sys_seq = GetClipboardSequenceNumber();
+    if (sys_seq != 0 && sys_seq != g_host.win_clip_seq) {
+        g_host.clip_fallback_only = false;
+    }
+    if (!g_host.clip_fallback_only && sys_seq != 0 && sys_seq != g_host.win_clip_seq) {
+        if (OpenClipboard(NULL)) {
+            HANDLE h = GetClipboardData(CF_UNICODETEXT);
+            if (h) {
+                const wchar_t* wp = (const wchar_t*)GlobalLock(h);
+                if (wp) {
+                    int ulen = WideCharToMultiByte(CP_UTF8, 0, wp, -1, g_host.clipboard_buf, sizeof(g_host.clipboard_buf), NULL, NULL);
+                    if (ulen > 1) {
+                        g_host.clipboard_len = ulen - 1;
+                        g_host.clipboard_seq++;
+                    }
+                    GlobalUnlock(h);
                 }
-                GlobalUnlock(h);
             }
+            CloseClipboard();
+            g_host.win_clip_seq = sys_seq;
         }
-        CloseClipboard();
     }
     int cp = g_host.clipboard_len < out_cap - 1 ? g_host.clipboard_len : out_cap - 1;
     if (cp > 0) memcpy(out_buf, g_host.clipboard_buf, (size_t)cp);
