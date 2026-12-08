@@ -17,8 +17,13 @@ jobs:
 
       - name: Install Linux media dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete || true
+          APT_OPTS="-o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=2"
+          if ! sudo apt-get $APT_OPTS update; then
+            sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list 2>/dev/null || true
+            sudo apt-get $APT_OPTS update
+          fi
+          sudo DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS install -y \
             build-essential pkg-config libssl-dev \
             libavcodec-dev libavutil-dev libswscale-dev libopus-dev \
             libsdl2-dev libpipewire-0.3-dev libdbus-1-dev libpulse-dev \
