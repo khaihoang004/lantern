@@ -169,6 +169,7 @@ impl HostControlServer {
                 401,
                 r#"<?xml version="1.0" encoding="utf-8"?><root status_code="401" status_message="Client certificate not paired"></root>"#,
             );
+            let _ = stream.shutdown();
             return;
         }
 
@@ -205,6 +206,7 @@ impl HostControlServer {
             _ => r#"<?xml version="1.0" encoding="utf-8"?><root status_code="404"></root>"#.to_string(),
         };
         write_http_xml(&mut stream, 200, &body);
+        let _ = stream.shutdown();
     }
 
     fn xml_serverinfo(&self, local_ip: IpAddr, paired: bool) -> String {

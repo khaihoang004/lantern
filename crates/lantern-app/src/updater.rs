@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use openssl::pkey::{Id, PKey};
 use openssl::sign::{Signer, Verifier};
-use openssl::ssl::{SslConnector, SslMethod};
+use openssl::ssl::{SslConnector, SslMethod, SslOptions};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -283,8 +283,9 @@ pub async fn http_fetch_raw(
             tokio::time::timeout(
                 timeout,
                 tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-                    let builder = SslConnector::builder(SslMethod::tls())
+                    let mut builder = SslConnector::builder(SslMethod::tls())
                         .map_err(|e| format!("TLS builder error: {e}"))?;
+                    builder.set_options(SslOptions::IGNORE_UNEXPECTED_EOF);
                     let connector = builder.build();
                     let tcp = StdTcpStream::connect(&connect_target)
                         .map_err(|e| format!("Không kết nối được {connect_target}: {e}"))?;

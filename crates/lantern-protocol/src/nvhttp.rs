@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::Duration;
 
-use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+use openssl::ssl::{SslConnector, SslMethod, SslOptions, SslVerifyMode};
 use openssl::x509::X509;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
@@ -76,6 +76,7 @@ impl NvHttpClient {
             .to_der()?;
 
         let mut builder = SslConnector::builder(SslMethod::tls())?;
+        builder.set_options(SslOptions::IGNORE_UNEXPECTED_EOF);
         builder.set_certificate(&self.identity.cert)?;
         builder.set_private_key(&self.identity.pkey)?;
         // Self-signed Sunshine/GameStream certs are verified by exact DER pinning below.
