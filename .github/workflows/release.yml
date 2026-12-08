@@ -44,7 +44,11 @@ jobs:
 
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
-        run: brew install pkg-config openssl@3 ffmpeg sdl2 opus
+        run: |
+          brew install pkg-config openssl@3 ffmpeg sdl2 opus
+          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
+          echo "OPENSSL_DIR=${OPENSSL_PREFIX}" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=${OPENSSL_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
 
       - name: Fetch Moonlight C protocol sources
         if: runner.os != 'Windows'
@@ -75,13 +79,13 @@ jobs:
             fi
           done
           cp packaging/linux/lantern-stream.desktop dist/ || true
-          tar -czf "dist/${ARCHIVE}" -C dist .
+          tar -czf "${ARCHIVE}" -C dist .
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.target }}
-          path: dist/*.tar.gz
+          path: "*.tar.gz"
 
   publish:
     needs: build

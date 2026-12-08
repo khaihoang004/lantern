@@ -288,20 +288,24 @@ static bool init_hw_decoder(AVCodecContext* ctx, const AVCodec* codec) {
         AV_HWDEVICE_TYPE_D3D11VA,
         AV_HWDEVICE_TYPE_NONE,
     };
+    static const enum AVHWDeviceType win_first[] = {
+        AV_HWDEVICE_TYPE_D3D11VA,
+        AV_HWDEVICE_TYPE_CUDA,
+        AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
+        AV_HWDEVICE_TYPE_VAAPI,
+        AV_HWDEVICE_TYPE_NONE,
+    };
+    static const enum AVHWDeviceType mac_first[] = {
+        AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
+        AV_HWDEVICE_TYPE_NONE,
+    };
+    (void)win_first;
+    (void)mac_first;
     const enum AVHWDeviceType* candidates =
 #ifdef _WIN32
-        (static const enum AVHWDeviceType[]){
-            AV_HWDEVICE_TYPE_D3D11VA,
-            AV_HWDEVICE_TYPE_CUDA,
-            AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
-            AV_HWDEVICE_TYPE_VAAPI,
-            AV_HWDEVICE_TYPE_NONE,
-        };
+        win_first;
 #elif defined(__APPLE__)
-        (static const enum AVHWDeviceType[]){
-            AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
-            AV_HWDEVICE_TYPE_NONE,
-        };
+        mac_first;
 #else
         (g_state.gl_zerocopy && !g_state.gl_is_nvidia) ? vaapi_first : cuda_first;
 #endif
