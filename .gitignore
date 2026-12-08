@@ -1,0 +1,15 @@
+/upstream/sunshine/
+/upstream/moonlight-qt/
+/upstream/vdo.ninja/
+/upstream/tailscale/
+/upstream/openuu/
+/upstream/rustdesk/
+/upstream/hbb_common/
+
+/.sunshine-baseline/
+
+__pycache__/
+/target/
+*.rs.bk
+/docs/
+/.secrets/

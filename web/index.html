@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Lantern Stream</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span>Lantern<span class="brand-secondary"> Stream</span></span>
+      </a>
+      <nav aria-label="Chế độ">
+        <a class="desktop-nav" href="/">Chơi từ xa</a>
+        <button id="nav-host" type="button" hidden>Máy phát</button>
+        <button id="nav-client" type="button" hidden>Máy nhận</button>
+      </nav>
+    </aside>
+
+    <main>
+      <header class="top">
+        <div>
+          <h1 id="role">Lantern Stream</h1>
+          <p id="subtitle"></p>
+        </div>
+        <span id="badge" class="badge" hidden>Chưa kết nối</span>
+      </header>
+
+      <div class="workspace">
+        <section id="stage" class="stage" aria-label="Khung hình" hidden>
+          <video id="video" autoplay muted playsinline hidden></video>
+          <div id="empty" class="empty">
+            <span class="monitor" aria-hidden="true"></span>
+            <p id="empty-title">Chưa có hình</p>
+          </div>
+          <span id="stats" class="stats" hidden></span>
+        </section>
+
+        <section id="sender-controls" class="panel" hidden>
+          <h2>Phiên phát</h2>
+          <label for="capture-engine" id="capture-engine-label" hidden>Máy phát</label>
+          <select id="capture-engine" hidden>
+            <option value="native">Linux native · NVENC</option>
+            <option value="browser">Trình duyệt</option>
+          </select>
+          <label for="scope" id="scope-label">Phạm vi</label>
+          <select id="scope">
+            <option value="local">Trên máy này</option>
+            <option value="lan">Mạng LAN</option>
+            <option value="internet" hidden disabled>Qua Internet</option>
+          </select>
+          <label for="audio-source">Nguồn tiếng</label>
+          <select id="audio-source">
+            <option value="display">Theo nguồn chia sẻ</option>
+            <option value="mic">Micro</option>
+            <option value="none">Tắt tiếng</option>
+          </select>
+          <button id="create-room" class="primary" type="button" hidden>Tạo phòng</button>
+          <button id="start" class="primary" type="button">Bắt đầu phát</button>
+          <button id="close-room" type="button" hidden>Đóng phòng</button>
+          <button id="stop" class="danger" type="button" hidden>Dừng phát</button>
+          <p id="native-metrics" class="native-metrics" hidden></p>
+          <div id="pairing" class="invitation" hidden>
+            <label for="pair-address">Địa chỉ Máy phát</label>
+            <input id="pair-address" readonly>
+            <label for="pair-pin">PIN ghép đôi</label>
+            <input id="pair-pin" class="pair-pin" readonly>
+          </div>
+          <div id="invitation" class="invitation" hidden>
+            <label for="viewer-url">Link mời vào phòng</label>
+            <input id="viewer-url" type="url" readonly>
+            <div class="actions">
+              <button id="copy" type="button">Sao chép</button>
+              <a id="open-viewer" target="_blank" rel="noopener">Mở máy nhận</a>
+            </div>
+          </div>
+        </section>
+
+        <section id="join-controls" class="panel join-panel" hidden>
+          <h2>Ghép đôi qua LAN</h2>
+          <form id="join-native">
+            <label for="host-address">Địa chỉ Máy phát</label>
+            <input id="host-address" autocomplete="off" placeholder="192.168.1.10:4173" required>
+            <label for="host-pin">PIN</label>
+            <input id="host-pin" inputmode="numeric" autocomplete="off" pattern="[0-9]{8}" maxlength="8" required>
+            <button class="primary" type="submit">Kết nối</button>
+          </form>
+          <details class="alternative">
+            <summary>Mở link WebRTC</summary>
+            <form id="join">
+              <label for="join-url">Link Lantern Stream</label>
+              <input id="join-url" type="url" autocomplete="off" placeholder="https://…/watch#…" required>
+              <button type="submit">Mở phiên</button>
+            </form>
+          </details>
+        </section>
+
+        <section id="viewer-controls" class="panel" hidden>
+          <h2>Phát lại</h2>
+          <button id="connect" class="primary" type="button">Kết nối lại</button>
+          <button id="sound" type="button" hidden>Bật tiếng</button>
+          <button id="fullscreen" type="button" hidden>Toàn màn hình</button>
+        </section>
+      </div>
+      <p id="status" class="status" role="status">Đang tải…</p>
+    </main>
+  </div>
+</body>
+</html>

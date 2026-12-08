@@ -1,0 +1,95 @@
+name: Release Lantern Stream (Public 0 VND Hosting)
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: linux-x86_64
+            bin_ext: ""
+          - os: windows-latest
+            target: windows-x86_64
+            bin_ext: ".exe"
+          - os: macos-latest
+            target: darwin-aarch64
+            bin_ext: ""
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux media dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libssl-dev libavcodec-dev libavutil-dev libswscale-dev libopus-dev \
+            libsdl2-dev libpipewire-0.3-dev libdbus-1-dev libpulse-dev \
+            libegl1-dev libgles2-mesa-dev libgl1-mesa-dev libgbm-dev libdrm-dev
+
+      - name: Fetch Moonlight C protocol sources
+        shell: bash
+        run: sh scripts/fetch-engines.sh client
+
+      - name: Build release binaries
+        run: cargo build --release --workspace
+
+      - name: Package platform archive
+        shell: bash
+        run: |
+          mkdir -p dist
+          VERSION="${GITHUB_REF_NAME#v}"
+          ARCHIVE="lantern-stream-${VERSION}-${{ matrix.target }}.tar.gz"
+          cp "target/release/lantern-app${{ matrix.bin_ext }}" dist/
+          cp "target/release/lantern-coord${{ matrix.bin_ext }}" dist/
+          cp packaging/linux/lantern-stream.desktop dist/ || true
+          tar -czf "dist/${ARCHIVE}" -C dist .
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  publish:
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate signed latest.json
+        env:
+          LANTERN_ED25519_PRIVKEY_PEM: ${{ secrets.LANTERN_ED25519_PRIVKEY_PEM }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 scripts/generate-update-manifest.py \
+            --version "${GITHUB_REF_NAME#v}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --artifacts-dir artifacts \
+            --out artifacts/latest.json
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*.tar.gz
+            artifacts/latest.json

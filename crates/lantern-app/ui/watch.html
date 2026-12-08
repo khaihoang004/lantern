@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Lantern Stream — Web Viewer</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #070a0f;
+      --panel: rgba(15, 22, 34, 0.88);
+      --border: rgba(255, 255, 255, 0.14);
+      --accent: #ff9f43;
+      --ok: #2ed573;
+      --warn: #ffa502;
+      --err: #ff4757;
+      --text: #eef2f7;
+      --muted: #9aa7b8;
+    }
+    * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      overflow: hidden;
+    }
+    #stage {
+      position: fixed; inset: 0;
+      display: flex; align-items: center; justify-content: center;
+      background: #04060a;
+    }
+    #screen {
+      max-width: 100%; max-height: 100%;
+      width: auto; height: auto;
+      display: block;
+      touch-action: none;
+      background: #000;
+      cursor: crosshair;
+    }
+    #hud {
+      position: fixed; top: 10px; left: 50%; transform: translateX(-50%);
+      z-index: 20;
+      display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+      padding: 8px 12px; border-radius: 12px;
+      background: var(--panel); border: 1px solid var(--border);
+      backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+      font-size: 13px; max-width: calc(100vw - 20px);
+      transition: opacity 0.2s, transform 0.2s;
+    }
+    #hud.collapsed > *:not(#btn-toggle-hud):not(.status-pill) {
+      display: none;
+    }
+    .status-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-weight: 600; white-space: nowrap;
+    }
+    .dot {
+      width: 8px; height: 8px; border-radius: 50%;
+      background: var(--warn);
+    }
+    .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .dot.err { background: var(--err); }
+    select, button {
+      background: rgba(255,255,255,0.08);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 5px 9px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button.primary {
+      background: var(--accent); color: #161006; font-weight: 700; border-color: transparent;
+    }
+    button:active { transform: scale(0.97); }
+    .stats {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px; color: var(--muted); white-space: nowrap;
+    }
+    #banner {
+      position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+      z-index: 25; padding: 10px 16px; border-radius: 10px;
+      background: rgba(22, 16, 12, 0.94); border: 1px solid var(--warn);
+      color: #ffd599; font-size: 13px; max-width: min(560px, calc(100vw - 24px));
+      text-align: center;
+    }
+    #banner[hidden] { display: none; }
+    #kbd-trap {
+      position: fixed; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0;
+    }
+    a.link-btn {
+      color: var(--muted); text-decoration: none; font-size: 12px;
+      padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border);
+    }
+    a.link-btn:hover { color: var(--text); }
+    #vpad {
+      position: fixed; inset: auto 0 12px 0; z-index: 18;
+      display: flex; justify-content: space-between; align-items: flex-end;
+      padding: 0 16px; pointer-events: none;
+    }
+    #vpad[hidden] { display: none; }
+    .vpad-cluster { display: flex; gap: 10px; align-items: center; pointer-events: auto; }
+    .vpad-stick {
+      position: relative; width: 96px; height: 96px; border-radius: 50%;
+      background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.22);
+      touch-action: none;
+    }
+    .vpad-knob {
+      position: absolute; left: 50%; top: 50%; width: 38px; height: 38px;
+      margin: -19px 0 0 -19px; border-radius: 50%;
+      background: rgba(255, 159, 67, 0.72); border: 1px solid rgba(255, 255, 255, 0.45);
+      pointer-events: none;
+    }
+    .vpad-btns { display: grid; grid-template-columns: repeat(2, 42px); gap: 8px; }
+    .vpad-btn {
+      width: 42px; height: 42px; border-radius: 50%; padding: 0; font-weight: 700;
+      background: rgba(255, 255, 255, 0.12); border: 1px solid rgba(255, 255, 255, 0.25);
+      touch-action: none;
+    }
+    .vpad-btn.active { background: var(--accent); color: #161006; }
+    .modal-backdrop {
+      position: fixed; inset: 0; z-index: 40;
+      display: grid; place-items: center;
+      background: rgba(4, 6, 10, 0.76); backdrop-filter: blur(8px);
+      padding: 16px;
+    }
+    .modal-backdrop[hidden] { display: none; }
+    .modal-card {
+      width: min(440px, 100%);
+      background: rgba(15, 22, 34, 0.96);
+      border: 1px solid var(--border);
+      border-radius: 14px; padding: 18px;
+      display: flex; flex-direction: column; gap: 12px;
+    }
+    .modal-card h3 { margin: 0; font-size: 16px; }
+    .modal-card p { margin: 0; font-size: 13px; color: var(--muted); }
+    .modal-card input, .modal-card textarea {
+      width: 100%; background: #070a0f; color: var(--text);
+      border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+      font: inherit; user-select: text; -webkit-user-select: text;
+    }
+    .modal-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <span class="status-pill">
+      <span id="dot" class="dot"></span>
+      <span id="status-text">Đang kết nối...</span>
+    </span>
+    <span id="stats" class="stats">-- FPS | -- Mbps</span>
+    <select id="sel-res" title="Độ phân giải">
+      <option value="1280x720" selected>720p</option>
+      <option value="1920x1080">1080p</option>
+      <option value="2560x1440">1440p</option>
+    </select>
+    <select id="sel-fps" title="Tần số quét">
+      <option value="60" selected>60 FPS</option>
+      <option value="120">120 FPS</option>
+    </select>
+    <select id="sel-codec" title="Codec">
+      <option value="0" selected>H.264</option>
+      <option value="1">HEVC</option>
+    </select>
+    <select id="sel-bitrate" title="Bitrate">
+      <option value="8000">8 Mbps</option>
+      <option value="12000" selected>12 Mbps</option>
+      <option value="24000">24 Mbps</option>
+    </select>
+    <button id="btn-apply" class="primary" type="button">Bắt đầu</button>
+    <button id="btn-touch" type="button">Touch: Tuyệt đối</button>
+    <button id="btn-audio" type="button">Âm thanh: Bật</button>
+    <button id="btn-vpad" type="button">Tay cầm ảo</button>
+    <button id="btn-kbd" type="button">Bàn phím</button>
+    <button id="btn-clip" type="button">Clipboard</button>
+    <button id="btn-idr" type="button">Sync</button>
+    <button id="btn-full" type="button">Toàn màn hình</button>
+    <button id="btn-toggle-hud" type="button">Thu gọn</button>
+    <a class="link-btn" href="/">Dashboard</a>
+  </div>
+
+  <div id="stage">
+    <canvas id="screen" width="1280" height="720"></canvas>
+  </div>
+
+  <div id="vpad" hidden>
+    <div class="vpad-cluster">
+      <div id="vpad-stick-l" class="vpad-stick" title="Left Analog"><div class="vpad-knob"></div></div>
+      <div class="vpad-btns">
+        <button class="vpad-btn" data-mask="256" type="button">LB</button>
+        <button class="vpad-btn" data-trigger="lt" type="button">LT</button>
+        <button class="vpad-btn" data-mask="32" type="button">Back</button>
+        <button class="vpad-btn" data-mask="16" type="button">Start</button>
+      </div>
+    </div>
+    <div class="vpad-cluster">
+      <div class="vpad-btns">
+        <button class="vpad-btn" data-mask="32768" type="button">Y</button>
+        <button class="vpad-btn" data-mask="8192" type="button">B</button>
+        <button class="vpad-btn" data-mask="16384" type="button">X</button>
+        <button class="vpad-btn" data-mask="4096" type="button">A</button>
+        <button class="vpad-btn" data-mask="512" type="button">RB</button>
+        <button class="vpad-btn" data-trigger="rt" type="button">RT</button>
+      </div>
+      <div id="vpad-stick-r" class="vpad-stick" title="Right Analog"><div class="vpad-knob"></div></div>
+    </div>
+  </div>
+  <div id="lobby-modal" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <h3>🛡️ Phòng yêu cầu Host duyệt vào</h3>
+      <p id="lobby-status">Chủ phòng đang bật Strict Accept. Nhập tên của bạn để gửi yêu cầu tham gia.</p>
+      <input id="lobby-name" type="text" maxlength="48" placeholder="Tên hiển thị của bạn (vd: Khải - Tablet)" />
+      <div class="modal-actions">
+        <button id="btn-knock" class="primary" type="button">Xin vào phòng</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="clip-modal" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <h3>📋 Đồng bộ Clipboard 2 chiều</h3>
+      <p id="clip-status">Gửi văn bản sang Host hoặc lấy nội dung mới nhất từ Host.</p>
+      <textarea id="clip-text" rows="4" placeholder="Nhập hoặc dán nội dung clipboard..."></textarea>
+      <div class="modal-actions">
+        <button id="btn-clip-pull" type="button">Lấy từ Host</button>
+        <button id="btn-clip-push" class="primary" type="button">Gửi sang Host</button>
+        <button id="btn-clip-close" type="button">Đóng</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="banner" hidden></div>
+  <input id="kbd-trap" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" />
+  <script src="/watch.js"></script>
+</body>
+</html>

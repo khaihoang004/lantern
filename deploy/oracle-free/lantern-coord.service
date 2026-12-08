@@ -1,0 +1,17 @@
+[Unit]
+Description=Lantern Stream Coordinator & Zero-Trust UDP Relay (:4180 / :4181)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lantern
+Group=lantern
+ExecStart=/usr/local/bin/lantern-coord --listen 0.0.0.0:4180 --udp-relay 0.0.0.0:4181
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target

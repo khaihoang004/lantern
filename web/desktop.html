@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Lantern Stream</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/desktop.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"></span><span>Lantern<span class="brand-secondary"> Stream</span></span></a>
+      <nav aria-label="Chế độ">
+        <a class="desktop-nav" href="/" aria-current="page">Chơi từ xa</a>
+        <a class="desktop-nav" href="/browser?room=1">Tạo phòng xem</a>
+      </nav>
+    </aside>
+    <main>
+      <header class="top">
+        <div><h1>Chơi từ xa</h1><p>Quản lý Máy phát và Máy nhận trên máy này.</p></div>
+      </header>
+      <div class="desktop-grid">
+        <section id="host-panel" class="panel desktop-panel" hidden>
+          <div class="desktop-heading">
+            <div><p class="engine-label">Sunshine</p><h2>Máy phát</h2></div>
+            <span id="host-state" class="badge"></span>
+          </div>
+          <p>Phát game và desktop để Moonlight kết nối.</p>
+          <label for="host-scope">Kết nối từ</label>
+          <select id="host-scope">
+            <option value="lan">Thiết bị trong mạng</option>
+            <option value="local">Chỉ máy này</option>
+            <option value="internet">Internet · mở cổng tự động</option>
+          </select>
+          <p id="internet-help" hidden>Sunshine sẽ thử mở cổng stream qua UPnP. Cần IPv4 công khai và router hỗ trợ.</p>
+          <div id="public-address-panel" class="invitation" hidden>
+            <button id="lookup-ip" type="button">Lấy IPv4 công khai qua ipify</button>
+            <label id="public-address-label" for="public-address" hidden>Nhập IPv4 này vào Moonlight</label>
+            <input id="public-address" readonly hidden>
+            <p id="public-address-status" role="status"></p>
+          </div>
+          <div class="actions">
+            <button id="host-start" class="primary" type="button">Bật Máy phát</button>
+            <button id="host-stop" class="danger" type="button" hidden>Dừng Máy phát</button>
+            <a id="host-settings" href="https://127.0.0.1:47990/" target="_blank" rel="noopener" hidden>Cài đặt và ghép PIN</a>
+          </div>
+        </section>
+        <section id="client-panel" class="panel desktop-panel" hidden>
+          <div class="desktop-heading">
+            <div><p class="engine-label">Moonlight Qt</p><h2>Máy nhận</h2></div>
+            <span id="client-state" class="badge"></span>
+          </div>
+          <p>Mở Máy nhận để chọn host và bắt đầu chơi.</p>
+          <form id="watch-invite">
+            <label for="watch-link">Hoặc vào phòng xem</label>
+            <input id="watch-link" type="url" placeholder="Dán link mời" required>
+            <button type="submit">Vào phòng</button>
+          </form>
+          <div class="actions">
+            <button id="client-start" class="primary" type="button">Mở Máy nhận</button>
+            <button id="client-stop" class="danger" type="button" hidden>Đóng Máy nhận</button>
+          </div>
+        </section>
+      </div>
+      <p id="engine-status" class="status" role="status">Đang kiểm tra engine…</p>
+    </main>
+  </div>
+</body>
+</html>

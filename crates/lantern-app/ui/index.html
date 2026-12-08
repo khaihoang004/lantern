@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Lantern Stream</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <div class="app-layout">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">L</div>
+        <div>
+          <h1>Lantern Stream</h1>
+          <p>Zero-Copy Remote Desktop · LAN / P2P / Relay</p>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" aria-label="Chế độ giao diện">
+        <button type="button" class="nav-tab active" data-tab="connect">Kết nối nhanh</button>
+        <button type="button" class="nav-tab" data-tab="dashboard">Dashboard</button>
+        <button type="button" class="nav-tab" data-tab="settings">Bảo mật &amp; Cài đặt</button>
+      </nav>
+
+      <div class="topbar-right">
+        <button id="btn-theme" type="button" class="mode-switch" title="Đổi giao diện Sáng / Tối">
+          🌙 Dark
+        </button>
+        <button id="btn-security-mode" type="button" class="mode-switch" title="Chuyển chế độ Nhanh / Bảo mật">
+          ⚡ Quick Mode
+        </button>
+        <div id="telemetry-pill" class="pill">Chưa phát</div>
+      </div>
+    </header>
+
+    <!-- TAB 1: Celestial-inspired Quick Connect & Share -->
+    <section id="view-connect" class="view-pane">
+      <div class="connect-hero">
+        <!-- Share Card -->
+        <article class="celestial-card">
+          <div class="celestial-head">
+            <div>
+              <h2>Chia sẻ màn hình (Host)</h2>
+              <p>Bật máy phát để chia sẻ màn hình, âm thanh và điều khiển từ xa.</p>
+            </div>
+            <span id="host-badge" class="badge">Đang tắt</span>
+          </div>
+
+          <div class="row">
+            <button id="btn-host-start" type="button" class="emerald big">▶ Bắt đầu chia sẻ</button>
+            <button id="btn-host-stop" type="button" class="danger big" hidden>⏹ Dừng chia sẻ</button>
+          </div>
+
+          <div id="host-share-box" class="code-spotlight" hidden>
+            <div class="code-meta-row">
+              <span class="muted" style="margin:0">Mã phòng P2P (9 số)</span>
+              <span id="host-pin-badge" class="badge">PIN: ----</span>
+            </div>
+            <div id="host-code-display" class="code-big">--- --- ---</div>
+            <div class="row">
+              <button id="btn-host-code" type="button" class="primary" style="flex:1">Lấy mã 9 số P2P</button>
+              <button id="btn-copy-code" type="button">Copy mã</button>
+              <button id="btn-copy-invite" type="button">Copy Link Web</button>
+              <button id="btn-host-pin" type="button" hidden>Đổi PIN</button>
+            </div>
+          </div>
+
+          <div id="guest-accept-box" class="code-spotlight" hidden style="border-color:rgba(245,158,11,0.5)">
+            <div class="code-meta-row">
+              <strong style="font-size:13px;color:var(--warn)">🛡️ Có khách đang xin vào phòng</strong>
+              <span class="badge">Strict Accept</span>
+            </div>
+            <div id="guest-accept-list" class="stack"></div>
+          </div>
+
+          <div class="quick-toggles">
+            <button type="button" class="toggle-chip active" data-perm="audio">🔊 Âm thanh</button>
+            <button type="button" class="toggle-chip active" data-perm="input">🖱️ Chuột &amp; Phím</button>
+            <button type="button" class="toggle-chip active" data-perm="gamepad">🎮 Tay cầm</button>
+            <button type="button" class="toggle-chip active" data-perm="clipboard">📋 Clipboard</button>
+            <a href="/watch" class="pill" style="margin-left:auto">Mở Web Viewer ↗</a>
+          </div>
+
+          <p id="host-status" class="muted">Sẵn sàng chia sẻ với độ trễ phần cứng (PipeWire + NVENC/VA-API).</p>
+        </article>
+
+        <!-- Join Card -->
+        <article class="celestial-card">
+          <div class="celestial-head">
+            <div>
+              <h2>Kết nối máy khác (Join)</h2>
+              <p>Nhập mã 9 số, dán Link mời hoặc chọn máy cùng mạng · <kbd>Ctrl+K</kbd></p>
+            </div>
+            <button id="btn-discover" type="button">Quét LAN</button>
+          </div>
+
+          <form id="quick-join-form" class="stack">
+            <input id="quick-target" type="text" placeholder="Mã 9 số (vd: 482910375) hoặc IP LAN / Tailscale" required>
+            <div class="row">
+              <input id="quick-pin" type="text" inputmode="numeric" maxlength="6" placeholder="PIN 4 số (nếu phòng có bật bảo mật)">
+              <button type="submit" class="primary" style="min-width:140px">Kết nối ngay</button>
+            </div>
+            <p id="quick-join-status" class="muted"></p>
+          </form>
+
+          <div class="divider"></div>
+
+          <div class="card-head" style="margin-bottom:4px">
+            <h3>Máy gần đây &amp; Cùng mạng LAN</h3>
+            <span class="muted" style="margin:0">Bấm để vào ngay</span>
+          </div>
+          <div id="hosts-list-quick" class="list"></div>
+        </article>
+      </div>
+    </section>
+
+    <!-- TAB 2: Crypto/Exchange-inspired Pro Dashboard -->
+    <section id="view-dashboard" class="view-pane" hidden>
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Tốc độ khung hình (Render / Decode)</div>
+          <div id="kpi-fps" class="kpi-value">-- FPS</div>
+          <div id="kpi-fps-sub" class="kpi-sub">Chờ phiên stream</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Độ trễ mạng (RTT / Jitter)</div>
+          <div id="kpi-rtt" class="kpi-value">-- ms</div>
+          <div id="kpi-rtt-sub" class="kpi-sub">LAN / P2P / Relay</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Xử lý GPU (Decode / Encode)</div>
+          <div id="kpi-gpu" class="kpi-value">-- ms</div>
+          <div id="kpi-gpu-sub" class="kpi-sub">Zero-Copy Pipeline</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Băng thông &amp; Drop</div>
+          <div id="kpi-bw" class="kpi-value">25 Mbps</div>
+          <div id="kpi-bw-sub" class="kpi-sub">Drop: 0 frames</div>
+        </div>
+      </div>
+
+      <div class="bento-grid">
+        <section class="card">
+          <div class="card-head">
+            <h2>Cấu hình &amp; Khởi chạy phiên (Native Client)</h2>
+            <button id="btn-stop" type="button" class="danger" hidden>Dừng stream</button>
+          </div>
+
+          <div class="controls">
+            <label>Máy đích
+              <select id="play-host"></select>
+            </label>
+            <label>Ứng dụng / Màn hình
+              <div class="row">
+                <select id="play-app"></select>
+                <button id="btn-load-apps" type="button">Tải danh sách</button>
+              </div>
+            </label>
+            <div class="row-3">
+              <label>Độ phân giải
+                <select id="play-res">
+                  <option value="1920x1080" selected>1920 × 1080</option>
+                  <option value="2560x1440">2560 × 1440</option>
+                  <option value="1280x720">1280 × 720</option>
+                </select>
+              </label>
+              <label>FPS
+                <select id="play-fps">
+                  <option value="60" selected>60 FPS</option>
+                  <option value="90">90 FPS</option>
+                  <option value="120">120 FPS</option>
+                  <option value="144">144 FPS</option>
+                  <option value="180">180 FPS</option>
+                </select>
+              </label>
+              <label>Codec
+                <select id="play-codec">
+                  <option value="auto" selected>Tự động (HEVC/H.264)</option>
+                  <option value="hevc">HEVC (H.265)</option>
+                  <option value="h264">H.264</option>
+                  <option value="av1">AV1</option>
+                </select>
+              </label>
+            </div>
+            <div class="row">
+              <label style="flex:1">Bitrate (kbps)
+                <input id="play-bitrate" type="number" min="2000" max="150000" step="1000" value="25000">
+              </label>
+              <label class="check"><input id="play-vsync" type="checkbox"> VSync</label>
+              <label class="check"><input id="play-fullscreen" type="checkbox"> Toàn màn hình</label>
+            </div>
+            <button id="btn-play" type="button" class="primary big">Bắt đầu chơi</button>
+            <p id="play-status" class="muted"></p>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Danh sách máy &amp; Ghép đôi thủ công</h2>
+          </div>
+          <div id="hosts-list" class="list"></div>
+
+          <form id="pair-form" class="stack" style="margin-top:14px">
+            <h3 style="margin:0;font-size:13px;color:var(--muted)">Ghép IP trực tiếp (LAN / Tailscale / ZeroTier)</h3>
+            <div class="row">
+              <input id="pair-host" type="text" placeholder="IP LAN / Tailscale" required>
+              <input id="pair-pin" type="text" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" placeholder="PIN 4 số" required>
+              <button type="submit" class="primary">Ghép PIN</button>
+            </div>
+            <p id="pair-status" class="muted"></p>
+          </form>
+
+          <form id="code-form" class="stack" style="margin-top:10px">
+            <h3 style="margin:0;font-size:13px;color:var(--muted)">Kết nối qua Mã 9 số (P2P / Relay)</h3>
+            <div class="row">
+              <input id="code-value" type="text" inputmode="numeric" pattern="[0-9]{9}" maxlength="9" placeholder="Mã 9 số" required>
+              <input id="code-pin" type="text" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" placeholder="PIN 4 số" required>
+              <button type="submit" class="primary">Kết nối</button>
+            </div>
+            <p id="code-status" class="muted"></p>
+          </form>
+        </section>
+
+        <section class="card full">
+          <div class="card-head">
+            <h2>Hạ tầng mạng &amp; Giao diện mạng trên máy này</h2>
+          </div>
+          <div id="net-summary" class="net-grid"></div>
+        </section>
+      </div>
+    </section>
+
+    <!-- TAB 3: Security & Settings -->
+    <section id="view-settings" class="view-pane" hidden>
+      <div class="bento-grid">
+        <section class="card">
+          <div class="card-head">
+            <h2>Chế độ Bảo mật (Quick vs Strict)</h2>
+          </div>
+          <div class="stack">
+            <label class="check" style="padding-top:0">
+              <input id="opt-strict-pin" type="checkbox"> Bắt buộc kiểm tra PIN chặt &amp; khóa sau 3 lần sai
+            </label>
+            <label class="check" style="padding-top:0">
+              <input id="opt-host-accept" type="checkbox"> Hỏi xác nhận trên máy Host (Accept/Deny Popup) trước khi cho Web vào
+            </label>
+            <label class="check" style="padding-top:0">
+              <input id="opt-view-only" type="checkbox"> Mặc định Chỉ xem (View-Only, khóa chuột/phím khách)
+            </label>
+            <label class="check" style="padding-top:0">
+              <input id="opt-no-relay" type="checkbox"> Chặn Relay công cộng (chỉ cho phép LAN / Tailscale / P2P)
+            </label>
+            <p class="muted">Mọi kết nối video/audio/input đều mã hóa đầu-cuối AES-GCM (SS_ENC 0x07).</p>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Trạm ghép nối P2P (Coordinator &amp; Relay)</h2>
+          </div>
+          <div class="stack">
+            <label>Coordinator URL (Host)
+              <input id="host-coord" type="text" value="http://127.0.0.1:4180" placeholder="https://coord.lanternstream.app">
+            </label>
+            <label>Coordinator URL (Client)
+              <input id="code-coord" type="text" value="http://127.0.0.1:4180" placeholder="https://coord.lanternstream.app">
+            </label>
+            <label>Custom / Friend Relay (tùy chọn)
+              <input id="custom-relay" type="text" placeholder="vd: relay.nhomban.dev:4181">
+            </label>
+            <button id="btn-save-policy" type="button" class="primary">Lưu cấu hình kết nối &amp; bảo mật</button>
+            <p id="policy-status" class="muted">Mặc định trỏ về Coordinator nội bộ hoặc Cloudflare/Oracle khi phát hành.</p>
+          </div>
+        </section>
+
+        <section class="card full">
+          <div class="card-head">
+            <h2>Phiên bản &amp; Tự động cập nhật (GitHub Releases Ed25519)</h2>
+            <span id="app-ver-badge" class="badge">v0.2.0</span>
+          </div>
+          <div class="row">
+            <input id="update-manifest-url" type="text" placeholder="https://github.com/khaihoang004/latern/releases/latest/download/latest.json">
+            <button id="btn-check-update" type="button">Kiểm tra cập nhật</button>
+          </div>
+          <p id="update-status" class="muted">Hỗ trợ kiểm tra bản mới qua `latest.json` kèm xác minh chữ ký Ed25519.</p>
+        </section>
+      </div>
+    </section>
+  </div>
+</body>
+</html>

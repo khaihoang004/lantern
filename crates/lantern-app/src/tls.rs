@@ -1,0 +1,314 @@
+use std::future::Future;
+use std::io::{self, Read, Write};
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use axum::serve::Listener;
+use lantern_net::interfaces::list_ranked_interfaces;
+use openssl::asn1::Asn1Time;
+use openssl::bn::BigNum;
+use openssl::hash::MessageDigest;
+use openssl::nid::Nid;
+use openssl::pkey::PKey;
+use openssl::rsa::Rsa;
+use openssl::ssl::{ErrorCode, Ssl, SslAcceptor, SslMethod};
+use openssl::x509::extension::SubjectAlternativeName;
+use openssl::x509::{X509NameBuilder, X509};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+
+struct TokioTcpSync {
+    inner: TcpStream,
+    cx_ptr: usize,
+}
+
+impl TokioTcpSync {
+    fn new(inner: TcpStream) -> Self {
+        Self { inner, cx_ptr: 0 }
+    }
+
+    fn with_cx<F, R>(&mut self, cx: &mut Context<'_>, f: F) -> R
+    where
+        F: FnOnce(&mut Self) -> R,
+    {
+        self.cx_ptr = (cx as *mut Context<'_>) as usize;
+        let out = f(self);
+        self.cx_ptr = 0;
+        out
+    }
+
+    fn cx_mut(&mut self) -> Option<&mut Context<'_>> {
+        if self.cx_ptr == 0 {
+            None
+        } else {
+            Some(unsafe { &mut *(self.cx_ptr as *mut Context<'_>) })
+        }
+    }
+}
+
+impl Read for TokioTcpSync {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(cx) = (unsafe { (self.cx_ptr as *mut Context<'_>).as_mut() }) else {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        };
+        loop {
+            match self.inner.poll_read_ready(cx) {
+                Poll::Pending => return Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Ready(Ok(())) => match self.inner.try_read(buf) {
+                    Ok(n) => return Ok(n),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) => return Err(e),
+                },
+            }
+        }
+    }
+}
+
+impl Write for TokioTcpSync {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let Some(cx) = (unsafe { (self.cx_ptr as *mut Context<'_>).as_mut() }) else {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        };
+        loop {
+            match self.inner.poll_write_ready(cx) {
+                Poll::Pending => return Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Ready(Ok(())) => match self.inner.try_write(buf) {
+                    Ok(n) => return Ok(n),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) => return Err(e),
+                },
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let _ = self.cx_mut();
+        Ok(())
+    }
+}
+
+enum SslState {
+    Accepting(openssl::ssl::SslStream<TokioTcpSync>),
+    Ready(openssl::ssl::SslStream<TokioTcpSync>),
+    Broken,
+}
+
+pub struct AsyncTlsStream {
+    state: SslState,
+}
+
+impl AsyncTlsStream {
+    fn from_tcp(tcp: TcpStream, ssl: Ssl) -> Self {
+        let _ = tcp.set_nodelay(true);
+        let sync = TokioTcpSync::new(tcp);
+        match openssl::ssl::SslStream::new(ssl, sync) {
+            Ok(s) => Self {
+                state: SslState::Accepting(s),
+            },
+            Err(_) => Self { state: SslState::Broken },
+        }
+    }
+
+    fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.state {
+            SslState::Ready(_) => Poll::Ready(Ok(())),
+            SslState::Broken => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "TLS stream broken",
+            ))),
+            SslState::Accepting(_) => {
+                let SslState::Accepting(mut stream) = std::mem::replace(&mut self.state, SslState::Broken) else {
+                    unreachable!();
+                };
+                stream.get_mut().cx_ptr = (cx as *mut Context<'_>) as usize;
+                let res = stream.accept();
+                stream.get_mut().cx_ptr = 0;
+                match res {
+                    Ok(()) => {
+                        self.state = SslState::Ready(stream);
+                        Poll::Ready(Ok(()))
+                    }
+                    Err(e) if matches!(e.code(), ErrorCode::WANT_READ | ErrorCode::WANT_WRITE) => {
+                        self.state = SslState::Accepting(stream);
+                        Poll::Pending
+                    }
+                    Err(e) => {
+                        self.state = SslState::Broken;
+                        Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            format!("TLS handshake error: {e}"),
+                        )))
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl AsyncRead for AsyncTlsStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if let Poll::Pending = self.poll_handshake(cx)? {
+            return Poll::Pending;
+        }
+        let SslState::Ready(stream) = &mut self.state else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "TLS not ready",
+            )));
+        };
+        let dst = buf.initialize_unfilled();
+        let res = stream.get_mut().with_cx(cx, |_| {});
+        let _ = res;
+        stream.get_mut().cx_ptr = (cx as *mut Context<'_>) as usize;
+        let r = stream.read(dst);
+        stream.get_mut().cx_ptr = 0;
+        match r {
+            Ok(n) => {
+                buf.advance(n);
+                Poll::Ready(Ok(()))
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Poll::Pending,
+            Err(e) => Poll::Ready(Err(e)),
+        }
+    }
+}
+
+impl AsyncWrite for AsyncTlsStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if let Poll::Pending = self.poll_handshake(cx)? {
+            return Poll::Pending;
+        }
+        let SslState::Ready(stream) = &mut self.state else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "TLS not ready",
+            )));
+        };
+        stream.get_mut().cx_ptr = (cx as *mut Context<'_>) as usize;
+        let w = stream.write(buf);
+        stream.get_mut().cx_ptr = 0;
+        match w {
+            Ok(n) => Poll::Ready(Ok(n)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Poll::Pending,
+            Err(e) => Poll::Ready(Err(e)),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let SslState::Ready(stream) = &mut self.state {
+            stream.get_mut().cx_ptr = (cx as *mut Context<'_>) as usize;
+            let f = stream.flush();
+            stream.get_mut().cx_ptr = 0;
+            return match f {
+                Ok(()) => Poll::Ready(Ok(())),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Poll::Pending,
+                Err(e) => Poll::Ready(Err(e)),
+            };
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let SslState::Ready(stream) = &mut self.state {
+            stream.get_mut().cx_ptr = (cx as *mut Context<'_>) as usize;
+            let s = stream.shutdown();
+            stream.get_mut().cx_ptr = 0;
+            return match s {
+                Ok(_) => Poll::Ready(Ok(())),
+                Err(e) => match e.into_io_error() {
+                    Ok(ioe) if ioe.kind() == io::ErrorKind::WouldBlock => Poll::Pending,
+                    _ => Poll::Ready(Ok(())),
+                },
+            };
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+pub struct TlsListener {
+    inner: TcpListener,
+    acceptor: SslAcceptor,
+}
+
+impl TlsListener {
+    pub fn new(inner: TcpListener) -> anyhow::Result<Self> {
+        let rsa = Rsa::generate(2048)?;
+        let pkey = PKey::from_rsa(rsa)?;
+        let mut name = X509NameBuilder::new()?;
+        name.append_entry_by_nid(Nid::COMMONNAME, "Lantern Stream Web")?;
+        let name = name.build();
+
+        let mut builder = X509::builder()?;
+        builder.set_version(2)?;
+        let mut serial = BigNum::new()?;
+        serial.rand(64, openssl::bn::MsbOption::MAYBE_ZERO, false)?;
+        let asn1_serial = serial.to_asn1_integer()?;
+        builder.set_serial_number(&asn1_serial)?;
+        builder.set_subject_name(&name)?;
+        builder.set_issuer_name(&name)?;
+        builder.set_pubkey(&pkey)?;
+        let nb = Asn1Time::days_from_now(0)?;
+        let na = Asn1Time::days_from_now(3650)?;
+        builder.set_not_before(&nb)?;
+        builder.set_not_after(&na)?;
+
+        let mut san = SubjectAlternativeName::new();
+        san.dns("localhost").ip("127.0.0.1");
+        for iface in list_ranked_interfaces() {
+            if !iface.ip.is_loopback() {
+                san.ip(&iface.ip.to_string());
+            }
+        }
+        let ctx = builder.x509v3_context(None, None);
+        let ext = san.build(&ctx)?;
+        builder.append_extension(ext)?;
+        builder.sign(&pkey, MessageDigest::sha256())?;
+        let cert = builder.build();
+
+        let mut acc = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())?;
+        acc.set_private_key(&pkey)?;
+        acc.set_certificate(&cert)?;
+        acc.check_private_key()?;
+        Ok(Self {
+            inner,
+            acceptor: acc.build(),
+        })
+    }
+}
+
+impl Listener for TlsListener {
+    type Io = AsyncTlsStream;
+    type Addr = SocketAddr;
+
+    fn accept(&mut self) -> impl Future<Output = (Self::Io, Self::Addr)> + Send {
+        async move {
+            loop {
+                match self.inner.accept().await {
+                    Ok((tcp, addr)) => {
+                        if let Ok(ssl) = Ssl::new(self.acceptor.context()) {
+                            return (AsyncTlsStream::from_tcp(tcp, ssl), addr);
+                        }
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
