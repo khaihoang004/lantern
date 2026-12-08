@@ -1772,6 +1772,10 @@ int lantern_host_test_fec_bench(uint32_t frames, uint32_t* a, uint32_t* b, uint3
     (void)frames; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f;
     return -1;
 }
+int lantern_host_test_cuda_tex_bench(int w, int h, uint32_t* out_copy_us, uint32_t* out_tex_us, uint32_t* out_mismatch) {
+    (void)w; (void)h; (void)out_copy_us; (void)out_tex_us; (void)out_mismatch;
+    return -1;
+}
 int lantern_host_test_vaapi_bgrx_dmabuf(int w, int h, uint32_t* a, uint32_t* b, uint32_t* c) {
     (void)w; (void)h; (void)a; (void)b; (void)c;
     return -1;

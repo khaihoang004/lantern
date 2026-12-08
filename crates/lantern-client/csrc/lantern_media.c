@@ -273,6 +273,22 @@ static enum AVPixelFormat get_hw_format(AVCodecContext* ctx, const enum AVPixelF
 }
 
 static bool init_hw_decoder(AVCodecContext* ctx, const AVCodec* codec) {
+#ifdef _WIN32
+    static const enum AVHWDeviceType win_first[] = {
+        AV_HWDEVICE_TYPE_D3D11VA,
+        AV_HWDEVICE_TYPE_CUDA,
+        AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
+        AV_HWDEVICE_TYPE_VAAPI,
+        AV_HWDEVICE_TYPE_NONE,
+    };
+    const enum AVHWDeviceType* candidates = win_first;
+#elif defined(__APPLE__)
+    static const enum AVHWDeviceType mac_first[] = {
+        AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
+        AV_HWDEVICE_TYPE_NONE,
+    };
+    const enum AVHWDeviceType* candidates = mac_first;
+#else
     static const enum AVHWDeviceType cuda_first[] = {
         AV_HWDEVICE_TYPE_CUDA,
         AV_HWDEVICE_TYPE_VAAPI,
@@ -289,25 +305,7 @@ static bool init_hw_decoder(AVCodecContext* ctx, const AVCodec* codec) {
         AV_HWDEVICE_TYPE_D3D11VA,
         AV_HWDEVICE_TYPE_NONE,
     };
-    static const enum AVHWDeviceType win_first[] = {
-        AV_HWDEVICE_TYPE_D3D11VA,
-        AV_HWDEVICE_TYPE_CUDA,
-        AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
-        AV_HWDEVICE_TYPE_VAAPI,
-        AV_HWDEVICE_TYPE_NONE,
-    };
-    static const enum AVHWDeviceType mac_first[] = {
-        AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
-        AV_HWDEVICE_TYPE_NONE,
-    };
-    (void)win_first;
-    (void)mac_first;
     const enum AVHWDeviceType* candidates =
-#ifdef _WIN32
-        win_first;
-#elif defined(__APPLE__)
-        mac_first;
-#else
         (g_state.gl_zerocopy && !g_state.gl_is_nvidia) ? vaapi_first : cuda_first;
 #endif
 
