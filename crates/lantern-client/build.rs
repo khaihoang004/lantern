@@ -23,18 +23,19 @@ fn main() {
 
     let openssl = pkg_config::Config::new()
         .atleast_version("1.1")
+        .cargo_metadata(false)
         .probe("libcrypto")
         .expect("libcrypto (OpenSSL dev headers) required");
-    let avcodec = pkg_config::probe_library("libavcodec").expect("libavcodec-dev required");
-    let avutil = pkg_config::probe_library("libavutil").expect("libavutil-dev required");
-    let swscale = pkg_config::probe_library("libswscale").expect("libswscale-dev required");
-    let sdl2 = pkg_config::probe_library("sdl2").expect("libsdl2-dev required");
-    let opus = pkg_config::probe_library("opus").expect("libopus-dev required");
+    let avcodec = pkg_config::Config::new().cargo_metadata(false).probe("libavcodec").expect("libavcodec-dev required");
+    let avutil = pkg_config::Config::new().cargo_metadata(false).probe("libavutil").expect("libavutil-dev required");
+    let swscale = pkg_config::Config::new().cargo_metadata(false).probe("libswscale").expect("libswscale-dev required");
+    let sdl2 = pkg_config::Config::new().cargo_metadata(false).probe("sdl2").expect("libsdl2-dev required");
+    let opus = pkg_config::Config::new().cargo_metadata(false).probe("opus").expect("libopus-dev required");
     let (egl, gl, drm) = if target_os == "linux" {
         (
-            Some(pkg_config::probe_library("egl").expect("libegl-dev required")),
-            Some(pkg_config::probe_library("gl").expect("libgl-dev required")),
-            Some(pkg_config::probe_library("libdrm").expect("libdrm-dev required")),
+            Some(pkg_config::Config::new().cargo_metadata(false).probe("egl").expect("libegl-dev required")),
+            Some(pkg_config::Config::new().cargo_metadata(false).probe("gl").expect("libgl-dev required")),
+            Some(pkg_config::Config::new().cargo_metadata(false).probe("libdrm").expect("libdrm-dev required")),
         )
     } else {
         (None, None, None)
@@ -105,9 +106,8 @@ fn main() {
     ml_build.file(ml_root.join("nanors").join("rs.c"));
     ml_build.file(ml_root.join("nanors").join("deps").join("obl").join("oblas_common.c"));
     ml_build.file(ml_root.join("nanors").join("deps").join("obl").join("oblas_lite.c"));
-    ml_build.compile("moonlight_common_c");
-
-    // 2. Compile Lantern media + SDL2/FFmpeg/Opus bridge
+    // Configure Lantern media + SDL2/FFmpeg/Opus bridge, then compile BEFORE moonlight_common_c
+    // and pkg-config libs so single-pass GNU ld resolves dependencies left-to-right.
     let mut media_build = cc::Build::new();
     media_build
         .std("gnu11")
@@ -127,6 +127,22 @@ fn main() {
     }
     media_build.file(manifest_dir.join("csrc").join("lantern_media.c"));
     media_build.compile("lantern_media");
+    ml_build.compile("moonlight_common_c");
+
+    pkg_config::probe_library("libavcodec").expect("libavcodec-dev required");
+    pkg_config::probe_library("libavutil").expect("libavutil-dev required");
+    pkg_config::probe_library("libswscale").expect("libswscale-dev required");
+    pkg_config::probe_library("sdl2").expect("libsdl2-dev required");
+    pkg_config::probe_library("opus").expect("libopus-dev required");
+    pkg_config::Config::new()
+        .atleast_version("1.1")
+        .probe("libcrypto")
+        .expect("libcrypto (OpenSSL dev headers) required");
+    if target_os == "linux" {
+        pkg_config::probe_library("egl").expect("libegl-dev required");
+        pkg_config::probe_library("gl").expect("libgl-dev required");
+        pkg_config::probe_library("libdrm").expect("libdrm-dev required");
+    }
 
     if target_os == "linux" {
         println!("cargo:rustc-link-lib=dl");

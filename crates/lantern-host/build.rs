@@ -23,21 +23,22 @@ fn main() {
 
     let openssl = pkg_config::Config::new()
         .atleast_version("1.1")
+        .cargo_metadata(false)
         .probe("libcrypto")
         .expect("libcrypto required");
-    let avcodec = pkg_config::probe_library("libavcodec").expect("libavcodec-dev required");
-    let avutil = pkg_config::probe_library("libavutil").expect("libavutil-dev required");
-    let swscale = pkg_config::probe_library("libswscale").expect("libswscale-dev required");
-    let opus = pkg_config::probe_library("opus").expect("libopus-dev required");
+    let avcodec = pkg_config::Config::new().cargo_metadata(false).probe("libavcodec").expect("libavcodec-dev required");
+    let avutil = pkg_config::Config::new().cargo_metadata(false).probe("libavutil").expect("libavutil-dev required");
+    let swscale = pkg_config::Config::new().cargo_metadata(false).probe("libswscale").expect("libswscale-dev required");
+    let opus = pkg_config::Config::new().cargo_metadata(false).probe("opus").expect("libopus-dev required");
     let (pipewire, dbus, pulse, egl, gles, gbm, drm) = if target_os == "linux" {
         (
-            Some(pkg_config::probe_library("libpipewire-0.3").expect("libpipewire-0.3-dev required")),
-            Some(pkg_config::probe_library("dbus-1").expect("libdbus-1-dev required")),
-            Some(pkg_config::probe_library("libpulse-simple").expect("libpulse-dev required")),
-            Some(pkg_config::probe_library("egl").expect("libegl-dev required")),
-            Some(pkg_config::probe_library("glesv2").expect("libgles2-mesa-dev required")),
-            Some(pkg_config::probe_library("gbm").expect("libgbm-dev required")),
-            Some(pkg_config::probe_library("libdrm").expect("libdrm-dev required")),
+            Some(pkg_config::Config::new().cargo_metadata(false).probe("libpipewire-0.3").expect("libpipewire-0.3-dev required")),
+            Some(pkg_config::Config::new().cargo_metadata(false).probe("dbus-1").expect("libdbus-1-dev required")),
+            Some(pkg_config::Config::new().cargo_metadata(false).probe("libpulse-simple").expect("libpulse-dev required")),
+            Some(pkg_config::Config::new().cargo_metadata(false).probe("egl").expect("libegl-dev required")),
+            Some(pkg_config::Config::new().cargo_metadata(false).probe("glesv2").expect("libgles2-mesa-dev required")),
+            Some(pkg_config::Config::new().cargo_metadata(false).probe("gbm").expect("libgbm-dev required")),
+            Some(pkg_config::Config::new().cargo_metadata(false).probe("libdrm").expect("libdrm-dev required")),
         )
     } else {
         (None, None, None, None, None, None, None)
@@ -93,9 +94,8 @@ fn main() {
     proto_build.file(ml_root.join("nanors").join("rs.c"));
     proto_build.file(ml_root.join("nanors").join("deps").join("obl").join("oblas_common.c"));
     proto_build.file(ml_root.join("nanors").join("deps").join("obl").join("oblas_lite.c"));
-    proto_build.compile("lantern_host_proto");
-
-    // 2. Compile Lantern Host media engine (Linux PipeWire/NVENC/VAAPI or Windows DXGI/GDI)
+    // Configure Lantern Host media engine, then compile BEFORE lantern_host_proto
+    // and pkg-config libs so single-pass GNU ld resolves dependencies left-to-right.
     let mut host_build = cc::Build::new();
     host_build
         .std("gnu11")
@@ -132,6 +132,25 @@ fn main() {
         host_build.file(manifest_dir.join("csrc").join("lantern_host_media.c"));
     }
     host_build.compile("lantern_host_media");
+    proto_build.compile("lantern_host_proto");
+
+    pkg_config::probe_library("libavcodec").expect("libavcodec-dev required");
+    pkg_config::probe_library("libavutil").expect("libavutil-dev required");
+    pkg_config::probe_library("libswscale").expect("libswscale-dev required");
+    pkg_config::probe_library("opus").expect("libopus-dev required");
+    pkg_config::Config::new()
+        .atleast_version("1.1")
+        .probe("libcrypto")
+        .expect("libcrypto required");
+    if target_os == "linux" {
+        pkg_config::probe_library("libpipewire-0.3").expect("libpipewire-0.3-dev required");
+        pkg_config::probe_library("dbus-1").expect("libdbus-1-dev required");
+        pkg_config::probe_library("libpulse-simple").expect("libpulse-dev required");
+        pkg_config::probe_library("egl").expect("libegl-dev required");
+        pkg_config::probe_library("glesv2").expect("libgles2-mesa-dev required");
+        pkg_config::probe_library("gbm").expect("libgbm-dev required");
+        pkg_config::probe_library("libdrm").expect("libdrm-dev required");
+    }
 
     if target_os != "windows" {
         println!("cargo:rustc-link-lib=m");
