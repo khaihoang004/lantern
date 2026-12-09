@@ -1,4 +1,4 @@
-name: Release Lantern Stream (Windows + Linux)
+name: Release Lantern Stream (Windows + Linux + Android)
 
 on:
   push:
@@ -144,8 +144,63 @@ jobs:
             lantern-stream-*-windows-x86_64.zip
             Lantern-Stream-*-windows-x86_64-setup.exe
 
+  build-android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup Android SDK & NDK r27c
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKM="$(find "${SDK}" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+          if [ -z "${SDKM}" ]; then
+            echo "::error::sdkmanager not found under ${SDK}"
+            exit 1
+          fi
+          yes | "${SDKM}" --licenses >/dev/null || true
+          "${SDKM}" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          NDK="${SDK}/ndk/27.2.12479018"
+          TOOLCHAIN="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          printf "sdk.dir=%s\n" "${SDK}" > android/local.properties
+          {
+            echo "ANDROID_HOME=${SDK}"
+            echo "ANDROID_NDK_HOME=${NDK}"
+            echo "CC_aarch64_linux_android=${TOOLCHAIN}/aarch64-linux-android26-clang"
+            echo "CXX_aarch64_linux_android=${TOOLCHAIN}/aarch64-linux-android26-clang++"
+            echo "AR_aarch64_linux_android=${TOOLCHAIN}/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${TOOLCHAIN}/aarch64-linux-android26-clang"
+          } >> "$GITHUB_ENV"
+
+      - name: Test & cross-compile Rust mobile core
+        run: |
+          cargo test --manifest-path crates/lantern-mobile/Cargo.toml --release
+          cargo build --manifest-path crates/lantern-mobile/Cargo.toml --target aarch64-linux-android --release
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cp crates/lantern-mobile/target/aarch64-linux-android/release/liblantern_mobile.so \
+             android/app/src/main/jniLibs/arm64-v8a/liblantern_mobile.so
+
+      - name: Build Android APK
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          (cd android && chmod +x gradlew && ./gradlew assembleDebug --no-daemon)
+          cp android/app/build/outputs/apk/debug/app-debug.apk \
+             "lantern-stream-${VERSION}-android-arm64.apk"
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-android-arm64
+          path: lantern-stream-*-android-arm64.apk
+
   publish:
-    needs: [build-linux, build-windows]
+    needs: [build-linux, build-windows, build-android]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
