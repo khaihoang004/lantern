@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -33,6 +34,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -71,7 +73,6 @@ class MainActivity : ComponentActivity() {
     private val videoWidthState = mutableIntStateOf(1280)
     private val videoHeightState = mutableIntStateOf(720)
     private val videoResState = mutableStateOf("1280x720")
-    private val isLandscapeState = mutableStateOf(false)
     private val showQrScannerState = mutableStateOf(false)
     private val chatMessages = mutableStateListOf<Pair<String, String>>()
 
@@ -323,7 +324,6 @@ class MainActivity : ComponentActivity() {
         isStreamingState.value = false
         roomCodeState.value = null
         waitingRoomState.value = false
-        isLandscapeState.value = false
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     }
 
@@ -549,6 +549,7 @@ class MainActivity : ComponentActivity() {
         var typedText by remember { mutableStateOf("") }
         var chatDraft by remember { mutableStateOf("") }
         val context = LocalContext.current
+        val isCurrentlyLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
         BoxWithConstraints(modifier = Modifier.fillMaxSize().background(Color.Black)) {
             val aspect = (videoWidthState.intValue.coerceAtLeast(1).toFloat() / videoHeightState.intValue.coerceAtLeast(1).toFloat()).coerceIn(0.4f, 3.5f)
@@ -699,15 +700,13 @@ class MainActivity : ComponentActivity() {
                     ) {
                         AssistChip(
                             onClick = {
-                                val next = !isLandscapeState.value
-                                isLandscapeState.value = next
-                                requestedOrientation = if (next) {
-                                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                requestedOrientation = if (isCurrentlyLandscape) {
+                                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                                 } else {
-                                    ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                                 }
                             },
-                            label = { Text(if (isLandscapeState.value) "🔄 Dọc" else "🔄 Ngang", fontSize = 11.sp) },
+                            label = { Text(if (isCurrentlyLandscape) "🔄 Dọc" else "🔄 Ngang", fontSize = 11.sp) },
                         )
                         AssistChip(
                             onClick = {
