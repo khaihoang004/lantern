@@ -31,6 +31,7 @@ pub mod api_v04;
 pub mod auto_settings;
 pub mod consent;
 pub mod native_ui;
+pub mod qr;
 pub mod rooms;
 pub mod tailscale;
 pub mod tls;
@@ -165,6 +166,7 @@ pub struct AppState {
     pub tailscale: Arc<Mutex<tailscale::TailscaleConfig>>,
     pub auto_settings: Arc<Mutex<auto_settings::AutoSettingsConfig>>,
     pub room_sessions: Arc<Mutex<HashMap<String, rooms::ActiveRoomSession>>>,
+    pub host_capture_source: Arc<Mutex<String>>,
 }
 
 impl Default for AppState {
@@ -192,6 +194,7 @@ impl Default for AppState {
             tailscale: Arc::new(Mutex::new(tailscale::TailscaleConfig::load())),
             auto_settings: Arc::new(Mutex::new(auto_settings::AutoSettingsConfig::load())),
             room_sessions: Arc::new(Mutex::new(HashMap::new())),
+            host_capture_source: Arc::new(Mutex::new("monitor".to_string())),
         }
     }
 }
@@ -221,6 +224,7 @@ pub struct StateResp {
     pub tailscale_ip: Option<String>,
     pub recent_rooms: Vec<accounts::RecentRoom>,
     pub consent: consent::ExternalConsent,
+    pub host_capture_source: String,
 }
 
 #[derive(Deserialize)]
@@ -231,6 +235,12 @@ struct HostStartReq {
     #[serde(alias = "advertiseMdns")]
     advertise_mdns: Option<bool>,
     room_mode: Option<String>,
+    capture_source: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HostCaptureSourceReq {
+    source: String,
 }
 
 #[derive(Deserialize)]
@@ -378,6 +388,7 @@ pub fn build_app_router(state: AppState) -> Router {
         .route("/api/host/start", post(post_host_start))
         .route("/api/host/stop", post(post_host_stop))
         .route("/api/host/pin", post(post_host_pin))
+        .route("/api/host/capture-source", post(post_host_capture_source))
         .route("/api/host/register-code", post(post_host_register_code))
         .route("/api/host/quick-share", post(post_host_quick_share))
         .route("/api/host/guest-decide", post(post_host_guest_decide))
@@ -511,6 +522,7 @@ async fn get_state(State(state): State<AppState>) -> Json<StateResp> {
         )
     };
     let auto_settings = state.auto_settings.lock().unwrap().clone();
+    let host_capture_source = state.host_capture_source.lock().unwrap().clone();
     Json(StateResp {
         interfaces,
         paired_hosts,
@@ -535,7 +547,29 @@ async fn get_state(State(state): State<AppState>) -> Json<StateResp> {
         tailscale_ip,
         recent_rooms,
         consent,
+        host_capture_source,
     })
+}
+
+fn parse_capture_source_mode(raw: Option<&str>) -> (String, i32) {
+    match raw.map(str::trim).unwrap_or("monitor") {
+        "monitor_pick" => ("monitor_pick".to_string(), 1),
+        "window" => ("window".to_string(), 2),
+        "pick" => ("pick".to_string(), 3),
+        _ => ("monitor".to_string(), 0),
+    }
+}
+
+async fn post_host_capture_source(
+    State(state): State<AppState>,
+    Json(req): Json<HostCaptureSourceReq>,
+) -> Json<serde_json::Value> {
+    let (label, code) = parse_capture_source_mode(Some(&req.source));
+    *state.host_capture_source.lock().unwrap() = label.clone();
+    if let Some(h) = state.host.lock().unwrap().as_ref() {
+        h.set_capture_source(code);
+    }
+    Json(serde_json::json!({ "ok": true, "source": label }))
 }
 
 async fn post_host_start(
@@ -559,6 +593,9 @@ async fn post_host_start(
     if let Some(mdns) = req.advertise_mdns {
         opts.advertise_mdns = mdns;
     }
+    let (cs_label, cs_code) = parse_capture_source_mode(req.capture_source.as_deref());
+    *state.host_capture_source.lock().unwrap() = cs_label;
+    opts.capture_source = cs_code;
     let service = LanternHostService::start(opts)
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     service.set_frame_callback(
@@ -660,8 +697,8 @@ async fn post_host_register_code(
     let mut symmetric_nat = false;
     if consent.public_stun && req.probe_stun.unwrap_or(true) {
         if let Ok(stun) = tokio::time::timeout(
-            Duration::from_millis(900),
-            probe_stun_v4(DEFAULT_STUN_SERVERS, Duration::from_millis(800)),
+            Duration::from_millis(350),
+            probe_stun_v4(DEFAULT_STUN_SERVERS, Duration::from_millis(300)),
         )
         .await
         {

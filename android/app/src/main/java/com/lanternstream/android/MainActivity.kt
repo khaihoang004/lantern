@@ -1,0 +1,855 @@
+package com.lanternstream.android
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.view.MotionEvent
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.WindowManager
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
+
+private enum class ConsoleTab { CONNECT, ROOM, SETTINGS }
+private enum class QualityPreset(val label: String, val w: Int, val h: Int, val fps: Int, val bitrate: Int) {
+    MOBILE_4G("480p · 30fps · 2 Mbps (Tiết kiệm 4G)", 854, 480, 30, 2000),
+    BALANCED("720p · 60fps · 6 Mbps (Khuyên dùng)", 1280, 720, 60, 6000),
+    HIGH_WIFI("1080p · 60fps · 10 Mbps (Wi-Fi nhanh)", 1920, 1080, 60, 10000),
+}
+
+class MainActivity : ComponentActivity() {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val bytesCounter = AtomicLong(0)
+
+    private lateinit var videoDecoder: HardwareVideoDecoder
+    private lateinit var audioPlayer: OpusAudioPlayer
+
+    private val isStreamingState = mutableStateOf(false)
+    private val statusTextState = mutableStateOf("Sẵn sàng kết nối P2P UDP (0 media qua Coordinator)")
+    private val transportState = mutableStateOf("Chưa kết nối")
+    private val roomCodeState = mutableStateOf<String?>(null)
+    private val roomTitleState = mutableStateOf("")
+    private val roomModeState = mutableStateOf("meeting")
+    private val waitingRoomState = mutableStateOf(false)
+    private val viewOnlyState = mutableStateOf(true)
+    private val audioMutedState = mutableStateOf(false)
+    private val fpsState = mutableIntStateOf(0)
+    private val kbpsState = mutableIntStateOf(0)
+    private val videoWidthState = mutableIntStateOf(1280)
+    private val videoHeightState = mutableIntStateOf(720)
+    private val videoResState = mutableStateOf("1280x720")
+    private val isLandscapeState = mutableStateOf(false)
+    private val showQrScannerState = mutableStateOf(false)
+    private val chatMessages = mutableStateListOf<Pair<String, String>>()
+
+    private val cameraPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            showQrScannerState.value = true
+        } else {
+            Toast.makeText(this, "Cần cấp quyền Camera để quét mã QR", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private val coordUrlState = mutableStateOf("https://lantern-coord-edge.khaihoang004.workers.dev")
+    private val codeInputState = mutableStateOf("")
+    private val pinInputState = mutableStateOf("")
+    private val displayNameState = mutableStateOf(android.os.Build.MODEL ?: "Android")
+    private val publicStunState = mutableStateOf(true)
+    private val presetState = mutableStateOf(QualityPreset.BALANCED)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        LanternNative.init()
+
+        audioPlayer = OpusAudioPlayer()
+        videoDecoder = HardwareVideoDecoder(
+            onStats = { fps, w, h ->
+                val kbps = ((bytesCounter.getAndSet(0) * 8L) / 1000L).toInt()
+                mainHandler.post {
+                    fpsState.intValue = fps
+                    kbpsState.intValue = kbps
+                    if (w > 0 && h > 0) {
+                        videoWidthState.intValue = w
+                        videoHeightState.intValue = h
+                    }
+                    videoResState.value = "${w}x${h}"
+                }
+            },
+            onRequestIdr = {
+                LanternNative.sendJson("{\"t\":\"idr\"}")
+            },
+        )
+
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = Color(0xFF0E1117),
+                ) {
+                    if (isStreamingState.value) {
+                        StreamStageScreen()
+                    } else if (showQrScannerState.value) {
+                        QrScannerScreen(
+                            onScanned = { raw ->
+                                showQrScannerState.value = false
+                                val parsed = parseLanternQr(raw)
+                                if (parsed != null) {
+                                    codeInputState.value = parsed.code
+                                    pinInputState.value = parsed.pin
+                                    if (!parsed.coordUrl.isNullOrBlank()) {
+                                        coordUrlState.value = parsed.coordUrl
+                                    }
+                                    startJoin(
+                                        coordUrlState.value,
+                                        parsed.code,
+                                        parsed.pin,
+                                        displayNameState.value,
+                                        publicStunState.value,
+                                        presetState.value,
+                                    )
+                                } else {
+                                    Toast.makeText(this@MainActivity, "Mã QR không phải của Lantern Stream", Toast.LENGTH_LONG).show()
+                                }
+                            },
+                            onClose = { showQrScannerState.value = false },
+                        )
+                    } else {
+                        ConsoleScreen()
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        LanternNative.disconnect()
+        videoDecoder.stop()
+        audioPlayer.stop()
+        super.onDestroy()
+    }
+
+    private fun makeCallback(): LanternCallback = object : LanternCallback {
+        override fun onMediaFrame(kind: Int, flags: Int, codec: Int, tsUs: Long, data: ByteArray) {
+            bytesCounter.addAndGet(data.size.toLong())
+            if (kind == 1) {
+                videoDecoder.pushPacket(codec, flags, tsUs, data)
+            } else if (kind == 2) {
+                audioPlayer.pushPacket(tsUs, data)
+            }
+        }
+
+        override fun onEventJson(json: String) {
+            mainHandler.post { handleNativeEvent(json) }
+        }
+    }
+
+    private fun handleNativeEvent(raw: String) {
+        val v = try {
+            JSONObject(raw)
+        } catch (_: Throwable) {
+            return
+        }
+        when (v.optString("type")) {
+            "wan_connected" -> {
+                val rtt = v.optInt("rtt_ms", 0)
+                Log.i("LanternMobile", "wan_connected rtt=${rtt}ms")
+                transportState.value = "P2P UDP trực tiếp · ${rtt} ms"
+                viewOnlyState.value = false
+                waitingRoomState.value = false
+                statusTextState.value = "Đã kết nối P2P UDP ($rtt ms)"
+            }
+            "room_created" -> {
+                roomCodeState.value = v.optString("room_code")
+            }
+            "room_welcome", "room_state", "room_approved" -> {
+                val roomObj = if (v.has("room")) v.getJSONObject("room") else v
+                val rCode = roomObj.optString("room_code")
+                if (rCode.isNotEmpty()) roomCodeState.value = rCode
+                roomTitleState.value = roomObj.optString("title", "Phòng họp")
+                val mode = roomObj.optString("room_mode", "meeting")
+                roomModeState.value = mode
+                if (v.optString("type") == "room_welcome") {
+                    waitingRoomState.value = !v.optBoolean("approved", true)
+                } else if (v.optString("type") == "room_approved") {
+                    waitingRoomState.value = false
+                }
+                viewOnlyState.value = (mode != "remote_control")
+            }
+            "room_waiting" -> {
+                waitingRoomState.value = true
+                statusTextState.value = "Đang ở phòng chờ duyệt..."
+            }
+            "room_media_transport" -> {
+                val tr = v.optString("transport")
+                val rtt = v.optInt("rtt_ms", 0)
+                Log.i("LanternMobile", "room_media_transport transport=$tr rtt=${rtt}ms")
+                transportState.value = if (tr == "p2p-udp") {
+                    "Phòng họp P2P UDP · ${rtt} ms"
+                } else {
+                    v.optString("error", "P2P thất bại")
+                }
+            }
+            "room_chat" -> {
+                val who = v.optString("from_name", "Thành viên")
+                val msg = v.optString("text", "")
+                if (msg.isNotEmpty()) {
+                    chatMessages.add(who to msg)
+                }
+            }
+            "error", "room_error" -> {
+                val err = v.optString("error", "Lỗi kết nối")
+                Log.w("LanternMobile", "error: $err")
+                statusTextState.value = err
+                Toast.makeText(this, err, Toast.LENGTH_LONG).show()
+            }
+            "disconnected" -> {
+                Log.i("LanternMobile", "disconnected")
+                stopStreamUiOnly()
+            }
+        }
+        if (v.optString("t") == "clip") {
+            val txt = v.optString("text")
+            if (txt.isNotEmpty()) {
+                copyText(txt, "Đã nhận Clipboard từ PC")
+            }
+        }
+    }
+
+    private fun startJoin(
+        coordUrl: String,
+        code: String,
+        pin: String,
+        displayName: String,
+        publicStun: Boolean,
+        preset: QualityPreset,
+    ) {
+        chatMessages.clear()
+        roomCodeState.value = null
+        transportState.value = "Đang dò STUN & P2P UDP..."
+        statusTextState.value = "Đang kết nối tới $code..."
+        videoDecoder.start()
+        audioPlayer.start()
+        audioPlayer.setMuted(audioMutedState.value)
+        isStreamingState.value = true
+        LanternNative.smartJoin(
+            coordUrl,
+            code,
+            pin,
+            displayName,
+            publicStun,
+            preset.w,
+            preset.h,
+            preset.fps,
+            preset.bitrate,
+            makeCallback(),
+        )
+    }
+
+    private fun startCreateRoom(
+        coordUrl: String,
+        title: String,
+        mode: String,
+        pin: String,
+        displayName: String,
+        publicStun: Boolean,
+        preset: QualityPreset,
+    ) {
+        chatMessages.clear()
+        roomCodeState.value = null
+        transportState.value = "Đang tạo phòng họp P2P..."
+        videoDecoder.start()
+        audioPlayer.start()
+        audioPlayer.setMuted(audioMutedState.value)
+        isStreamingState.value = true
+        LanternNative.createRoom(
+            coordUrl,
+            title,
+            mode,
+            pin,
+            displayName,
+            publicStun,
+            preset.w,
+            preset.h,
+            preset.fps,
+            preset.bitrate,
+            makeCallback(),
+        )
+    }
+
+    private fun stopSession() {
+        LanternNative.disconnect()
+        stopStreamUiOnly()
+    }
+
+    private fun stopStreamUiOnly() {
+        videoDecoder.stop()
+        audioPlayer.stop()
+        isStreamingState.value = false
+        roomCodeState.value = null
+        waitingRoomState.value = false
+        isLandscapeState.value = false
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    }
+
+    private fun copyText(text: String, toastMsg: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("Lantern", text))
+        Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show()
+    }
+
+    @Composable
+    private fun ConsoleScreen() {
+        var activeTab by remember { mutableStateOf(ConsoleTab.CONNECT) }
+        var coordUrl by coordUrlState
+        var codeInput by codeInputState
+        var pinInput by pinInputState
+        var displayName by displayNameState
+        var publicStun by publicStunState
+        var preset by presetState
+
+        var roomTitle by remember { mutableStateOf("Phòng họp nhóm") }
+        var roomMode by remember { mutableStateOf("meeting") }
+        var roomPin by remember { mutableStateOf("") }
+
+        Scaffold(
+            containerColor = Color(0xFF0E1117),
+            bottomBar = {
+                NavigationBar(containerColor = Color(0xFF161B22)) {
+                    NavigationBarItem(
+                        selected = activeTab == ConsoleTab.CONNECT,
+                        onClick = { activeTab = ConsoleTab.CONNECT },
+                        icon = { Text("⚡", fontSize = 18.sp) },
+                        label = { Text("Kết nối") },
+                    )
+                    NavigationBarItem(
+                        selected = activeTab == ConsoleTab.ROOM,
+                        onClick = { activeTab = ConsoleTab.ROOM },
+                        icon = { Text("👥", fontSize = 18.sp) },
+                        label = { Text("Phòng họp") },
+                    )
+                    NavigationBarItem(
+                        selected = activeTab == ConsoleTab.SETTINGS,
+                        onClick = { activeTab = ConsoleTab.SETTINGS },
+                        icon = { Text("⚙", fontSize = 18.sp) },
+                        label = { Text("Cài đặt") },
+                    )
+                }
+            },
+        ) { pad ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(pad)
+                    .padding(16.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column {
+                        Text("Lantern Stream", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color(0xFF58A6FF))
+                        Text("Android Native · P2P UDP Trực tiếp", fontSize = 12.sp, color = Color(0xFF8B949E))
+                    }
+                    Surface(
+                        color = Color(0xFF1F2937),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text(
+                            "0 Media Server",
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            fontSize = 11.sp,
+                            color = Color(0xFF3FB950),
+                        )
+                    }
+                }
+
+                when (activeTab) {
+                    ConsoleTab.CONNECT -> {
+                        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22))) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text("Vào máy PC hoặc Phòng họp (Không cần đăng nhập)", fontWeight = FontWeight.SemiBold)
+                                OutlinedTextField(
+                                    value = codeInput,
+                                    onValueChange = { codeInput = it.filter { c -> c.isDigit() || c == ' ' }.take(11) },
+                                    label = { Text("Mã 9 chữ số") },
+                                    placeholder = { Text("VD: 515 737 209") },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                OutlinedTextField(
+                                    value = pinInput,
+                                    onValueChange = { pinInput = it.take(16) },
+                                    label = { Text("Mã PIN (để trống nếu là Phòng họp mở)") },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                OutlinedTextField(
+                                    value = displayName,
+                                    onValueChange = { displayName = it.take(32) },
+                                    label = { Text("Tên hiển thị") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Button(
+                                    onClick = {
+                                        startJoin(coordUrl, codeInput, pinInput, displayName, publicStun, preset)
+                                    },
+                                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                                ) {
+                                    Text("Kết nối ngay (P2P UDP)", fontWeight = FontWeight.Bold)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        val ok = ContextCompat.checkSelfPermission(
+                                            this@MainActivity,
+                                            Manifest.permission.CAMERA,
+                                        ) == PackageManager.PERMISSION_GRANTED
+                                        if (ok) {
+                                            showQrScannerState.value = true
+                                        } else {
+                                            cameraPermLauncher.launch(Manifest.permission.CAMERA)
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                                ) {
+                                    Text("📷 Quét mã QR từ PC", fontWeight = FontWeight.SemiBold)
+                                }
+                                Text(statusTextState.value, fontSize = 13.sp, color = Color(0xFF8B949E))
+                            }
+                        }
+                    }
+                    ConsoleTab.ROOM -> {
+                        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22))) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text("Tạo Phòng họp mới từ Android", fontWeight = FontWeight.SemiBold)
+                                OutlinedTextField(
+                                    value = roomTitle,
+                                    onValueChange = { roomTitle = it.take(60) },
+                                    label = { Text("Tên phòng") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    listOf(
+                                        "meeting" to "Họp (Chỉ xem)",
+                                        "present" to "Trình chiếu",
+                                        "remote_control" to "Điều khiển",
+                                    ).forEach { (m, label) ->
+                                        FilterChip(
+                                            selected = roomMode == m,
+                                            onClick = { roomMode = m },
+                                            label = { Text(label, fontSize = 12.sp) },
+                                        )
+                                    }
+                                }
+                                OutlinedTextField(
+                                    value = roomPin,
+                                    onValueChange = { roomPin = it.take(16) },
+                                    label = { Text("PIN phòng (tuỳ chọn)") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Button(
+                                    onClick = {
+                                        startCreateRoom(coordUrl, roomTitle, roomMode, roomPin, displayName, publicStun, preset)
+                                    },
+                                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                                ) {
+                                    Text("Tạo & Vào Phòng ngay", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                    ConsoleTab.SETTINGS -> {
+                        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22))) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text("Cấu hình Chất lượng & Kết nối", fontWeight = FontWeight.SemiBold)
+                                OutlinedTextField(
+                                    value = coordUrl,
+                                    onValueChange = { coordUrl = it },
+                                    label = { Text("Coordinator URL") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Text("Chất lượng luồng video:", fontSize = 13.sp, color = Color(0xFF8B949E))
+                                QualityPreset.entries.forEach { p ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        RadioButton(selected = preset == p, onClick = { preset = p })
+                                        Text(p.label, fontSize = 14.sp)
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text("STUN công cộng (Google/Cloudflare)")
+                                        Text("Mặc định BẬT để đục lỗ P2P UDP khác mạng (0 media)", fontSize = 12.sp, color = Color(0xFF8B949E))
+                                    }
+                                    Switch(checked = publicStun, onCheckedChange = { publicStun = it })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun StreamStageScreen() {
+        var showHud by remember { mutableStateOf(true) }
+        var showKeyboardDialog by remember { mutableStateOf(false) }
+        var showChatDialog by remember { mutableStateOf(false) }
+        var typedText by remember { mutableStateOf("") }
+        var chatDraft by remember { mutableStateOf("") }
+        val context = LocalContext.current
+
+        BoxWithConstraints(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+            val aspect = (videoWidthState.intValue.coerceAtLeast(1).toFloat() / videoHeightState.intValue.coerceAtLeast(1).toFloat()).coerceIn(0.4f, 3.5f)
+            val boxAspect = if (maxHeight > 0.dp) maxWidth / maxHeight else 1f
+            val videoModifier = if (boxAspect > aspect) {
+                Modifier.align(Alignment.Center).fillMaxHeight().aspectRatio(aspect, matchHeightConstraintsFirst = true)
+            } else {
+                Modifier.align(Alignment.Center).fillMaxWidth().aspectRatio(aspect, matchHeightConstraintsFirst = false)
+            }
+            AndroidView(
+                modifier = videoModifier,
+                factory = { ctx ->
+                    var downX = 0f
+                    var downY = 0f
+                    var downMs = 0L
+                    var maxPointers = 0
+                    var prevTwoY = 0f
+                    var sentScroll = false
+
+                    SurfaceView(ctx).apply {
+                        holder.addCallback(object : SurfaceHolder.Callback {
+                            override fun surfaceCreated(holder: SurfaceHolder) {
+                                videoDecoder.attachSurface(holder.surface)
+                            }
+                            override fun surfaceChanged(holder: SurfaceHolder, f: Int, w: Int, h: Int) {
+                                videoDecoder.attachSurface(holder.surface)
+                            }
+                            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                videoDecoder.attachSurface(null)
+                            }
+                        })
+                        setOnTouchListener { v, ev ->
+                            if (viewOnlyState.value) {
+                                if (ev.actionMasked == MotionEvent.ACTION_UP) {
+                                    showHud = !showHud
+                                }
+                                return@setOnTouchListener true
+                            }
+                            val w = v.width.coerceAtLeast(1).toFloat()
+                            val h = v.height.coerceAtLeast(1).toFloat()
+                            fun normX(px: Float) = ((px / w).coerceIn(0f, 1f) * 65535f).toInt()
+                            fun normY(py: Float) = ((py / h).coerceIn(0f, 1f) * 65535f).toInt()
+
+                            when (ev.actionMasked) {
+                                MotionEvent.ACTION_DOWN -> {
+                                    downX = ev.x
+                                    downY = ev.y
+                                    downMs = System.currentTimeMillis()
+                                    maxPointers = 1
+                                    sentScroll = false
+                                    LanternNative.sendJson("{\"t\":\"abs\",\"x\":${normX(ev.x)},\"y\":${normY(ev.y)}}")
+                                }
+                                MotionEvent.ACTION_POINTER_DOWN -> {
+                                    maxPointers = maxOf(maxPointers, ev.pointerCount)
+                                    if (ev.pointerCount == 2) {
+                                        prevTwoY = (ev.getY(0) + ev.getY(1)) / 2f
+                                    }
+                                }
+                                MotionEvent.ACTION_MOVE -> {
+                                    maxPointers = maxOf(maxPointers, ev.pointerCount)
+                                    if (ev.pointerCount >= 2) {
+                                        val midY = (ev.getY(0) + ev.getY(1)) / 2f
+                                        val dy = ((midY - prevTwoY) * 2.5f).toInt()
+                                        if (abs(dy) >= 6) {
+                                            LanternNative.sendJson("{\"t\":\"wheel\",\"dy\":$dy}")
+                                            prevTwoY = midY
+                                            sentScroll = true
+                                        }
+                                    } else {
+                                        LanternNative.sendJson("{\"t\":\"abs\",\"x\":${normX(ev.x)},\"y\":${normY(ev.y)}}")
+                                    }
+                                }
+                                MotionEvent.ACTION_UP -> {
+                                    val dt = System.currentTimeMillis() - downMs
+                                    val moved = hypotDist(ev.x - downX, ev.y - downY)
+                                    if (maxPointers >= 2 && !sentScroll && dt < 350) {
+                                        LanternNative.sendJson("{\"t\":\"btn\",\"b\":3,\"d\":true}")
+                                        LanternNative.sendJson("{\"t\":\"btn\",\"b\":3,\"d\":false}")
+                                    } else if (moved < 18f) {
+                                        val btn = if (dt >= 450L) 3 else 1
+                                        LanternNative.sendJson("{\"t\":\"abs\",\"x\":${normX(ev.x)},\"y\":${normY(ev.y)}}")
+                                        LanternNative.sendJson("{\"t\":\"btn\",\"b\":$btn,\"d\":true}")
+                                        LanternNative.sendJson("{\"t\":\"btn\",\"b\":$btn,\"d\":false}")
+                                    }
+                                }
+                            }
+                            true
+                        }
+                    }
+                },
+            )
+
+            if (waitingRoomState.value) {
+                Box(Modifier.fillMaxSize().background(Color(0xAA000000)), contentAlignment = Alignment.Center) {
+                    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22))) {
+                        Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularProgressIndicator()
+                            Spacer(Modifier.height(12.dp))
+                            Text("Đang ở phòng chờ — đợi chủ phòng duyệt vào", fontWeight = FontWeight.SemiBold)
+                            Spacer(Modifier.height(12.dp))
+                            OutlinedButton(onClick = { stopSession() }) { Text("Rời phòng") }
+                        }
+                    }
+                }
+            }
+
+            if (showHud) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.TopCenter)
+                        .background(Color(0xBB0D1117))
+                        .statusBarsPadding()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "${transportState.value} · ${fpsState.intValue} FPS · ${kbpsState.intValue} kbps · ${videoResState.value}",
+                                color = Color(0xFF58A6FF),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            roomCodeState.value?.let { rc ->
+                                Text("Phòng: $rc (${roomTitleState.value})", color = Color(0xFF8B949E), fontSize = 11.sp)
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            TextButton(onClick = { showHud = false }) { Text("Ẩn") }
+                            Button(
+                                onClick = { stopSession() },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDA3633)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text("Ngắt", fontSize = 12.sp)
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        AssistChip(
+                            onClick = {
+                                val next = !isLandscapeState.value
+                                isLandscapeState.value = next
+                                requestedOrientation = if (next) {
+                                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                } else {
+                                    ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                                }
+                            },
+                            label = { Text(if (isLandscapeState.value) "🔄 Dọc" else "🔄 Ngang", fontSize = 11.sp) },
+                        )
+                        AssistChip(
+                            onClick = {
+                                if (roomCodeState.value == null || roomModeState.value == "remote_control") {
+                                    viewOnlyState.value = !viewOnlyState.value
+                                } else {
+                                    Toast.makeText(context, "Phòng họp đang khoá chế độ Chỉ xem", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            label = { Text(if (viewOnlyState.value) "👁 Chỉ xem" else "🖱 Điều khiển", fontSize = 11.sp) },
+                        )
+                        AssistChip(
+                            onClick = { showKeyboardDialog = true },
+                            label = { Text("⌨ Phím", fontSize = 11.sp) },
+                        )
+                        AssistChip(
+                            onClick = {
+                                val next = !audioMutedState.value
+                                audioMutedState.value = next
+                                audioPlayer.setMuted(next)
+                            },
+                            label = { Text(if (audioMutedState.value) "🔇 Tắt tiếng" else "🔊 Tiếng", fontSize = 11.sp) },
+                        )
+                        if (roomCodeState.value != null) {
+                            AssistChip(
+                                onClick = { showChatDialog = true },
+                                label = { Text("💬 Chat (${chatMessages.size})", fontSize = 11.sp) },
+                            )
+                            AssistChip(
+                                onClick = { copyText(roomCodeState.value ?: "", "Đã copy mã phòng") },
+                                label = { Text("Copy mã", fontSize = 11.sp) },
+                            )
+                        } else {
+                            AssistChip(
+                                onClick = { LanternNative.sendJson("{\"t\":\"idr\"}") },
+                                label = { Text("Làm mới hình", fontSize = 11.sp) },
+                            )
+                        }
+                    }
+                }
+            } else {
+                FloatingActionButton(
+                    onClick = { showHud = true },
+                    modifier = Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(12.dp).size(42.dp),
+                    containerColor = Color(0xAA161B22),
+                ) {
+                    Text("☰", color = Color.White)
+                }
+            }
+        }
+
+        if (showKeyboardDialog) {
+            AlertDialog(
+                onDismissRequest = { showKeyboardDialog = false },
+                title = { Text("Bàn phím gửi sang PC") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = typedText,
+                            onValueChange = { typedText = it },
+                            label = { Text("Nhập chuỗi ký tự ASCII") },
+                            singleLine = true,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("Enter" to 13, "Esc" to 27, "Bksp" to 8, "Tab" to 9).forEach { (lbl, vk) ->
+                                OutlinedButton(
+                                    onClick = {
+                                        LanternNative.sendJson("{\"t\":\"key\",\"vk\":$vk,\"d\":true}")
+                                        LanternNative.sendJson("{\"t\":\"key\",\"vk\":$vk,\"d\":false}")
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp),
+                                ) { Text(lbl, fontSize = 11.sp) }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(onClick = {
+                        sendAsciiString(typedText)
+                        typedText = ""
+                        showKeyboardDialog = false
+                    }) { Text("Gửi chữ") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showKeyboardDialog = false }) { Text("Đóng") }
+                },
+            )
+        }
+
+        if (showChatDialog) {
+            AlertDialog(
+                onDismissRequest = { showChatDialog = false },
+                title = { Text("Chat Phòng họp") },
+                text = {
+                    Column(Modifier.heightIn(max = 320.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LazyColumn(Modifier.weight(1f, fill = false)) {
+                            items(chatMessages) { (who, msg) ->
+                                Text("$who: $msg", fontSize = 13.sp, modifier = Modifier.padding(vertical = 2.dp))
+                            }
+                        }
+                        OutlinedTextField(
+                            value = chatDraft,
+                            onValueChange = { chatDraft = it.take(500) },
+                            label = { Text("Nhập tin nhắn") },
+                            singleLine = true,
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(onClick = {
+                        val clean = chatDraft.trim()
+                        if (clean.isNotEmpty()) {
+                            val obj = JSONObject().put("type", "room_chat").put("text", clean)
+                            LanternNative.sendJson(obj.toString())
+                            chatDraft = ""
+                        }
+                    }) { Text("Gửi") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showChatDialog = false }) { Text("Đóng") }
+                },
+            )
+        }
+    }
+
+    private fun hypotDist(dx: Float, dy: Float): Float = kotlin.math.sqrt(dx * dx + dy * dy)
+
+    private fun sendAsciiString(s: String) {
+        for (ch in s) {
+            val vk = when {
+                ch in 'a'..'z' -> ch.uppercaseChar().code
+                ch in 'A'..'Z' || ch in '0'..'9' -> ch.code
+                ch == ' ' -> 0x20
+                ch == '.' -> 0xBE
+                ch == ',' -> 0xBC
+                ch == '-' -> 0xBD
+                ch == '/' -> 0xBF
+                ch == '\n' -> 0x0D
+                else -> continue
+            }
+            LanternNative.sendJson("{\"t\":\"key\",\"vk\":$vk,\"d\":true}")
+            LanternNative.sendJson("{\"t\":\"key\",\"vk\":$vk,\"d\":false}")
+        }
+    }
+}

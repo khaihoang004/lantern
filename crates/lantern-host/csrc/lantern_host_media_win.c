@@ -1843,6 +1843,10 @@ void lantern_host_request_idr(void) {
     atomic_store(&g_host.idr_requested, true);
 }
 
+void lantern_host_set_capture_source(int source_mode) {
+    (void)source_mode;
+}
+
 void lantern_host_set_clipboard(const char* utf8, int len) {
     pthread_mutex_lock(&g_host.clipboard_lock);
     if (!utf8 || len <= 0) {

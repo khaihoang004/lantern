@@ -9,6 +9,7 @@ members = [
     "crates/lantern-app",
     "crates/lantern-host",
 ]
+exclude = ["crates/lantern-mobile"]
 
 [workspace.package]
 version = "0.6.3"

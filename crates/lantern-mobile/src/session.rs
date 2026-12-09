@@ -1,0 +1,890 @@
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use lantern_net::punch::punch_udp_candidates;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::net_io::{connect_ws, http_request, WsMsg, WsReader};
+use crate::p2p_proto::{
+    build_lp_packet, decrypt_udp_packet, derive_room_p2p_key, derive_wan_key, encrypt_udp_packet,
+    gather_udp_candidates, is_local_coord, UdpFrameReassembler, DIR_CLIENT_TO_HOST,
+    DIR_HOST_TO_CLIENT, LP_HEADER_LEN, LP_MAGIC, PKT_CTRL, PKT_KEEPALIVE, PKT_MEDIA,
+};
+
+pub trait SessionCallback: Send + Sync + 'static {
+    fn on_media_frame(&self, kind: u8, flags: u8, codec: u8, ts_us: u64, data: &[u8]);
+    fn on_event_json(&self, json: &str);
+}
+
+#[derive(Clone, Debug)]
+pub struct JoinParams {
+    pub coord_url: String,
+    pub code: String,
+    pub pin: String,
+    pub display_name: String,
+    pub public_stun: bool,
+    pub req_width: u32,
+    pub req_height: u32,
+    pub req_fps: u32,
+    pub req_bitrate_kbps: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct CreateRoomParams {
+    pub coord_url: String,
+    pub title: String,
+    pub room_mode: String,
+    pub pin: String,
+    pub display_name: String,
+    pub public_stun: bool,
+    pub req_width: u32,
+    pub req_height: u32,
+    pub req_fps: u32,
+    pub req_bitrate_kbps: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WanHelloMsg {
+    #[serde(rename = "type")]
+    kind: String,
+    session_token_hex: String,
+    udp_candidates: Vec<SocketAddr>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WanOfferMsg {
+    #[serde(rename = "type")]
+    kind: String,
+    session_token_hex: String,
+    udp_candidates: Vec<SocketAddr>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WanReadyMsg {
+    #[serde(rename = "type")]
+    kind: String,
+    transport: String,
+    rtt_ms: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RoomP2pHello {
+    #[serde(rename = "type")]
+    kind: String,
+    target_id: String,
+    #[serde(default)]
+    from_id: Option<String>,
+    session_token_hex: String,
+    udp_candidates: Vec<SocketAddr>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RoomP2pOffer {
+    #[serde(rename = "type")]
+    kind: String,
+    target_id: String,
+    #[serde(default)]
+    from_id: Option<String>,
+    session_token_hex: String,
+    udp_candidates: Vec<SocketAddr>,
+}
+
+#[derive(Serialize)]
+struct RoomP2pReady {
+    #[serde(rename = "type")]
+    kind: String,
+    target_id: String,
+    session_token_hex: String,
+    transport: String,
+    rtt_ms: u32,
+}
+
+struct ActiveSession {
+    cancel: Arc<AtomicBool>,
+    to_peer_tx: mpsc::Sender<String>,
+}
+
+pub struct MobileEngine {
+    rt: tokio::runtime::Runtime,
+    active: Mutex<Option<ActiveSession>>,
+}
+
+impl MobileEngine {
+    pub fn new() -> Result<Self, String> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| format!("Tokio runtime init failed: {e}"))?;
+        Ok(Self {
+            rt,
+            active: Mutex::new(None),
+        })
+    }
+
+    pub fn disconnect(&self) {
+        if let Some(prev) = self.active.lock().unwrap().take() {
+            prev.cancel.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn send_control_json(&self, json: &str) -> bool {
+        let guard = self.active.lock().unwrap();
+        if let Some(ref sess) = *guard {
+            sess.to_peer_tx.try_send(json.to_string()).is_ok()
+        } else {
+            false
+        }
+    }
+
+    pub fn smart_join(&self, params: JoinParams, cb: Arc<dyn SessionCallback>) {
+        self.disconnect();
+        let clean_code: String = params.code.chars().filter(|c| c.is_ascii_digit()).collect();
+        if clean_code.len() != 9 {
+            emit_err(&*cb, "Mã kết nối / Mã phòng phải gồm đúng 9 chữ số.");
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (to_peer_tx, to_peer_rx) = mpsc::channel::<String>(128);
+        *self.active.lock().unwrap() = Some(ActiveSession {
+            cancel: Arc::clone(&cancel),
+            to_peer_tx: to_peer_tx.clone(),
+        });
+
+        let mut norm_params = params;
+        norm_params.code = clean_code;
+
+        self.rt.spawn(async move {
+            run_smart_join(norm_params, cancel, to_peer_tx, to_peer_rx, cb).await;
+        });
+    }
+
+    pub fn create_room(&self, params: CreateRoomParams, cb: Arc<dyn SessionCallback>) {
+        self.disconnect();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (to_peer_tx, to_peer_rx) = mpsc::channel::<String>(128);
+        *self.active.lock().unwrap() = Some(ActiveSession {
+            cancel: Arc::clone(&cancel),
+            to_peer_tx: to_peer_tx.clone(),
+        });
+
+        self.rt.spawn(async move {
+            run_create_room(params, cancel, to_peer_tx, to_peer_rx, cb).await;
+        });
+    }
+}
+
+fn emit_err(cb: &dyn SessionCallback, msg: &str) {
+    cb.on_event_json(&serde_json::json!({ "type": "error", "error": msg }).to_string());
+}
+
+fn pct_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn build_ws_base(coord_url: &str) -> String {
+    let base = coord_url.trim().trim_end_matches('/');
+    if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else if base.starts_with("wss://") || base.starts_with("ws://") {
+        base.to_string()
+    } else {
+        format!("wss://{base}")
+    }
+}
+
+fn spawn_ws_reader_chan(mut reader: WsReader) -> mpsc::Receiver<WsMsg> {
+    let (tx, rx) = mpsc::channel(128);
+    tokio::spawn(async move {
+        while let Ok(Some(msg)) = reader.recv().await {
+            if tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+async fn run_smart_join(
+    params: JoinParams,
+    cancel: Arc<AtomicBool>,
+    to_peer_tx: mpsc::Sender<String>,
+    to_peer_rx: mpsc::Receiver<String>,
+    cb: Arc<dyn SessionCallback>,
+) {
+    let base = params.coord_url.trim().trim_end_matches('/');
+    let inspect_url = format!("{base}/v1/rooms/{}", params.code);
+    if let Ok((st, raw)) = http_request("GET", &inspect_url, None, Duration::from_secs(5)).await {
+        if (200..300).contains(&st) {
+            if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
+                if v.get("kind").and_then(|x| x.as_str()) == Some("room") {
+                    run_room_client(
+                        &params.coord_url,
+                        &params.code,
+                        &params.pin,
+                        None,
+                        &params.display_name,
+                        params.public_stun,
+                        params.req_width,
+                        params.req_height,
+                        params.req_fps,
+                        params.req_bitrate_kbps,
+                        cancel,
+                        to_peer_tx,
+                        to_peer_rx,
+                        cb,
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        return;
+    }
+
+    run_wan_1on1_client(params, cancel, to_peer_rx, cb).await;
+}
+
+async fn run_create_room(
+    params: CreateRoomParams,
+    cancel: Arc<AtomicBool>,
+    to_peer_tx: mpsc::Sender<String>,
+    to_peer_rx: mpsc::Receiver<String>,
+    cb: Arc<dyn SessionCallback>,
+) {
+    let base = params.coord_url.trim().trim_end_matches('/');
+    let create_url = format!("{base}/v1/rooms");
+    let body = serde_json::json!({
+        "title": if params.title.trim().is_empty() { "Phòng họp di động" } else { params.title.trim() },
+        "room_mode": params.room_mode,
+        "access_pin": params.pin,
+        "allow_anyone_share": true,
+    })
+    .to_string();
+
+    let (st, raw) = match http_request("POST", &create_url, Some(body.as_bytes()), Duration::from_secs(6)).await {
+        Ok(r) => r,
+        Err(e) => {
+            emit_err(&*cb, &format!("Không tạo được phòng: {e}"));
+            return;
+        }
+    };
+    if !(200..300).contains(&st) {
+        let msg = String::from_utf8_lossy(&raw);
+        emit_err(&*cb, &format!("Tạo phòng thất bại ({st}): {msg}"));
+        return;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
+        emit_err(&*cb, "Phản hồi tạo phòng không hợp lệ");
+        return;
+    };
+    let room_code = v.get("room_code").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let owner_secret = v.get("owner_secret").and_then(|x| x.as_str()).map(str::to_string);
+    if room_code.len() != 9 {
+        emit_err(&*cb, "Coordinator trả mã phòng không hợp lệ");
+        return;
+    }
+    cb.on_event_json(
+        &serde_json::json!({
+            "type": "room_created",
+            "room_code": room_code,
+            "room": v.get("room").cloned().unwrap_or(Value::Null),
+        })
+        .to_string(),
+    );
+
+    run_room_client(
+        &params.coord_url,
+        &room_code,
+        &params.pin,
+        owner_secret.as_deref(),
+        &params.display_name,
+        params.public_stun,
+        params.req_width,
+        params.req_height,
+        params.req_fps,
+        params.req_bitrate_kbps,
+        cancel,
+        to_peer_tx,
+        to_peer_rx,
+        cb,
+    )
+    .await;
+}
+
+fn map_ws_err(err: &str) -> String {
+    if err.contains("HTTP 401") {
+        "Mã PIN không đúng hoặc bị từ chối.".to_string()
+    } else if err.contains("HTTP 403") {
+        "Không được phép vào phòng.".to_string()
+    } else if err.contains("HTTP 404") {
+        "Mã 9 số không tồn tại hoặc đã hết hạn.".to_string()
+    } else if err.contains("HTTP 429") {
+        "Thử sai PIN quá nhiều lần, vui lòng chờ 5 phút.".to_string()
+    } else {
+        format!("Không kết nối được Coordinator: {err}")
+    }
+}
+
+async fn run_wan_1on1_client(
+    params: JoinParams,
+    cancel: Arc<AtomicBool>,
+    mut to_peer_rx: mpsc::Receiver<String>,
+    cb: Arc<dyn SessionCallback>,
+) {
+    let ws_url = format!(
+        "{}/v1/ws/{}?role=client&pin={}",
+        build_ws_base(&params.coord_url),
+        params.code,
+        pct_encode(&params.pin)
+    );
+    let (reader, mut writer) = match connect_ws(&ws_url, Duration::from_secs(6)).await {
+        Ok(c) => c,
+        Err(e) => {
+            emit_err(&*cb, &map_ws_err(&e));
+            return;
+        }
+    };
+    let mut ws_in_rx = spawn_ws_reader_chan(reader);
+
+    let sock = match UdpSocket::bind("0.0.0.0:0").await {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            emit_err(&*cb, &format!("Không mở được UDP socket: {e}"));
+            return;
+        }
+    };
+
+    let mut token = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut token);
+    let token_hex = hex::encode(token);
+    let key = derive_wan_key(&params.code, &params.pin, &token_hex);
+
+    let local_only = is_local_coord(&params.coord_url);
+    let udp_candidates = gather_udp_candidates(&sock, local_only, params.public_stun).await;
+
+    let hello = WanHelloMsg {
+        kind: "wan_hello".to_string(),
+        session_token_hex: token_hex.clone(),
+        udp_candidates,
+    };
+    if writer
+        .send_text(&serde_json::to_string(&hello).unwrap())
+        .await
+        .is_err()
+    {
+        emit_err(&*cb, "Không gửi được wan_hello tới Coordinator.");
+        return;
+    }
+
+    let mut host_offer: Option<WanOfferMsg> = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !cancel.load(Ordering::Acquire) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(rem, ws_in_rx.recv()).await {
+            Ok(Some(WsMsg::Ping(p))) => {
+                let _ = writer.send_pong(&p).await;
+            }
+            Ok(Some(WsMsg::Text(txt))) => {
+                if let Ok(offer) = serde_json::from_str::<WanOfferMsg>(&txt) {
+                    if offer.kind == "wan_offer" && offer.session_token_hex == token_hex {
+                        host_offer = Some(offer);
+                        break;
+                    }
+                }
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                emit_err(&*cb, "Máy phát ngắt kết nối trước khi bắt tay.");
+                return;
+            }
+            Err(_) => break,
+        }
+    }
+
+    let Some(offer) = host_offer else {
+        emit_err(&*cb, "Máy phát chưa sẵn sàng hoặc hết thời gian chờ P2P.");
+        return;
+    };
+
+    let punch = match punch_udp_candidates(
+        &sock,
+        &offer.udp_candidates,
+        &token,
+        Duration::from_millis(3000),
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(_) => {
+            let _ = writer
+                .send_text(r#"{"type":"wan_p2p_failed","error":"NAT chặn P2P UDP từ Android"}"#)
+                .await;
+            let _ = writer.close().await;
+            emit_err(
+                &*cb,
+                "Không đục lỗ P2P UDP trực tiếp được (NAT/4G chặn). Video/Audio không đi qua Coordinator.",
+            );
+            return;
+        }
+    };
+
+    let ready = WanReadyMsg {
+        kind: "wan_ready".to_string(),
+        transport: "p2p-udp".to_string(),
+        rtt_ms: punch.rtt_ms,
+    };
+    let _ = writer.send_text(&serde_json::to_string(&ready).unwrap()).await;
+
+    let ready_deadline = Instant::now() + Duration::from_millis(1200);
+    while Instant::now() < ready_deadline && !cancel.load(Ordering::Acquire) {
+        let rem = ready_deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(rem, ws_in_rx.recv()).await {
+            Ok(Some(WsMsg::Ping(p))) => {
+                let _ = writer.send_pong(&p).await;
+            }
+            Ok(Some(WsMsg::Text(txt))) => {
+                if let Ok(r) = serde_json::from_str::<WanReadyMsg>(&txt) {
+                    if r.kind == "wan_ready" {
+                        break;
+                    }
+                }
+            }
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+
+    cb.on_event_json(
+        &serde_json::json!({
+            "type": "wan_connected",
+            "transport": "p2p-udp",
+            "rtt_ms": punch.rtt_ms,
+            "code": params.code,
+        })
+        .to_string(),
+    );
+
+    let mut seq = 1u64;
+    let start_cmd = serde_json::json!({
+        "t": "start",
+        "w": params.req_width.clamp(320, 3840),
+        "h": params.req_height.clamp(240, 2160),
+        "fps": params.req_fps.clamp(15, 120),
+        "bitrate": params.req_bitrate_kbps.clamp(500, 50_000),
+        "codec": 0
+    })
+    .to_string();
+    let lp_start = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, start_cmd.as_bytes());
+    if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp_start) {
+        seq += 1;
+        let _ = sock.send_to(&enc, punch.peer_addr).await;
+    }
+
+    let mut reasm = UdpFrameReassembler::new();
+    let mut buf = [0u8; 4096];
+    let mut keepalive = tokio::time::interval(Duration::from_secs(2));
+    let mut last_ws_ping = Instant::now();
+
+    while !cancel.load(Ordering::Acquire) {
+        tokio::select! {
+            res = sock.recv_from(&mut buf) => {
+                let Ok((n, from)) = res else { break; };
+                let pkt = &buf[..n];
+                if n >= 25 && &pkt[..8] == b"LNTPUNCH" {
+                    if pkt[8] == 0x01 {
+                        let mut ack = pkt[..n.min(29)].to_vec();
+                        ack[8] = 0x02;
+                        let _ = sock.send_to(&ack, from).await;
+                    }
+                    continue;
+                }
+                if let Some(pt) = decrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, pkt) {
+                    if pt.len() >= LP_HEADER_LEN && &pt[..2] == LP_MAGIC {
+                        match pt[2] {
+                            PKT_MEDIA => {
+                                if let Some(frame) = reasm.push_media_chunk(&pt) {
+                                    cb.on_media_frame(
+                                        frame.kind,
+                                        frame.flags,
+                                        frame.codec,
+                                        frame.ts_us,
+                                        &frame.payload,
+                                    );
+                                }
+                            }
+                            PKT_CTRL => {
+                                if let Ok(txt) = std::str::from_utf8(&pt[LP_HEADER_LEN..]) {
+                                    cb.on_event_json(txt);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            maybe_cmd = to_peer_rx.recv() => {
+                let Some(txt) = maybe_cmd else { break; };
+                let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, txt.as_bytes());
+                if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
+                    seq += 1;
+                    let _ = sock.send_to(&enc, punch.peer_addr).await;
+                }
+            }
+            ws_evt = ws_in_rx.recv() => match ws_evt {
+                Some(WsMsg::Ping(p)) => {
+                    let _ = writer.send_pong(&p).await;
+                }
+                None => break,
+                _ => {}
+            },
+            _ = keepalive.tick() => {
+                let lp = build_lp_packet(PKT_KEEPALIVE, 0, 0, 0, 1, 0, 0, 0, &[]);
+                if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
+                    seq += 1;
+                    let _ = sock.send_to(&enc, punch.peer_addr).await;
+                }
+                if last_ws_ping.elapsed() >= Duration::from_secs(20) {
+                    last_ws_ping = Instant::now();
+                    let _ = writer.send_text(r#"{"type":"keepalive"}"#).await;
+                }
+            }
+        }
+    }
+
+    let _ = writer.close().await;
+    cb.on_event_json(r#"{"type":"disconnected"}"#);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_room_viewer_p2p(
+    coord_url: String,
+    room_code: String,
+    presenter_id: String,
+    public_stun: bool,
+    req_w: u32,
+    req_h: u32,
+    req_fps: u32,
+    req_bitrate: u32,
+    to_peer_tx: mpsc::Sender<String>,
+    pending_offer: Arc<Mutex<Option<(String, oneshot::Sender<RoomP2pOffer>)>>>,
+    session_cancel: Arc<AtomicBool>,
+    prev_cancel: Option<Arc<AtomicBool>>,
+    cb: Arc<dyn SessionCallback>,
+) -> Arc<AtomicBool> {
+    if let Some(prev) = prev_cancel {
+        prev.store(true, Ordering::Release);
+    }
+    let peer_cancel = Arc::new(AtomicBool::new(false));
+    let peer_cancel_bg = Arc::clone(&peer_cancel);
+    let local_only = is_local_coord(&coord_url);
+
+    tokio::spawn(async move {
+        let sock = match UdpSocket::bind("0.0.0.0:0").await {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                emit_err(&*cb, &format!("Không mở được UDP P2P: {e}"));
+                return;
+            }
+        };
+        let udp_candidates = gather_udp_candidates(&sock, local_only, public_stun).await;
+
+        let mut token = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut token);
+        let token_hex = hex::encode(token);
+        let key = derive_room_p2p_key(&room_code, &token_hex);
+
+        let (offer_tx, offer_rx) = oneshot::channel::<RoomP2pOffer>();
+        *pending_offer.lock().unwrap() = Some((token_hex.clone(), offer_tx));
+
+        let hello = RoomP2pHello {
+            kind: "room_p2p_hello".to_string(),
+            target_id: presenter_id.clone(),
+            from_id: None,
+            session_token_hex: token_hex.clone(),
+            udp_candidates,
+        };
+        if to_peer_tx
+            .send(serde_json::to_string(&hello).unwrap())
+            .await
+            .is_err()
+        {
+            return;
+        }
+
+        let offer = match tokio::time::timeout(Duration::from_secs(5), offer_rx).await {
+            Ok(Ok(o)) => o,
+            _ => {
+                emit_err(
+                    &*cb,
+                    "Hết thời gian chờ P2P từ người trình bày trong phòng.",
+                );
+                return;
+            }
+        };
+
+        if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
+            return;
+        }
+
+        let punch = match punch_udp_candidates(
+            &sock,
+            &offer.udp_candidates,
+            &token,
+            Duration::from_millis(3000),
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(_) => {
+                emit_err(
+                    &*cb,
+                    "Không kết nối được P2P UDP trực tiếp tới người trình bày (NAT/4G chặn).",
+                );
+                return;
+            }
+        };
+
+        if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
+            return;
+        }
+
+        let ready = RoomP2pReady {
+            kind: "room_p2p_ready".to_string(),
+            target_id: presenter_id.clone(),
+            session_token_hex: token_hex,
+            transport: "p2p-udp".to_string(),
+            rtt_ms: punch.rtt_ms,
+        };
+        let _ = to_peer_tx.send(serde_json::to_string(&ready).unwrap()).await;
+        let _ = to_peer_tx
+            .send(
+                serde_json::json!({
+                    "t": "start",
+                    "w": req_w.clamp(320, 3840),
+                    "h": req_h.clamp(240, 2160),
+                    "fps": req_fps.clamp(15, 120),
+                    "bitrate": req_bitrate.clamp(500, 50_000),
+                    "codec": 0
+                })
+                .to_string(),
+            )
+            .await;
+        let _ = to_peer_tx.send(r#"{"t":"idr"}"#.to_string()).await;
+
+        cb.on_event_json(
+            &serde_json::json!({
+                "type": "room_media_transport",
+                "transport": "p2p-udp",
+                "rtt_ms": punch.rtt_ms,
+                "presenter_id": presenter_id,
+            })
+            .to_string(),
+        );
+
+        let mut reasm = UdpFrameReassembler::new();
+        let mut seq = 1u64;
+        let mut buf = [0u8; 4096];
+        let mut keepalive = tokio::time::interval(Duration::from_secs(2));
+        while !peer_cancel_bg.load(Ordering::Acquire) && !session_cancel.load(Ordering::Acquire) {
+            tokio::select! {
+                res = sock.recv_from(&mut buf) => {
+                    let Ok((n, from)) = res else { break; };
+                    let pkt = &buf[..n];
+                    if n >= 25 && &pkt[..8] == b"LNTPUNCH" {
+                        if pkt[8] == 0x01 {
+                            let mut ack = pkt[..n.min(29)].to_vec();
+                            ack[8] = 0x02;
+                            let _ = sock.send_to(&ack, from).await;
+                        }
+                        continue;
+                    }
+                    if let Some(pt) = decrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, pkt) {
+                        if pt.len() >= LP_HEADER_LEN && &pt[..2] == LP_MAGIC && pt[2] == PKT_MEDIA {
+                            if let Some(frame) = reasm.push_media_chunk(&pt) {
+                                cb.on_media_frame(
+                                    frame.kind,
+                                    frame.flags,
+                                    frame.codec,
+                                    frame.ts_us,
+                                    &frame.payload,
+                                );
+                            }
+                        }
+                    }
+                }
+                _ = keepalive.tick() => {
+                    let lp = build_lp_packet(PKT_KEEPALIVE, 0, 0, 0, 1, 0, 0, 0, &[]);
+                    if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
+                        seq += 1;
+                        let _ = sock.send_to(&enc, punch.peer_addr).await;
+                    }
+                }
+            }
+        }
+    });
+
+    peer_cancel
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_room_client(
+    coord_url: &str,
+    room_code: &str,
+    pin: &str,
+    owner_secret: Option<&str>,
+    display_name: &str,
+    public_stun: bool,
+    req_w: u32,
+    req_h: u32,
+    req_fps: u32,
+    req_bitrate: u32,
+    cancel: Arc<AtomicBool>,
+    to_peer_tx: mpsc::Sender<String>,
+    mut to_peer_rx: mpsc::Receiver<String>,
+    cb: Arc<dyn SessionCallback>,
+) {
+    let name = if display_name.trim().is_empty() {
+        "Android"
+    } else {
+        display_name.trim()
+    };
+    let mut q = vec![format!("name={}", pct_encode(name))];
+    if !pin.trim().is_empty() {
+        q.push(format!("pin={}", pct_encode(pin.trim())));
+    }
+    if let Some(sec) = owner_secret {
+        if !sec.is_empty() {
+            q.push(format!("owner_secret={}", pct_encode(sec)));
+        }
+    }
+    let ws_url = format!(
+        "{}/v1/rooms/{room_code}/ws?{}",
+        build_ws_base(coord_url),
+        q.join("&")
+    );
+    let (reader, mut writer) = match connect_ws(&ws_url, Duration::from_secs(6)).await {
+        Ok(c) => c,
+        Err(e) => {
+            emit_err(&*cb, &map_ws_err(&e));
+            return;
+        }
+    };
+    let mut ws_in_rx = spawn_ws_reader_chan(reader);
+
+    let mut my_id: Option<String> = None;
+    let mut approved = true;
+    let mut active_presenter_p2p: Option<String> = None;
+    let mut viewer_p2p_cancel: Option<Arc<AtomicBool>> = None;
+    let pending_offer: Arc<Mutex<Option<(String, oneshot::Sender<RoomP2pOffer>)>>> =
+        Arc::new(Mutex::new(None));
+    let mut ping_iv = tokio::time::interval(Duration::from_secs(20));
+
+    while !cancel.load(Ordering::Acquire) {
+        tokio::select! {
+            biased;
+            maybe_out = to_peer_rx.recv() => {
+                let Some(txt) = maybe_out else { break; };
+                if writer.send_text(&txt).await.is_err() {
+                    break;
+                }
+            }
+            ws_evt = ws_in_rx.recv() => match ws_evt {
+                Some(WsMsg::Ping(p)) => {
+                    let _ = writer.send_pong(&p).await;
+                }
+                Some(WsMsg::Binary(_)) => {}
+                Some(WsMsg::Text(txt)) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                        let tp = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                        if tp == "room_p2p_offer" {
+                            if let Ok(offer) = serde_json::from_value::<RoomP2pOffer>(v) {
+                                let mut g = pending_offer.lock().unwrap();
+                                if let Some((expected, tx)) = g.take() {
+                                    if expected == offer.session_token_hex {
+                                        let _ = tx.send(offer);
+                                    } else {
+                                        *g = Some((expected, tx));
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if matches!(tp, "room_p2p_hello" | "room_p2p_ready" | "room_p2p_failed") {
+                            continue;
+                        }
+                        if matches!(tp, "room_welcome" | "room_state" | "room_approved") {
+                            if tp == "room_welcome" {
+                                my_id = v.get("member_id").and_then(|x| x.as_str()).map(str::to_string);
+                                approved = v.get("approved").and_then(|x| x.as_bool()).unwrap_or(true);
+                            } else if tp == "room_approved" {
+                                approved = true;
+                            }
+                            let room_obj = v.get("room").unwrap_or(&v);
+                            let presenter = room_obj.get("active_presenter_id").and_then(|x| x.as_str());
+                            if approved && matches!(presenter, Some(pid) if Some(pid) != my_id.as_deref()) {
+                                if let Some(pid) = presenter {
+                                    if active_presenter_p2p.as_deref() != Some(pid) {
+                                        let pc = spawn_room_viewer_p2p(
+                                            coord_url.to_string(),
+                                            room_code.to_string(),
+                                            pid.to_string(),
+                                            public_stun,
+                                            req_w,
+                                            req_h,
+                                            req_fps,
+                                            req_bitrate,
+                                            to_peer_tx.clone(),
+                                            Arc::clone(&pending_offer),
+                                            Arc::clone(&cancel),
+                                            viewer_p2p_cancel.take(),
+                                            Arc::clone(&cb),
+                                        );
+                                        viewer_p2p_cancel = Some(pc);
+                                        active_presenter_p2p = Some(pid.to_string());
+                                    }
+                                }
+                            } else {
+                                if let Some(prev) = viewer_p2p_cancel.take() {
+                                    prev.store(true, Ordering::Release);
+                                }
+                                active_presenter_p2p = None;
+                            }
+                        }
+                    }
+                    cb.on_event_json(&txt);
+                }
+                Some(WsMsg::Pong(_)) => {}
+                None => break,
+            },
+            _ = ping_iv.tick() => {
+                let _ = writer.send_text(r#"{"type":"keepalive"}"#).await;
+            }
+        }
+    }
+
+    if let Some(prev) = viewer_p2p_cancel.take() {
+        prev.store(true, Ordering::Release);
+    }
+    let _ = writer.close().await;
+    cb.on_event_json(r#"{"type":"disconnected"}"#);
+}

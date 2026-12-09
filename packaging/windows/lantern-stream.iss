@@ -5,7 +5,7 @@
 
 #define MyAppName "Lantern Stream"
 #define MyAppPublisher "Lantern Stream"
-#define MyAppURL "https://github.com/khaihoang004/latern"
+#define MyAppURL "https://github.com/khaihoang004/lantern"
 #define MyAppExeName "lantern-app.exe"
 
 [Setup]

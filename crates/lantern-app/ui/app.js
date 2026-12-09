@@ -682,7 +682,7 @@ const CONSENT_META = [
     id: "consent-github-updates",
     key: "github_updates",
     title: "Kiểm tra & Tải cập nhật từ GitHub Releases",
-    target: "HTTPS: https://github.com/khaihoang004/latern/releases",
+    target: "HTTPS: https://github.com/khaihoang004/lantern/releases",
     detail: "Cho phép kết nối ra GitHub để kiểm tra phiên bản mới (latest.json) và tải bộ cài có chữ ký Ed25519.",
   },
 ];
@@ -1109,7 +1109,7 @@ async function ensureGithubUpdateConsent() {
   if (lastState?.consent?.github_updates) return true;
   const ok = await askConsent({
     title: "Cho phép kết nối GitHub Releases?",
-    target: "HTTPS: https://github.com/khaihoang004/latern/releases",
+    target: "HTTPS: https://github.com/khaihoang004/lantern/releases",
     detail: "Để kiểm tra hoặc tải bản cập nhật có chữ ký Ed25519, app cần gửi yêu cầu HTTPS tới github.com. Bạn có đồng ý không?",
   });
   if (!ok) return false;

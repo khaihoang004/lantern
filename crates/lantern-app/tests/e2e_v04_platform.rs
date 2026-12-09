@@ -474,7 +474,7 @@ async fn v04_guest_meeting_room_accounts_tailscale_and_verified_updater_e2e() {
         "POST",
         "/api/update/check",
         Some(serde_json::json!({
-            "manifest_url": "https://github.com/khaihoang004/latern/releases/latest/download/latest.json"
+            "manifest_url": "https://github.com/khaihoang004/lantern/releases/latest/download/latest.json"
         })),
     )
     .await;

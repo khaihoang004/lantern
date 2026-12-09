@@ -30,7 +30,7 @@
   "plugins": {
     "updater": {
       "endpoints": [
-        "https://github.com/khaihoang004/latern/releases/latest/download/latest.json"
+        "https://github.com/khaihoang004/lantern/releases/latest/download/latest.json"
       ]
     }
   }
