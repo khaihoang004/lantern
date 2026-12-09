@@ -1545,7 +1545,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "lantern-app"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -1570,7 +1570,7 @@ dependencies = [
 
 [[package]]
 name = "lantern-cli"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "lantern-client"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "cc",
  "pkg-config",
@@ -1597,7 +1597,7 @@ dependencies = [
 
 [[package]]
 name = "lantern-coord"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -1618,7 +1618,7 @@ dependencies = [
 
 [[package]]
 name = "lantern-host"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "cc",
@@ -1639,7 +1639,7 @@ dependencies = [
 
 [[package]]
 name = "lantern-net"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "if-addrs",
  "mdns-sd",
@@ -1653,7 +1653,7 @@ dependencies = [
 
 [[package]]
 name = "lantern-protocol"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "hex",
  "openssl",

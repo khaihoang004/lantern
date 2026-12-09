@@ -24,7 +24,7 @@ jobs:
             sudo apt-get $APT_OPTS update
           fi
           sudo DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS install -y \
-            build-essential pkg-config libssl-dev \
+            build-essential pkg-config patchelf libssl-dev \
             libavcodec-dev libavutil-dev libswscale-dev libopus-dev \
             libsdl2-dev libpipewire-0.3-dev libdbus-1-dev libpulse-dev \
             libegl-dev libgles-dev libgl-dev libgbm-dev libdrm-dev
@@ -41,32 +41,7 @@ jobs:
           cargo test --release -p lantern-app --lib --test e2e_coord --test e2e_web --test e2e_wan_hybrid --test e2e_v04_platform
 
       - name: Package Linux archive & .deb
-        run: |
-          mkdir -p dist
-          VERSION="${GITHUB_REF_NAME#v}"
-          ARCHIVE="lantern-stream-${VERSION}-linux-x86_64.tar.gz"
-          for b in lantern-app lantern-host lantern lantern-coord; do
-            cp "target/release/${b}" dist/
-          done
-          cp packaging/linux/lantern-stream.desktop dist/
-          tar -czf "${ARCHIVE}" -C dist .
-
-          DEB_ROOT="deb-pkg"
-          mkdir -p "${DEB_ROOT}/DEBIAN" "${DEB_ROOT}/usr/bin" "${DEB_ROOT}/usr/share/applications"
-          for b in lantern-app lantern-host lantern lantern-coord; do
-            cp "target/release/${b}" "${DEB_ROOT}/usr/bin/"
-          done
-          cp packaging/linux/lantern-stream.desktop "${DEB_ROOT}/usr/share/applications/"
-          cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
-          Package: lantern-stream
-          Version: ${VERSION}
-          Section: net
-          Priority: optional
-          Architecture: amd64
-          Maintainer: Lantern Stream <https://github.com/khaihoang004/latern>
-          Description: Lantern Stream low-latency remote desktop, screen sharing & meeting suite
-          EOF
-          dpkg-deb --build "${DEB_ROOT}" "lantern-stream-${VERSION}-linux-x86_64.deb"
+        run: bash scripts/package-linux.sh "${GITHUB_REF_NAME#v}" target/release .
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
@@ -130,7 +105,7 @@ jobs:
           ldd dist/*.exe | awk '/\/mingw64\/bin\// {print $3}' | sort -u | xargs -r -I{} cp -u "{}" dist/
           cat > dist/Start-Lantern.bat <<'EOF'
           @echo off
-          start "" "%~dp0lantern-app.exe" --open
+          start "" "%~dp0lantern-app.exe"
           EOF
           (cd dist && zip -9 -r "../${ARCHIVE}" .)
 

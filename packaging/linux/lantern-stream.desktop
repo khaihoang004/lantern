@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=Lantern Stream
 Comment=Zero-Copy Remote Desktop & Game Streaming (LAN / P2P / Relay)
-Exec=lantern-app --open
+Exec=lantern-app
 Terminal=false
 Type=Application
 Categories=Network;AudioVideo;RemoteAccess;
