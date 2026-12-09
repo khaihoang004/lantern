@@ -184,6 +184,7 @@ jobs:
             echo "CXX_aarch64_linux_android=${TOOLCHAIN}/aarch64-linux-android26-clang++"
             echo "AR_aarch64_linux_android=${TOOLCHAIN}/llvm-ar"
             echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${TOOLCHAIN}/aarch64-linux-android26-clang"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384"
           } >> "$GITHUB_ENV"
 
       - name: Cross-compile Rust mobile core
@@ -192,12 +193,16 @@ jobs:
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
           cp crates/lantern-mobile/target/aarch64-linux-android/release/liblantern_mobile.so \
              android/app/src/main/jniLibs/arm64-v8a/liblantern_mobile.so
+          if readelf -lW android/app/src/main/jniLibs/arm64-v8a/liblantern_mobile.so | grep "LOAD" | grep -q "0x1000$"; then
+            echo "::error::liblantern_mobile.so has 4KB LOAD alignment (expected 16KB / 0x4000)"
+            exit 1
+          fi
 
       - name: Build Android APK
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          (cd android && chmod +x gradlew && ./gradlew assembleDebug --no-daemon)
-          cp android/app/build/outputs/apk/debug/app-debug.apk \
+          (cd android && chmod +x gradlew && ./gradlew assembleRelease --no-daemon)
+          cp android/app/build/outputs/apk/release/app-release.apk \
              "lantern-stream-${VERSION}-android-arm64.apk"
 
       - name: Upload Android artifact
