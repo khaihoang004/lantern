@@ -146,6 +146,8 @@ pub async fn post_rooms_join(
 #[derive(Deserialize)]
 pub struct LeaveRoomReq {
     pub session_id: String,
+    #[serde(default)]
+    pub end_room: bool,
 }
 
 pub async fn post_rooms_leave(
@@ -154,6 +156,11 @@ pub async fn post_rooms_leave(
 ) -> Json<serde_json::Value> {
     let removed = state.room_sessions.lock().unwrap().remove(&req.session_id);
     if let Some(s) = removed {
+        let is_owner = req.end_room || s.my_role.lock().unwrap().as_str() == "owner";
+        if is_owner {
+            let _ = s.to_room_tx.try_send(r#"{"type":"end_room"}"#.to_string());
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        }
         s.cancel.store(true, Ordering::Release);
     }
     Json(serde_json::json!({ "ok": true }))

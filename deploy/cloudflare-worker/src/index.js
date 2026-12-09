@@ -320,6 +320,21 @@ export class RoomCoordinator extends DurableObject {
     return null;
   }
 
+  async closeRoomForAll(reason, skipMemberId = null) {
+    const notice = JSON.stringify({ type: "room_closed", reason });
+    for (const peer of this.ctx.getWebSockets("rm")) {
+      const pid = this.ctx.getTags(peer)[1];
+      if (skipMemberId && pid === skipMemberId) continue;
+      try {
+        peer.send(notice);
+      } catch {}
+      try {
+        peer.close(4005, "Room closed by owner");
+      } catch {}
+    }
+    await this.ctx.storage.delete(["room", "members"]);
+  }
+
   broadcastRoom(room, members, payloadObj) {
     const msg = JSON.stringify(payloadObj);
     for (const ws of this.ctx.getWebSockets("rm")) {
@@ -715,6 +730,11 @@ export class RoomCoordinator extends DurableObject {
       return;
     }
 
+    if (cmd.type === "end_room" && me.role === "owner") {
+      await this.closeRoomForAll("Chủ phòng đã kết thúc phòng họp", memberId);
+      return;
+    }
+
     if (cmd.type === "request_share") {
       const ownerNotice = JSON.stringify({ type: "share_request", member_id: memberId, name: me.name });
       for (const peer of this.ctx.getWebSockets("rm")) {
@@ -891,7 +911,12 @@ export class RoomCoordinator extends DurableObject {
       const memberId = tags[1];
       const room = await this.ctx.storage.get("room");
       const members = (await this.ctx.storage.get("members")) || {};
-      if (members[memberId]) {
+      const leaving = members[memberId];
+      if (leaving) {
+        if (leaving.role === "owner") {
+          await this.closeRoomForAll("Chủ phòng đã rời và đóng phòng họp", memberId);
+          return;
+        }
         delete members[memberId];
         if (room) {
           if (room.activePresenterId === memberId) room.activePresenterId = null;

@@ -65,6 +65,7 @@ class MainActivity : ComponentActivity() {
     private val roomCodeState = mutableStateOf<String?>(null)
     private val roomTitleState = mutableStateOf("")
     private val roomModeState = mutableStateOf("meeting")
+    private val myRoomRoleState = mutableStateOf("viewer")
     private val waitingRoomState = mutableStateOf(false)
     private val viewOnlyState = mutableStateOf(true)
     private val myMemberIdState = mutableStateOf<String?>(null)
@@ -205,6 +206,8 @@ class MainActivity : ComponentActivity() {
                 if (v.optString("type") == "room_welcome") {
                     val mid = v.optString("member_id")
                     if (mid.isNotEmpty()) myMemberIdState.value = mid
+                    val role = v.optString("role")
+                    if (role.isNotEmpty()) myRoomRoleState.value = role
                 }
                 val roomObj = if (v.has("room")) v.getJSONObject("room") else v
                 val rCode = roomObj.optString("room_code")
@@ -251,9 +254,20 @@ class MainActivity : ComponentActivity() {
                 statusTextState.value = err
                 Toast.makeText(this, err, Toast.LENGTH_LONG).show()
             }
+            "room_closed" -> {
+                val reason = v.optString("reason", "Chủ phòng đã kết thúc phòng họp")
+                Log.i("LanternMobile", "room_closed: $reason")
+                Toast.makeText(this, reason, Toast.LENGTH_LONG).show()
+                statusTextState.value = reason
+                stopStreamUiOnly()
+            }
             "disconnected" -> {
                 Log.i("LanternMobile", "disconnected")
-                stopStreamUiOnly()
+                if (isStreamingState.value) {
+                    Toast.makeText(this, "Phiên chia sẻ đã kết thúc", Toast.LENGTH_SHORT).show()
+                    statusTextState.value = "Phiên kết nối đã kết thúc"
+                    stopStreamUiOnly()
+                }
             }
         }
         if (v.optString("t") == "clip") {
@@ -326,8 +340,15 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun stopSession() {
-        LanternNative.disconnect()
-        stopStreamUiOnly()
+        val isOwner = roomCodeState.value != null && myRoomRoleState.value == "owner"
+        if (isOwner) {
+            LanternNative.sendJson("{\"type\":\"end_room\"}")
+            stopStreamUiOnly()
+            mainHandler.postDelayed({ LanternNative.disconnect() }, 80)
+        } else {
+            LanternNative.disconnect()
+            stopStreamUiOnly()
+        }
     }
 
     private fun stopStreamUiOnly() {
@@ -335,6 +356,7 @@ class MainActivity : ComponentActivity() {
         audioPlayer.stop()
         isStreamingState.value = false
         roomCodeState.value = null
+        myRoomRoleState.value = "viewer"
         myMemberIdState.value = null
         activePresenterIdState.value = null
         activePresenterNameState.value = null
@@ -727,7 +749,10 @@ class MainActivity : ComponentActivity() {
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDA3633)),
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             ) {
-                                Text("Ngắt", fontSize = 12.sp)
+                                Text(
+                                    if (roomCodeState.value != null && myRoomRoleState.value == "owner") "Đóng phòng" else "Ngắt",
+                                    fontSize = 12.sp,
+                                )
                             }
                         }
                     }
