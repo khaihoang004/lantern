@@ -41,6 +41,177 @@ fn pct_encode_qr(raw: &str) -> String {
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedJoinInvite {
+    pub code: String,              // 9 ASCII digits
+    pub pin: String,               // trimmed PIN (may be empty)
+    pub coord_url: Option<String>, // optional http(s):// custom coordinator URL
+    pub structured: bool,          // true for lantern://, "Mã: ... | PIN: ...", or "9digits:pin"; false for bare 9 digits
+}
+
+fn pct_decode_qr(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[inline]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn parse_join_invite(raw: &str) -> Option<ParsedJoinInvite> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Case 1: lantern:// URI (even embedded inside surrounding chat text)
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(pos) = lower.find("lantern://") {
+        let sub = &trimmed[pos..];
+        let end = sub
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '>' | ')' | ','))
+            .unwrap_or(sub.len());
+        let uri_token = sub[..end].trim_end_matches(|c: char| matches!(c, '!' | '.' | ';'));
+        if let Some((_, query)) = uri_token.split_once('?') {
+            let mut code = String::new();
+            let mut pin = String::new();
+            let mut coord_url = None;
+            for pair in query.split('&') {
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "c" => {
+                        code = pct_decode_qr(v)
+                            .chars()
+                            .filter(|c| c.is_ascii_digit())
+                            .collect();
+                    }
+                    "p" => {
+                        pin = pct_decode_qr(v).trim().to_string();
+                    }
+                    "u" => {
+                        let u = pct_decode_qr(v).trim().to_string();
+                        if u.starts_with("http://") || u.starts_with("https://") {
+                            coord_url = Some(u);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if code.len() == 9 {
+                return Some(ParsedJoinInvite {
+                    code,
+                    pin,
+                    coord_url,
+                    structured: true,
+                });
+            }
+        }
+    }
+
+    // Case 2: Human-readable "Mã: 515 737 209 | PIN: 4633" (or "Code: ... PIN: ...")
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("pin") {
+        let idx = search_from + rel;
+        let before_ok = idx == 0
+            || trimmed[..idx]
+                .chars()
+                .next_back()
+                .map(|c| c.is_whitespace() || matches!(c, '|' | '/' | ',' | ';' | ':' | '('))
+                .unwrap_or(false);
+        let after_idx = idx + 3;
+        let after_ok = after_idx < trimmed.len()
+            && trimmed[after_idx..]
+                .chars()
+                .next()
+                .map(|c| c.is_whitespace() || matches!(c, ':' | '=' | '-'))
+                .unwrap_or(false);
+        if before_ok && after_ok {
+            let left = &trimmed[..idx];
+            if !left.contains('.') {
+                let code: String = left.chars().filter(|c| c.is_ascii_digit()).collect();
+                if code.len() == 9 {
+                    let right = trimmed[after_idx..]
+                        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | '-'));
+                    let end = right
+                        .find(|c: char| c.is_whitespace() || matches!(c, '|' | ',' | ';' | ')'))
+                        .unwrap_or(right.len());
+                    let pin = right[..end].trim().to_string();
+                    return Some(ParsedJoinInvite {
+                        code,
+                        pin,
+                        coord_url: None,
+                        structured: true,
+                    });
+                }
+            }
+        }
+        search_from = after_idx;
+    }
+
+    // Case 3: Compact "515737209:4633" or "515 737 209:4633" or "515737209/4633"
+    if !trimmed.contains("://") {
+        if let Some((left, right)) = trimmed.split_once(':').or_else(|| trimmed.split_once('/')) {
+            if !left.contains('.')
+                && left
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == ' ' || c == '-')
+            {
+                let code: String = left.chars().filter(|c| c.is_ascii_digit()).collect();
+                let pin = right.trim();
+                if code.len() == 9
+                    && !pin.is_empty()
+                    && pin.len() <= 32
+                    && !pin.chars().any(|c| c.is_whitespace())
+                {
+                    return Some(ParsedJoinInvite {
+                        code,
+                        pin: pin.to_string(),
+                        coord_url: None,
+                        structured: true,
+                    });
+                }
+            }
+        }
+    }
+
+    // Case 4: Bare 9-digit code ("515 737 209" or "515737209")
+    if trimmed
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == ' ' || c == '-')
+    {
+        let code: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+        if code.len() == 9 {
+            return Some(ParsedJoinInvite {
+                code,
+                pin: String::new(),
+                coord_url: None,
+                structured: false,
+            });
+        }
+    }
+
+    None
+}
+
 #[derive(Clone, Copy)]
 struct VersionSpec {
     version: usize,
@@ -458,5 +629,85 @@ mod tests {
         assert!(payload.contains("c=515737209&p=1234&u=https"));
         let qr = encode_qr(&payload).expect("QR up to V6");
         assert!(qr.size >= 29 && qr.size <= 41);
+    }
+
+    #[test]
+    fn parses_roundtrip_and_various_invite_formats() {
+        let def = "https://lantern-coord-edge.khaihoang004.workers.dev";
+        let uri_with_pin = build_join_qr_payload("515 737 209", "4633", def, def);
+        assert_eq!(
+            parse_join_invite(&uri_with_pin),
+            Some(ParsedJoinInvite {
+                code: "515737209".into(),
+                pin: "4633".into(),
+                coord_url: None,
+                structured: true,
+            })
+        );
+
+        let uri_no_pin = build_join_qr_payload("515737209", "", def, def);
+        assert_eq!(
+            parse_join_invite(&uri_no_pin),
+            Some(ParsedJoinInvite {
+                code: "515737209".into(),
+                pin: String::new(),
+                coord_url: None,
+                structured: true,
+            })
+        );
+
+        let uri_custom = build_join_qr_payload("515737209", "a b", "https://custom.coord.example:8443", def);
+        assert_eq!(
+            parse_join_invite(&uri_custom),
+            Some(ParsedJoinInvite {
+                code: "515737209".into(),
+                pin: "a b".into(),
+                coord_url: Some("https://custom.coord.example:8443".into()),
+                structured: true,
+            })
+        );
+
+        assert_eq!(
+            parse_join_invite("Vào phòng nhé: lantern://join?c=515737209&p=4633!"),
+            Some(ParsedJoinInvite {
+                code: "515737209".into(),
+                pin: "4633".into(),
+                coord_url: None,
+                structured: true,
+            })
+        );
+
+        assert_eq!(
+            parse_join_invite("Mã: 515 737 209 | PIN: 4633"),
+            Some(ParsedJoinInvite {
+                code: "515737209".into(),
+                pin: "4633".into(),
+                coord_url: None,
+                structured: true,
+            })
+        );
+
+        assert_eq!(
+            parse_join_invite("515 737 209:4633"),
+            Some(ParsedJoinInvite {
+                code: "515737209".into(),
+                pin: "4633".into(),
+                coord_url: None,
+                structured: true,
+            })
+        );
+
+        assert_eq!(
+            parse_join_invite("515 737 209"),
+            Some(ParsedJoinInvite {
+                code: "515737209".into(),
+                pin: String::new(),
+                coord_url: None,
+                structured: false,
+            })
+        );
+
+        assert_eq!(parse_join_invite("192.168.1.5"), None);
+        assert_eq!(parse_join_invite("192.168.1.5:7000"), None);
     }
 }

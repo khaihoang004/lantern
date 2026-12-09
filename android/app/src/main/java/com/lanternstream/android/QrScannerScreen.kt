@@ -35,33 +35,106 @@ import com.google.zxing.common.HybridBinarizer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
+const val DEFAULT_COORD_URL = "https://lantern-coord-edge.khaihoang004.workers.dev"
+
 data class ParsedQrJoin(
     val code: String,
     val pin: String,
     val coordUrl: String?,
+    val structured: Boolean = true,
 )
+
+fun buildLanternInviteLink(
+    code: String,
+    pin: String,
+    coordUrl: String,
+    defaultCoordUrl: String = DEFAULT_COORD_URL,
+): String {
+    val digits = code.filter { it.isDigit() }
+    val cleanPin = pin.trim()
+    val sb = StringBuilder("lantern://join?c=").append(digits)
+    if (cleanPin.isNotEmpty()) {
+        sb.append("&p=").append(Uri.encode(cleanPin))
+    }
+    val cu = coordUrl.trim().trimEnd('/')
+    val def = defaultCoordUrl.trim().trimEnd('/')
+    if (cu.isNotEmpty() && cu != def) {
+        sb.append("&u=").append(Uri.encode(cu))
+    }
+    return sb.toString()
+}
 
 fun parseLanternQr(raw: String): ParsedQrJoin? {
     val trimmed = raw.trim()
     if (trimmed.isEmpty()) return null
-    if (trimmed.startsWith("lantern://", ignoreCase = true)) {
-        return try {
-            val uri = Uri.parse(trimmed)
+
+    // 1. lantern:// URI (including embedded inside surrounding text)
+    val uriStart = trimmed.indexOf("lantern://", ignoreCase = true)
+    if (uriStart >= 0) {
+        val sub = trimmed.substring(uriStart)
+        val endIdx = sub.indexOfFirst { it.isWhitespace() || it in charArrayOf('"', '\'', '>', ')', ',') }
+        val token = (if (endIdx >= 0) sub.substring(0, endIdx) else sub).trimEnd('!', '.', ';')
+        try {
+            val uri = Uri.parse(token)
             val code = (uri.getQueryParameter("c") ?: "").filter { it.isDigit() }
-            if (code.length != 9) return null
-            val pin = uri.getQueryParameter("p") ?: ""
-            val coord = uri.getQueryParameter("u")?.trim()?.takeIf { it.startsWith("http") }
-            ParsedQrJoin(code = code, pin = pin, coordUrl = coord)
+            if (code.length == 9) {
+                val pin = (uri.getQueryParameter("p") ?: "").trim()
+                val coord = uri.getQueryParameter("u")?.trim()?.takeIf {
+                    it.startsWith("http://") || it.startsWith("https://")
+                }
+                return ParsedQrJoin(code = code, pin = pin, coordUrl = coord, structured = true)
+            }
         } catch (_: Throwable) {
-            null
         }
     }
-    val digits = trimmed.filter { it.isDigit() }
-    return if (digits.length == 9) {
-        ParsedQrJoin(code = digits, pin = "", coordUrl = null)
-    } else {
-        null
+
+    // 2. Human-readable "Mã: 515 737 209 | PIN: 4633"
+    val lower = trimmed.lowercase()
+    var searchFrom = 0
+    while (true) {
+        val idx = lower.indexOf("pin", startIndex = searchFrom)
+        if (idx < 0) break
+        val beforeOk = idx == 0 || trimmed[idx - 1].let { it.isWhitespace() || it in charArrayOf('|', '/', ',', ';', ':', '(') }
+        val afterIdx = idx + 3
+        val afterOk = afterIdx < trimmed.length && trimmed[afterIdx].let { it.isWhitespace() || it in charArrayOf(':', '=', '-') }
+        if (beforeOk && afterOk) {
+            val left = trimmed.substring(0, idx)
+            if (!left.contains('.')) {
+                val code = left.filter { it.isDigit() }
+                if (code.length == 9) {
+                    val right = trimmed.substring(afterIdx).trimStart { it.isWhitespace() || it in charArrayOf(':', '=', '-') }
+                    val pinEnd = right.indexOfFirst { it.isWhitespace() || it in charArrayOf('|', ',', ';', ')') }
+                    val pin = (if (pinEnd >= 0) right.substring(0, pinEnd) else right).trim()
+                    return ParsedQrJoin(code = code, pin = pin, coordUrl = null, structured = true)
+                }
+            }
+        }
+        searchFrom = afterIdx
     }
+
+    // 3. Compact "515737209:4633" or "515 737 209/4633"
+    if (!trimmed.contains("://")) {
+        val sepIdx = trimmed.indexOf(':').takeIf { it >= 0 } ?: trimmed.indexOf('/')
+        if (sepIdx > 0) {
+            val left = trimmed.substring(0, sepIdx)
+            val right = trimmed.substring(sepIdx + 1).trim()
+            if (!left.contains('.') && left.all { it.isDigit() || it == ' ' || it == '-' }) {
+                val code = left.filter { it.isDigit() }
+                if (code.length == 9 && right.isNotEmpty() && right.length <= 32 && right.none { it.isWhitespace() }) {
+                    return ParsedQrJoin(code = code, pin = right, coordUrl = null, structured = true)
+                }
+            }
+        }
+    }
+
+    // 4. Bare 9 digits
+    if (trimmed.all { it.isDigit() || it == ' ' || it == '-' }) {
+        val digits = trimmed.filter { it.isDigit() }
+        if (digits.length == 9) {
+            return ParsedQrJoin(code = digits, pin = "", coordUrl = null, structured = false)
+        }
+    }
+    return null
 }
 
 @Composable

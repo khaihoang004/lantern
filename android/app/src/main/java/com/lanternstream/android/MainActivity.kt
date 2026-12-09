@@ -90,9 +90,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val coordUrlState = mutableStateOf("https://lantern-coord-edge.khaihoang004.workers.dev")
+    private val coordUrlState = mutableStateOf(DEFAULT_COORD_URL)
     private val codeInputState = mutableStateOf("")
     private val pinInputState = mutableStateOf("")
+    private val activeRoomPinState = mutableStateOf("")
     private val displayNameState = mutableStateOf(android.os.Build.MODEL ?: "Android")
     private val publicStunState = mutableStateOf(true)
     private val presetState = mutableStateOf(QualityPreset.BALANCED)
@@ -135,19 +136,7 @@ class MainActivity : ComponentActivity() {
                                 showQrScannerState.value = false
                                 val parsed = parseLanternQr(raw)
                                 if (parsed != null) {
-                                    codeInputState.value = parsed.code
-                                    pinInputState.value = parsed.pin
-                                    if (!parsed.coordUrl.isNullOrBlank()) {
-                                        coordUrlState.value = parsed.coordUrl
-                                    }
-                                    startJoin(
-                                        coordUrlState.value,
-                                        parsed.code,
-                                        parsed.pin,
-                                        displayNameState.value,
-                                        publicStunState.value,
-                                        presetState.value,
-                                    )
+                                    joinFromParsed(parsed)
                                 } else {
                                     Toast.makeText(this@MainActivity, "Mã QR không phải của Lantern Stream", Toast.LENGTH_LONG).show()
                                 }
@@ -278,6 +267,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun joinFromParsed(parsed: ParsedQrJoin) {
+        codeInputState.value = parsed.code
+        pinInputState.value = parsed.pin
+        if (!parsed.coordUrl.isNullOrBlank()) {
+            coordUrlState.value = parsed.coordUrl
+        }
+        startJoin(
+            coordUrlState.value,
+            parsed.code,
+            parsed.pin,
+            displayNameState.value,
+            publicStunState.value,
+            presetState.value,
+        )
+    }
+
     private fun startJoin(
         coordUrl: String,
         code: String,
@@ -288,6 +293,7 @@ class MainActivity : ComponentActivity() {
     ) {
         chatMessages.clear()
         roomCodeState.value = null
+        activeRoomPinState.value = pin.trim()
         transportState.value = "Đang dò STUN & P2P UDP..."
         statusTextState.value = "Đang kết nối tới $code..."
         videoDecoder.start()
@@ -319,6 +325,7 @@ class MainActivity : ComponentActivity() {
     ) {
         chatMessages.clear()
         roomCodeState.value = null
+        activeRoomPinState.value = pin.trim()
         transportState.value = "Đang tạo phòng họp P2P..."
         videoDecoder.start()
         audioPlayer.start()
@@ -361,7 +368,15 @@ class MainActivity : ComponentActivity() {
         activePresenterIdState.value = null
         activePresenterNameState.value = null
         waitingRoomState.value = false
+        activeRoomPinState.value = ""
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    }
+
+    private fun readClipboardText(): String? {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clip = cm.primaryClip ?: return null
+        if (clip.itemCount <= 0) return null
+        return clip.getItemAt(0).coerceToText(this)?.toString()?.trim()?.takeIf { it.isNotEmpty() }
     }
 
     private fun copyText(text: String, toastMsg: String) {
@@ -446,10 +461,22 @@ class MainActivity : ComponentActivity() {
                                 Text("Vào máy PC hoặc Phòng họp (Không cần đăng nhập)", fontWeight = FontWeight.SemiBold)
                                 OutlinedTextField(
                                     value = codeInput,
-                                    onValueChange = { codeInput = it.filter { c -> c.isDigit() || c == ' ' }.take(11) },
-                                    label = { Text("Mã 9 chữ số") },
-                                    placeholder = { Text("VD: 515 737 209") },
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    onValueChange = { raw ->
+                                        val parsed = parseLanternQr(raw)
+                                        if (parsed != null && parsed.structured) {
+                                            Toast.makeText(
+                                                this@MainActivity,
+                                                "Đã nhận dòng mời — đang kết nối...",
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                            joinFromParsed(parsed)
+                                        } else {
+                                            codeInput = raw.filter { c -> c.isDigit() || c == ' ' }.take(11)
+                                        }
+                                    },
+                                    label = { Text("Dán dòng mời hoặc Mã 9 chữ số") },
+                                    placeholder = { Text("VD: lantern://join?c=... hoặc 515 737 209") },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
@@ -493,21 +520,44 @@ class MainActivity : ComponentActivity() {
                                 ) {
                                     Text("Kết nối ngay (P2P UDP)", fontWeight = FontWeight.Bold)
                                 }
-                                OutlinedButton(
-                                    onClick = {
-                                        val ok = ContextCompat.checkSelfPermission(
-                                            this@MainActivity,
-                                            Manifest.permission.CAMERA,
-                                        ) == PackageManager.PERMISSION_GRANTED
-                                        if (ok) {
-                                            showQrScannerState.value = true
-                                        } else {
-                                            cameraPermLauncher.launch(Manifest.permission.CAMERA)
-                                        }
-                                    },
-                                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Text("📷 Quét mã QR từ PC", fontWeight = FontWeight.SemiBold)
+                                    OutlinedButton(
+                                        onClick = {
+                                            val clip = readClipboardText()
+                                            val parsed = clip?.let { parseLanternQr(it) }
+                                            if (parsed != null) {
+                                                joinFromParsed(parsed)
+                                            } else {
+                                                Toast.makeText(
+                                                    this@MainActivity,
+                                                    "Clipboard chưa có dòng mời hoặc mã 9 số",
+                                                    Toast.LENGTH_SHORT,
+                                                ).show()
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f).height(46.dp),
+                                    ) {
+                                        Text("📋 Dán & Vào", fontWeight = FontWeight.SemiBold)
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            val ok = ContextCompat.checkSelfPermission(
+                                                this@MainActivity,
+                                                Manifest.permission.CAMERA,
+                                            ) == PackageManager.PERMISSION_GRANTED
+                                            if (ok) {
+                                                showQrScannerState.value = true
+                                            } else {
+                                                cameraPermLauncher.launch(Manifest.permission.CAMERA)
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f).height(46.dp),
+                                    ) {
+                                        Text("📷 Quét QR", fontWeight = FontWeight.SemiBold)
+                                    }
                                 }
                                 Text(statusTextState.value, fontSize = 13.sp, color = Color(0xFF8B949E))
                             }
@@ -725,6 +775,12 @@ class MainActivity : ComponentActivity() {
                                 fontSize = 13.sp,
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val link = buildLanternInviteLink(rc, activeRoomPinState.value, coordUrlState.value)
+                                        copyText(link, "Đã copy dòng mời — gửi để vào ngay")
+                                    },
+                                ) { Text("📋 Copy dòng mời") }
                                 OutlinedButton(onClick = { copyText(rc, "Đã copy mã phòng") }) { Text("Copy mã") }
                                 OutlinedButton(onClick = { stopSession() }) { Text("Rời phòng") }
                             }
@@ -814,6 +870,14 @@ class MainActivity : ComponentActivity() {
                             AssistChip(
                                 onClick = { showChatDialog = true },
                                 label = { Text("💬 Chat (${chatMessages.size})", fontSize = 11.sp) },
+                            )
+                            AssistChip(
+                                onClick = {
+                                    val rc = roomCodeState.value ?: ""
+                                    val link = buildLanternInviteLink(rc, activeRoomPinState.value, coordUrlState.value)
+                                    copyText(link, "Đã copy dòng mời — gửi để vào ngay")
+                                },
+                                label = { Text("📋 Dòng mời", fontSize = 11.sp) },
                             )
                             AssistChip(
                                 onClick = { copyText(roomCodeState.value ?: "", "Đã copy mã phòng") },
