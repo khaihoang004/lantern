@@ -272,10 +272,16 @@ async fn run_create_room(
     cb: Arc<dyn SessionCallback>,
 ) {
     let base = params.coord_url.trim().trim_end_matches('/');
-    let create_url = format!("{base}/v1/rooms");
+    let create_url = format!("{base}/v1/rooms/create");
+    let host_name = if params.display_name.trim().is_empty() {
+        "Android"
+    } else {
+        params.display_name.trim()
+    };
     let body = serde_json::json!({
         "title": if params.title.trim().is_empty() { "Phòng họp di động" } else { params.title.trim() },
         "room_mode": params.room_mode,
+        "host_name": host_name,
         "access_pin": params.pin,
         "allow_anyone_share": true,
     })

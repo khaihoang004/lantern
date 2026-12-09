@@ -67,6 +67,9 @@ class MainActivity : ComponentActivity() {
     private val roomModeState = mutableStateOf("meeting")
     private val waitingRoomState = mutableStateOf(false)
     private val viewOnlyState = mutableStateOf(true)
+    private val myMemberIdState = mutableStateOf<String?>(null)
+    private val activePresenterIdState = mutableStateOf<String?>(null)
+    private val activePresenterNameState = mutableStateOf<String?>(null)
     private val audioMutedState = mutableStateOf(false)
     private val fpsState = mutableIntStateOf(0)
     private val kbpsState = mutableIntStateOf(0)
@@ -199,18 +202,27 @@ class MainActivity : ComponentActivity() {
                 roomCodeState.value = v.optString("room_code")
             }
             "room_welcome", "room_state", "room_approved" -> {
+                if (v.optString("type") == "room_welcome") {
+                    val mid = v.optString("member_id")
+                    if (mid.isNotEmpty()) myMemberIdState.value = mid
+                }
                 val roomObj = if (v.has("room")) v.getJSONObject("room") else v
                 val rCode = roomObj.optString("room_code")
                 if (rCode.isNotEmpty()) roomCodeState.value = rCode
                 roomTitleState.value = roomObj.optString("title", "Phòng họp")
                 val mode = roomObj.optString("room_mode", "meeting")
                 roomModeState.value = mode
+                val presenterId = roomObj.optString("active_presenter_id").takeIf { it.isNotEmpty() && it != "null" }
+                activePresenterIdState.value = presenterId
+                activePresenterNameState.value = roomObj.optString("active_presenter_name").takeIf { it.isNotEmpty() && it != "null" }
+                val assistId = roomObj.optString("remote_assist_member_id").takeIf { it.isNotEmpty() && it != "null" }
                 if (v.optString("type") == "room_welcome") {
                     waitingRoomState.value = !v.optBoolean("approved", true)
                 } else if (v.optString("type") == "room_approved") {
                     waitingRoomState.value = false
                 }
-                viewOnlyState.value = (mode != "remote_control")
+                val myId = myMemberIdState.value
+                viewOnlyState.value = !(mode == "remote_control" || (!myId.isNullOrEmpty() && myId == assistId))
             }
             "room_waiting" -> {
                 waitingRoomState.value = true
@@ -323,6 +335,9 @@ class MainActivity : ComponentActivity() {
         audioPlayer.stop()
         isStreamingState.value = false
         roomCodeState.value = null
+        myMemberIdState.value = null
+        activePresenterIdState.value = null
+        activePresenterNameState.value = null
         waitingRoomState.value = false
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     }
@@ -651,6 +666,29 @@ class MainActivity : ComponentActivity() {
                             Text("Đang ở phòng chờ — đợi chủ phòng duyệt vào", fontWeight = FontWeight.SemiBold)
                             Spacer(Modifier.height(12.dp))
                             OutlinedButton(onClick = { stopSession() }) { Text("Rời phòng") }
+                        }
+                    }
+                }
+            } else if (roomCodeState.value != null && activePresenterIdState.value.isNullOrEmpty()) {
+                val rc = roomCodeState.value ?: ""
+                Box(Modifier.fillMaxSize().background(Color(0xCC0D1117)), contentAlignment = Alignment.Center) {
+                    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22))) {
+                        Column(
+                            Modifier.padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text("Phòng họp đã sẵn sàng", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                            Text("Mã phòng: $rc", color = Color(0xFF58A6FF), fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                            Text(
+                                "Đang chờ người trình bày chia sẻ màn hình...",
+                                color = Color(0xFF8B949E),
+                                fontSize = 13.sp,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(onClick = { copyText(rc, "Đã copy mã phòng") }) { Text("Copy mã") }
+                                OutlinedButton(onClick = { stopSession() }) { Text("Rời phòng") }
+                            }
                         }
                     }
                 }

@@ -739,7 +739,7 @@ pub async fn connect_wan_hybrid(
     rand::thread_rng().fill_bytes(&mut sid_raw);
     let session_id = hex::encode(sid_raw);
 
-    let (from_remote_tx, _) = broadcast::channel::<RemoteWsMsg>(256);
+    let (from_remote_tx, _) = broadcast::channel::<RemoteWsMsg>(512);
     let (to_remote_tx, mut to_remote_rx) = mpsc::channel::<String>(64);
     let cancel = Arc::new(AtomicBool::new(false));
 

@@ -6,7 +6,7 @@ const ACCOUNT_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const LOCKOUT_MS = 5 * 60 * 1000;
 const MAX_FAILS = 5;
 const PBKDF2_ITERS = 100_000;
-const INPUT_CMDS = new Set(["abs", "rel", "btn", "wheel", "key", "pad"]);
+const INPUT_CMDS = new Set(["abs", "rel", "btn", "wheel", "key", "pad", "text"]);
 const PRESENTER_CTRL_CMDS = new Set(["start", "abr", "idr", "ping"]);
 
 function json(data, status = 200) {
@@ -391,8 +391,7 @@ export class RoomCoordinator extends DurableObject {
         createdAtMs: now,
         updatedAtMs: now,
       };
-      await this.ctx.storage.put("room", room);
-      await this.ctx.storage.put("members", {});
+      await this.ctx.storage.put({ room, members: {} });
       await this.ctx.storage.setAlarm(now + ROOM_TTL_MS);
       return json({
         room_code: roomCode,
@@ -495,8 +494,7 @@ export class RoomCoordinator extends DurableObject {
         joinedAtMs: now,
       };
       room.updatedAtMs = now;
-      await this.ctx.storage.put("members", members);
-      await this.ctx.storage.put("room", room);
+      await this.ctx.storage.put({ members, room });
       await this.ctx.storage.setAlarm(now + ROOM_TTL_MS);
 
       const pair = new WebSocketPair();

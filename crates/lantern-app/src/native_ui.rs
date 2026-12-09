@@ -140,6 +140,8 @@ enum UiEvent {
     OpenMeetingRoom {
         session_id: String,
         room_code: String,
+        room_pin: String,
+        auto_share: bool,
     },
 }
 
@@ -227,6 +229,7 @@ struct LanternDesktopApp {
     feed: Option<Arc<StreamFeedState>>,
     video_tex: Option<egui::TextureHandle>,
     last_tex_seq: u64,
+    active_room_pin: String,
     room_chat_input: String,
     show_clip_modal: bool,
     clip_modal_text: String,
@@ -349,6 +352,7 @@ impl LanternDesktopApp {
             feed: None,
             video_tex: None,
             last_tex_seq: 0,
+            active_room_pin: String::new(),
             room_chat_input: String::new(),
             show_clip_modal: false,
             clip_modal_text: String::new(),
@@ -786,8 +790,14 @@ impl LanternDesktopApp {
                 UiEvent::OpenMeetingRoom {
                     session_id,
                     room_code,
+                    room_pin,
+                    auto_share,
                 } => {
+                    self.active_room_pin = room_pin;
                     self.start_room_feed(ctx.clone(), &session_id);
+                    if auto_share {
+                        self.send_room_json(&session_id, serde_json::json!({"type": "start_share"}));
+                    }
                     self.stage = ActiveStage::MeetingRoom {
                         session_id,
                         room_code,
@@ -1155,7 +1165,12 @@ impl LanternDesktopApp {
                                     Ok(v) => {
                                         let sid = v["sessionId"].as_str().unwrap_or("").to_string();
                                         let code = v["roomCode"].as_str().unwrap_or("").to_string();
-                                        let _ = tx.send(UiEvent::OpenMeetingRoom { session_id: sid, room_code: code });
+                                        let _ = tx.send(UiEvent::OpenMeetingRoom {
+                                            session_id: sid,
+                                            room_code: code,
+                                            room_pin: String::new(),
+                                            auto_share: true,
+                                        });
                                     }
                                     Err(e) => {
                                         let _ = tx.send(UiEvent::StatusMsg("host".into(), e));
@@ -1286,6 +1301,7 @@ impl LanternDesktopApp {
                         let pin = self.quick_pin.trim().to_string();
                         if digits.len() == 9 {
                             self.quick_status = "Đang dò lộ trình & kết nối...".into();
+                            let pin_cb = pin.clone();
                             self.call_api(
                                 "POST",
                                 "/api/smart-join".into(),
@@ -1301,6 +1317,8 @@ impl LanternDesktopApp {
                                             let _ = tx.send(UiEvent::OpenMeetingRoom {
                                                 session_id: v["sessionId"].as_str().unwrap_or("").into(),
                                                 room_code: v["roomCode"].as_str().unwrap_or("").into(),
+                                                room_pin: pin_cb,
+                                                auto_share: false,
                                             });
                                         } else if v["mode"] == "wan" {
                                             let _ = tx.send(UiEvent::OpenWanRemote {
@@ -1395,6 +1413,7 @@ impl LanternDesktopApp {
                 ui.checkbox(&mut self.room_create_wait, "Bật Phòng chờ (Chủ phòng duyệt)");
                 if ui.button("🚀 Tạo & Vào phòng ngay").clicked() {
                     self.room_create_status = "Đang tạo phòng...".into();
+                    let pin_cb = self.room_create_pin.trim().to_string();
                     self.call_api(
                         "POST",
                         "/api/rooms/create".into(),
@@ -1412,6 +1431,8 @@ impl LanternDesktopApp {
                                 let _ = tx.send(UiEvent::OpenMeetingRoom {
                                     session_id: v["sessionId"].as_str().unwrap_or("").into(),
                                     room_code: v["roomCode"].as_str().unwrap_or("").into(),
+                                    room_pin: pin_cb,
+                                    auto_share: false,
                                 });
                             }
                             Err(e) => {
@@ -1433,6 +1454,7 @@ impl LanternDesktopApp {
                 ui.text_edit_singleline(&mut self.room_join_name);
                 if ui.button("Vào phòng").clicked() {
                     self.room_join_status = "Đang vào phòng...".into();
+                    let pin_cb = self.room_join_pin.trim().to_string();
                     self.call_api(
                         "POST",
                         "/api/rooms/join".into(),
@@ -1447,6 +1469,8 @@ impl LanternDesktopApp {
                                 let _ = tx.send(UiEvent::OpenMeetingRoom {
                                     session_id: v["sessionId"].as_str().unwrap_or("").into(),
                                     room_code: v["roomCode"].as_str().unwrap_or("").into(),
+                                    room_pin: pin_cb,
+                                    auto_share: false,
                                 });
                             }
                             Err(e) => {
@@ -2005,25 +2029,37 @@ impl LanternDesktopApp {
         });
 
         egui::SidePanel::right("room_sidebar").default_width(300.0).show(ctx, |ui| {
-            ui.collapsing("📱 Mã QR mời vào phòng", |ui| {
-                let payload = crate::qr::build_join_qr_payload(
-                    room_code,
-                    self.room_create_pin.trim(),
-                    self.coord_url_input.trim(),
-                    crate::DEFAULT_COORD_URL,
-                );
-                draw_qr_box(ui, &payload, 132.0);
-                ui.horizontal(|ui| {
-                    ui.small("Nguồn chiếu:");
-                    let prev_src = self.capture_source;
-                    ui.selectable_value(&mut self.capture_source, CaptureSourceChoice::FullScreen, "Màn hình");
-                    ui.selectable_value(&mut self.capture_source, CaptureSourceChoice::AppWindow, "Cửa sổ");
-                    if self.capture_source != prev_src {
-                        let mode = self.capture_source.as_api_str();
-                        self.call_api("POST", "/api/host/capture-source".into(), Some(serde_json::json!({ "source": mode })), |_, _| {});
+            egui::CollapsingHeader::new("📱 Mã QR mời vào phòng")
+                .default_open(true)
+                .show(ui, |ui| {
+                    let payload = crate::qr::build_join_qr_payload(
+                        room_code,
+                        &self.active_room_pin,
+                        self.coord_url_input.trim(),
+                        crate::DEFAULT_COORD_URL,
+                    );
+                    draw_qr_box(ui, &payload, 132.0);
+                    ui.horizontal(|ui| {
+                        ui.small("Nguồn chiếu:");
+                        let prev_src = self.capture_source;
+                        ui.selectable_value(&mut self.capture_source, CaptureSourceChoice::FullScreen, "Màn hình");
+                        ui.selectable_value(&mut self.capture_source, CaptureSourceChoice::AppWindow, "Cửa sổ");
+                        if self.capture_source != prev_src {
+                            let mode = self.capture_source.as_api_str();
+                            self.call_api("POST", "/api/host/capture-source".into(), Some(serde_json::json!({ "source": mode })), |_, _| {});
+                        }
+                    });
+                    if is_presenting {
+                        let mut allow_audio = self.state.policy.lock().unwrap().allow_audio;
+                        if ui.checkbox(&mut allow_audio, "🔊 Phát âm thanh hệ thống").changed() {
+                            let mut pol = self.state.policy.lock().unwrap().clone();
+                            pol.allow_audio = allow_audio;
+                            pol.save();
+                            *self.state.policy.lock().unwrap() = pol;
+                            self.refresh_state();
+                        }
                     }
                 });
-            });
             ui.separator();
             if is_owner {
                 ui.strong("Quản trị Chủ phòng");

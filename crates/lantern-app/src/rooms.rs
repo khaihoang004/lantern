@@ -539,13 +539,23 @@ fn spawn_ws_reader(mut reader: WsClientReader) -> mpsc::Receiver<WsMsg> {
     rx
 }
 
+fn extract_room_member_id(m: &serde_json::Value) -> Option<&str> {
+    m.get("id").or_else(|| m.get("member_id")).and_then(|id| id.as_str())
+}
+
 fn ensure_host_started_for_room(state: &AppState, synthetic: bool) {
+    let cap_src = match state.host_capture_source.lock().unwrap().as_str() {
+        "window" => 1,
+        "pick" => 2,
+        _ => 0,
+    };
     let mut guard = state.host.lock().unwrap();
     if guard.is_none() {
         let make_opts = |base_port: Option<u16>| {
             let mut opts = HostOptions::default();
             opts.synthetic = synthetic;
             opts.advertise_mdns = false;
+            opts.capture_source = cap_src;
             if let Some(p) = base_port {
                 opts.base_port = p;
             }
@@ -577,6 +587,7 @@ fn ensure_host_started_for_room(state: &AppState, synthetic: bool) {
     if let Some(host) = guard.as_ref() {
         let tel = host.telemetry();
         if !tel.session_active {
+            host.set_capture_source(cap_src);
             let _ = host.start_web_stream(1280, 720, 60, 6000, 0);
         }
         host.request_idr();
@@ -730,7 +741,7 @@ pub async fn join_room_session(
     rand::thread_rng().fill_bytes(&mut sid_raw);
     let session_id = hex::encode(sid_raw);
 
-    let (from_room_tx, _) = broadcast::channel::<RemoteWsMsg>(256);
+    let (from_room_tx, _) = broadcast::channel::<RemoteWsMsg>(512);
     let (to_room_tx, mut to_room_rx) = mpsc::channel::<String>(128);
     let cancel = Arc::new(AtomicBool::new(false));
     let member_id_cell = Arc::new(Mutex::new(initial_member_id));
@@ -873,22 +884,34 @@ pub async fn join_room_session(
                                 if should_present && !is_presenting {
                                     is_presenting = true;
                                     let st_clone = bg_state.clone();
-                                    let _ = tokio::task::spawn_blocking(move || {
+                                    tokio::task::spawn_blocking(move || {
                                         ensure_host_started_for_room(&st_clone, synthetic);
-                                    })
-                                    .await;
+                                    });
                                 } else if !should_present && is_presenting {
                                     is_presenting = false;
-                                    let mut peers = presenter_peers.lock().unwrap();
-                                    for (_, p_cancel) in peers.drain() {
-                                        p_cancel.store(true, Ordering::Release);
+                                    {
+                                        let mut peers = presenter_peers.lock().unwrap();
+                                        for (_, p_cancel) in peers.drain() {
+                                            p_cancel.store(true, Ordering::Release);
+                                        }
+                                    }
+                                    let wan_active = bg_state
+                                        .wan_agent_cancel
+                                        .lock()
+                                        .unwrap()
+                                        .as_ref()
+                                        .is_some_and(|c| !c.load(Ordering::Acquire));
+                                    if !wan_active {
+                                        if let Some(host) = bg_state.host.lock().unwrap().as_ref() {
+                                            host.stop_session();
+                                        }
                                     }
                                 }
                                 if is_presenting {
                                     if let Some(arr) = room_obj.get("members").and_then(|x| x.as_array()) {
                                         let active_ids: HashSet<&str> = arr
                                             .iter()
-                                            .filter_map(|m| m.get("member_id").and_then(|id| id.as_str()))
+                                            .filter_map(extract_room_member_id)
                                             .collect();
                                         let mut peers = presenter_peers.lock().unwrap();
                                         peers.retain(|pid, p_cancel| {
@@ -949,6 +972,19 @@ pub async fn join_room_session(
         }
 
         cancel.store(true, Ordering::Release);
+        if is_presenting {
+            let wan_active = bg_state
+                .wan_agent_cancel
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|c| !c.load(Ordering::Acquire));
+            if !wan_active {
+                if let Some(host) = bg_state.host.lock().unwrap().as_ref() {
+                    host.stop_session();
+                }
+            }
+        }
         if let Some(prev) = viewer_p2p_cancel.take() {
             prev.store(true, Ordering::Release);
         }
@@ -1076,4 +1112,17 @@ async fn handle_local_room_ws<S: AsyncRead + AsyncWrite + Unpin + Send + 'static
     }
 
     send_task.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_member_id_from_id_and_member_id_keys() {
+        let worker_member = serde_json::json!({"id": "abc123", "name": "Host"});
+        let legacy_member = serde_json::json!({"member_id": "xyz789", "name": "Guest"});
+        assert_eq!(extract_room_member_id(&worker_member), Some("abc123"));
+        assert_eq!(extract_room_member_id(&legacy_member), Some("xyz789"));
+    }
 }
