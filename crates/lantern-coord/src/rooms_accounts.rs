@@ -130,6 +130,11 @@ pub struct PublicRoomMember {
     pub role: String,
     pub approved: bool,
     pub joined_at_ms: u64,
+    pub mic_on: bool,
+    pub cam_on: bool,
+    pub hand_raised: bool,
+    pub noise_filter: bool,
+    pub muted_by_host: bool,
 }
 
 #[derive(Clone)]
@@ -157,6 +162,7 @@ pub struct RoomRecord {
     pub locked: bool,
     pub active_presenter_id: Option<String>,
     pub remote_assist_member_id: Option<String>,
+    pub spotlight_member_id: Option<String>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub members: HashMap<String, RoomConnEntry>,
@@ -501,6 +507,7 @@ fn room_state_json(room: &RoomRecord) -> serde_json::Value {
         "active_presenter_id": room.active_presenter_id,
         "active_presenter_name": active_presenter_name,
         "remote_assist_member_id": room.remote_assist_member_id,
+        "spotlight_member_id": room.spotlight_member_id,
         "participant_count": participant_count,
         "members": members,
     })
@@ -614,6 +621,7 @@ pub(crate) async fn room_create(
         locked: req.locked.unwrap_or(false),
         active_presenter_id: None,
         remote_assist_member_id: None,
+        spotlight_member_id: None,
         created_at_ms: now,
         updated_at_ms: now,
         members: HashMap::new(),
@@ -832,6 +840,11 @@ pub(crate) async fn room_ws_upgrade(
             role: role.clone(),
             approved,
             joined_at_ms: now,
+            mic_on: false,
+            cam_on: false,
+            hand_raised: false,
+            noise_filter: false,
+            muted_by_host: false,
         };
         let (tx, rx) = mpsc::channel(256);
         room.members.insert(member_id.clone(), RoomConnEntry { member, tx });
@@ -929,6 +942,9 @@ async fn handle_room_ws_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
         }
         if room.remote_assist_member_id.as_deref() == Some(member_id.as_str()) {
             room.remote_assist_member_id = None;
+        }
+        if room.spotlight_member_id.as_deref() == Some(member_id.as_str()) {
+            room.spotlight_member_id = None;
         }
         broadcast_room_state(room);
     }
@@ -1051,6 +1067,9 @@ async fn process_room_text_cmd(
                         if room.remote_assist_member_id.as_deref() == Some(tid) {
                             room.remote_assist_member_id = None;
                         }
+                        if room.spotlight_member_id.as_deref() == Some(tid) {
+                            room.spotlight_member_id = None;
+                        }
                         broadcast_room_state(room);
                     }
                 }
@@ -1101,6 +1120,113 @@ async fn process_room_text_cmd(
                     room.remote_assist_member_id = None;
                     room.updated_at_ms = now_ms();
                     broadcast_room_state(room);
+                }
+            }
+            "media_state" => {
+                if let Some(entry) = room.members.get_mut(member_id) {
+                    if let Some(v) = cmd.get("mic_on").and_then(|v| v.as_bool()) {
+                        entry.member.mic_on = v;
+                        if v {
+                            entry.member.muted_by_host = false;
+                        }
+                    }
+                    if let Some(v) = cmd.get("cam_on").and_then(|v| v.as_bool()) {
+                        entry.member.cam_on = v;
+                    }
+                    if let Some(v) = cmd.get("hand_raised").and_then(|v| v.as_bool()) {
+                        entry.member.hand_raised = v;
+                    }
+                    if let Some(v) = cmd.get("noise_filter").and_then(|v| v.as_bool()) {
+                        entry.member.noise_filter = v;
+                    }
+                    broadcast_room_state(room);
+                }
+            }
+            "director_mute_mic" if my_role == "owner" => {
+                let tid = cmd.get("member_id").and_then(|v| v.as_str()).unwrap_or("");
+                let notice = serde_json::json!({
+                    "type": "director_cmd",
+                    "action": "mute_mic",
+                    "by": my_name,
+                })
+                .to_string();
+                if tid == "all" {
+                    for entry in room.members.values_mut() {
+                        if entry.member.approved && entry.member.role != "owner" {
+                            entry.member.mic_on = false;
+                            entry.member.muted_by_host = true;
+                            let _ = entry.tx.try_send(RoomWsMsg::Text(notice.clone()));
+                        }
+                    }
+                    broadcast_room_state(room);
+                } else if !tid.is_empty() && tid != member_id {
+                    if let Some(entry) = room.members.get_mut(tid) {
+                        if entry.member.approved {
+                            entry.member.mic_on = false;
+                            entry.member.muted_by_host = true;
+                            let _ = entry.tx.try_send(RoomWsMsg::Text(notice));
+                            broadcast_room_state(room);
+                        }
+                    }
+                }
+            }
+            "director_stop_cam" if my_role == "owner" => {
+                if let Some(tid) = cmd.get("member_id").and_then(|v| v.as_str()) {
+                    if tid != member_id {
+                        if let Some(entry) = room.members.get_mut(tid) {
+                            if entry.member.approved {
+                                entry.member.cam_on = false;
+                                let notice = serde_json::json!({
+                                    "type": "director_cmd",
+                                    "action": "stop_cam",
+                                    "by": my_name,
+                                })
+                                .to_string();
+                                let _ = entry.tx.try_send(RoomWsMsg::Text(notice));
+                                broadcast_room_state(room);
+                            }
+                        }
+                    }
+                }
+            }
+            "director_spotlight" if my_role == "owner" => {
+                let tid = cmd
+                    .get("member_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty());
+                if let Some(target_id) = tid {
+                    let valid = room
+                        .members
+                        .get(target_id)
+                        .map(|e| e.member.approved)
+                        .unwrap_or(false);
+                    if valid && room.spotlight_member_id.as_deref() != Some(target_id) {
+                        room.spotlight_member_id = Some(target_id.to_string());
+                    } else {
+                        room.spotlight_member_id = None;
+                    }
+                } else {
+                    room.spotlight_member_id = None;
+                }
+                room.updated_at_ms = now_ms();
+                broadcast_room_state(room);
+            }
+            "room_mesh_hello" | "room_mesh_offer" | "room_mesh_ready" | "room_mesh_failed" => {
+                if let Some(target_id) = cmd.get("target_id").and_then(|v| v.as_str()) {
+                    if target_id != member_id {
+                        if let Some(target_entry) = room.members.get(target_id) {
+                            if target_entry.member.approved {
+                                let mut fwd = cmd.clone();
+                                if let Some(obj) = fwd.as_object_mut() {
+                                    obj.insert(
+                                        "from_id".to_string(),
+                                        serde_json::Value::String(member_id.to_string()),
+                                    );
+                                }
+                                let _ = target_entry.tx.try_send(RoomWsMsg::Text(fwd.to_string()));
+                            }
+                        }
+                    }
                 }
             }
             "room_p2p_hello" | "room_p2p_offer" | "room_p2p_ready" | "room_p2p_failed" => {

@@ -148,6 +148,11 @@ function buildRoomStateMsg(room, members) {
     role: m.role,
     approved: Boolean(m.approved),
     joined_at_ms: m.joinedAtMs,
+    mic_on: Boolean(m.mic_on),
+    cam_on: Boolean(m.cam_on),
+    hand_raised: Boolean(m.hand_raised),
+    noise_filter: Boolean(m.noise_filter),
+    muted_by_host: Boolean(m.muted_by_host),
   }));
   const active = room.activePresenterId ? members[room.activePresenterId] : null;
   return {
@@ -162,6 +167,7 @@ function buildRoomStateMsg(room, members) {
     active_presenter_id: room.activePresenterId || null,
     active_presenter_name: active ? active.name : null,
     remote_assist_member_id: room.remoteAssistMemberId || null,
+    spotlight_member_id: room.spotlightMemberId || null,
     participant_count: list.filter((m) => m.approved).length,
     members: list,
   };
@@ -403,6 +409,7 @@ export class RoomCoordinator extends DurableObject {
         locked: Boolean(body.locked),
         activePresenterId: null,
         remoteAssistMemberId: null,
+        spotlightMemberId: null,
         createdAtMs: now,
         updatedAtMs: now,
       };
@@ -507,6 +514,11 @@ export class RoomCoordinator extends DurableObject {
         role,
         approved,
         joinedAtMs: now,
+        mic_on: false,
+        cam_on: false,
+        hand_raised: false,
+        noise_filter: false,
+        muted_by_host: false,
       };
       room.updatedAtMs = now;
       await this.ctx.storage.put({ members, room });
@@ -780,6 +792,7 @@ export class RoomCoordinator extends DurableObject {
         delete members[targetId];
         if (room.activePresenterId === targetId) room.activePresenterId = null;
         if (room.remoteAssistMemberId === targetId) room.remoteAssistMemberId = null;
+        if (room.spotlightMemberId === targetId) room.spotlightMemberId = null;
         await this.ctx.storage.put("members", members);
         await this.ctx.storage.put("room", room);
         const tws = this.findRoomSocket(targetId);
@@ -826,6 +839,89 @@ export class RoomCoordinator extends DurableObject {
         room.updatedAtMs = Date.now();
         await this.ctx.storage.put("room", room);
         this.broadcastRoomState(room, members);
+      }
+      return;
+    }
+
+    if (cmd.type === "media_state") {
+      if (typeof cmd.mic_on === "boolean") {
+        me.mic_on = cmd.mic_on;
+        if (me.mic_on) me.muted_by_host = false;
+      }
+      if (typeof cmd.cam_on === "boolean") me.cam_on = cmd.cam_on;
+      if (typeof cmd.hand_raised === "boolean") me.hand_raised = cmd.hand_raised;
+      if (typeof cmd.noise_filter === "boolean") me.noise_filter = cmd.noise_filter;
+      await this.ctx.storage.put("members", members);
+      this.broadcastRoomState(room, members);
+      return;
+    }
+
+    if (cmd.type === "director_mute_mic" && me.role === "owner") {
+      const tid = typeof cmd.member_id === "string" ? cmd.member_id : "";
+      const targets =
+        tid === "all"
+          ? Object.values(members).filter((m) => m.approved && m.role !== "owner")
+          : members[tid]?.approved && tid !== memberId
+            ? [members[tid]]
+            : [];
+      for (const target of targets) {
+        target.mic_on = false;
+        target.muted_by_host = true;
+        const tws = this.findRoomSocket(target.id);
+        if (tws) {
+          try {
+            tws.send(JSON.stringify({ type: "director_cmd", action: "mute_mic", by: me.name }));
+          } catch {}
+        }
+      }
+      await this.ctx.storage.put("members", members);
+      this.broadcastRoomState(room, members);
+      return;
+    }
+
+    if (cmd.type === "director_stop_cam" && me.role === "owner") {
+      const tid = typeof cmd.member_id === "string" ? cmd.member_id : "";
+      const target = members[tid];
+      if (target && target.approved && tid !== memberId) {
+        target.cam_on = false;
+        await this.ctx.storage.put("members", members);
+        const tws = this.findRoomSocket(tid);
+        if (tws) {
+          try {
+            tws.send(JSON.stringify({ type: "director_cmd", action: "stop_cam", by: me.name }));
+          } catch {}
+        }
+        this.broadcastRoomState(room, members);
+      }
+      return;
+    }
+
+    if (cmd.type === "director_spotlight" && me.role === "owner") {
+      const tid = typeof cmd.member_id === "string" && cmd.member_id ? cmd.member_id : null;
+      if (tid && members[tid]?.approved && room.spotlightMemberId !== tid) {
+        room.spotlightMemberId = tid;
+      } else {
+        room.spotlightMemberId = null;
+      }
+      room.updatedAtMs = Date.now();
+      await this.ctx.storage.put("room", room);
+      this.broadcastRoomState(room, members);
+      return;
+    }
+
+    if (
+      cmd.type === "room_mesh_hello" ||
+      cmd.type === "room_mesh_offer" ||
+      cmd.type === "room_mesh_ready" ||
+      cmd.type === "room_mesh_failed"
+    ) {
+      const targetId = typeof cmd.target_id === "string" ? cmd.target_id : "";
+      if (!targetId || targetId === memberId || !members[targetId]?.approved) return;
+      const tws = this.findRoomSocket(targetId);
+      if (tws) {
+        try {
+          tws.send(JSON.stringify({ ...cmd, from_id: memberId }));
+        } catch {}
       }
       return;
     }
@@ -921,6 +1017,7 @@ export class RoomCoordinator extends DurableObject {
         if (room) {
           if (room.activePresenterId === memberId) room.activePresenterId = null;
           if (room.remoteAssistMemberId === memberId) room.remoteAssistMemberId = null;
+          if (room.spotlightMemberId === memberId) room.spotlightMemberId = null;
           await this.ctx.storage.put("room", room);
           await this.ctx.storage.put("members", members);
           this.broadcastRoomState(room, members);
