@@ -8,6 +8,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use hyper_util::rt::TokioIo;
+use lantern_client::{CamCapture, MemVideoDecoder, MicCapture, VoiceMixer};
 use lantern_host::{HostOptions, LanternHostService};
 use lantern_net::punch::punch_udp_candidates;
 use rand::RngCore;
@@ -49,9 +50,419 @@ pub struct RoomSnapshot {
     #[serde(default)]
     pub remote_assist_member_id: Option<String>,
     #[serde(default)]
+    pub spotlight_member_id: Option<String>,
+    #[serde(default)]
     pub participant_count: usize,
     #[serde(default)]
     pub members: Vec<serde_json::Value>,
+}
+
+#[derive(Clone)]
+pub struct MeshMediaPacket {
+    pub kind: u8,  // 3 = Camera H.264, 4 = Mic Opus
+    pub flags: u8, // bit 0: keyframe (cam) or speaking (mic)
+    pub codec: u8, // 0 = Opus, 1 = H.264
+    pub ts_us: u64,
+    pub data: Arc<[u8]>,
+}
+
+/// Decoded or pre-encode 48 kHz mono S16 PCM audio chunk for future live STT/Transcript hooks.
+#[derive(Clone, Debug)]
+pub struct RoomAudioChunk {
+    pub speaker_id: String,
+    pub ts_us: u64,
+    pub speaking: bool,
+    pub pcm_48k_mono: Arc<[i16]>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct RoomMediaReq {
+    pub session_id: String,
+    pub mic_on: Option<bool>,
+    pub mic_device: Option<String>,
+    pub noise_filter: Option<bool>,
+    pub agc: Option<bool>,
+    pub vad_gate: Option<bool>,
+    pub cam_on: Option<bool>,
+    pub cam_device: Option<String>,
+    pub cam_width: Option<i32>,
+    pub cam_height: Option<i32>,
+    pub cam_fps: Option<i32>,
+    pub cam_bitrate: Option<i32>,
+    pub hand_raised: Option<bool>,
+}
+
+pub struct RoomLocalMedia {
+    pub mic: Option<MicCapture>,
+    pub mic_on: bool,
+    pub mic_device: String,
+    pub noise_filter: bool,
+    pub agc: bool,
+    pub vad_gate: bool,
+    pub cam: Option<CamCapture>,
+    pub cam_on: bool,
+    pub cam_device: String,
+    pub cam_w: i32,
+    pub cam_h: i32,
+    pub cam_fps: i32,
+    pub cam_bitrate: i32,
+    pub hand_raised: bool,
+}
+
+impl Default for RoomLocalMedia {
+    fn default() -> Self {
+        Self {
+            mic: None,
+            mic_on: false,
+            mic_device: String::new(),
+            noise_filter: false,
+            agc: true,
+            vad_gate: false,
+            cam: None,
+            cam_on: false,
+            cam_device: String::new(),
+            cam_w: 640,
+            cam_h: 360,
+            cam_fps: 24,
+            cam_bitrate: 900,
+            hand_raised: false,
+        }
+    }
+}
+
+pub struct RoomMeshContext {
+    pub local: Mutex<RoomLocalMedia>,
+    pub voice_mixer: Mutex<Option<VoiceMixer>>,
+    pub slot_map: Mutex<HashMap<String, i32>>,
+    pub reverse_slots: Arc<Mutex<[Option<String>; 16]>>,
+    pub peer_cam_frames: Mutex<HashMap<String, (u32, u32, u64, Vec<u8>)>>,
+    pub peer_rtts: Mutex<HashMap<String, u32>>,
+    pub peer_audio_cfg: Mutex<HashMap<String, (f32, bool)>>,
+    pub local_cam_rgba: Arc<Mutex<Option<(u32, u32, u64, Vec<u8>)>>>,
+    pub local_mic_tx: broadcast::Sender<MeshMediaPacket>,
+    pub local_cam_tx: broadcast::Sender<MeshMediaPacket>,
+    pub audio_tap_tx: broadcast::Sender<RoomAudioChunk>,
+    local_cam_seq: AtomicU64,
+}
+
+impl RoomMeshContext {
+    pub fn new() -> Arc<Self> {
+        let (local_mic_tx, _) = broadcast::channel(128);
+        let (local_cam_tx, _) = broadcast::channel(64);
+        let (audio_tap_tx, _) = broadcast::channel(256);
+        let reverse_slots: Arc<Mutex<[Option<String>; 16]>> =
+            Arc::new(Mutex::new(std::array::from_fn(|_| None)));
+        let tap_tx_clone = audio_tap_tx.clone();
+        let rev_clone = Arc::clone(&reverse_slots);
+        let mixer = VoiceMixer::new(Some(move |slot: i32, pcm: &[i16], ts_us: u64, speaking: bool| {
+            if tap_tx_clone.receiver_count() == 0 {
+                return;
+            }
+            if let Ok(idx) = usize::try_from(slot) {
+                if let Some(speaker_id) = rev_clone.lock().unwrap().get(idx).and_then(|s| s.clone()) {
+                    let _ = tap_tx_clone.send(RoomAudioChunk {
+                        speaker_id,
+                        ts_us,
+                        speaking,
+                        pcm_48k_mono: Arc::from(pcm),
+                    });
+                }
+            }
+        }));
+        Arc::new(Self {
+            local: Mutex::new(RoomLocalMedia::default()),
+            voice_mixer: Mutex::new(mixer),
+            slot_map: Mutex::new(HashMap::new()),
+            reverse_slots,
+            peer_cam_frames: Mutex::new(HashMap::new()),
+            peer_rtts: Mutex::new(HashMap::new()),
+            peer_audio_cfg: Mutex::new(HashMap::new()),
+            local_cam_rgba: Arc::new(Mutex::new(None)),
+            local_mic_tx,
+            local_cam_tx,
+            audio_tap_tx,
+            local_cam_seq: AtomicU64::new(1),
+        })
+    }
+
+    pub fn slot_for_peer(&self, peer_id: &str) -> Option<i32> {
+        let mut map = self.slot_map.lock().unwrap();
+        if let Some(&s) = map.get(peer_id) {
+            return Some(s);
+        }
+        let mut rev = self.reverse_slots.lock().unwrap();
+        for (idx, cell) in rev.iter_mut().enumerate() {
+            if cell.is_none() {
+                let s = idx as i32;
+                *cell = Some(peer_id.to_string());
+                map.insert(peer_id.to_string(), s);
+                if let Some(&(gain, muted)) = self.peer_audio_cfg.lock().unwrap().get(peer_id) {
+                    if let Some(ref mixer) = *self.voice_mixer.lock().unwrap() {
+                        mixer.set_slot_audio(s, gain, muted);
+                    }
+                }
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    pub fn release_peer(&self, peer_id: &str) {
+        self.peer_cam_frames.lock().unwrap().remove(peer_id);
+        self.peer_rtts.lock().unwrap().remove(peer_id);
+        let slot = self.slot_map.lock().unwrap().remove(peer_id);
+        if let Some(s) = slot {
+            if let Ok(idx) = usize::try_from(s) {
+                if let Some(cell) = self.reverse_slots.lock().unwrap().get_mut(idx) {
+                    *cell = None;
+                }
+            }
+            if let Some(ref mixer) = *self.voice_mixer.lock().unwrap() {
+                mixer.clear_slot(s);
+            }
+        }
+    }
+
+    pub fn set_peer_audio(&self, peer_id: &str, gain: f32, muted: bool) {
+        self.peer_audio_cfg
+            .lock()
+            .unwrap()
+            .insert(peer_id.to_string(), (gain, muted));
+        if let Some(&slot) = self.slot_map.lock().unwrap().get(peer_id) {
+            if let Some(ref mixer) = *self.voice_mixer.lock().unwrap() {
+                mixer.set_slot_audio(slot, gain, muted);
+            }
+        }
+    }
+
+    pub fn set_master_mute(&self, muted: bool) {
+        if let Some(ref mixer) = *self.voice_mixer.lock().unwrap() {
+            mixer.set_master_mute(muted);
+        }
+    }
+
+    pub fn local_mic_level(&self) -> (i32, bool) {
+        let guard = self.local.lock().unwrap();
+        if !guard.mic_on {
+            return (0, false);
+        }
+        guard
+            .mic
+            .as_ref()
+            .map(|m| (m.level(), m.is_speaking()))
+            .unwrap_or((0, false))
+    }
+
+    pub fn peer_mic_level(&self, peer_id: &str) -> i32 {
+        let Some(&slot) = self.slot_map.lock().unwrap().get(peer_id) else {
+            return 0;
+        };
+        self.voice_mixer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|m| m.slot_level(slot))
+            .unwrap_or(0)
+    }
+
+    pub fn request_cam_idr(&self) {
+        if let Some(ref cam) = self.local.lock().unwrap().cam {
+            cam.request_idr();
+        }
+    }
+
+    pub fn apply_media_req(
+        self: &Arc<Self>,
+        req: &RoomMediaReq,
+        ws_tx: Option<&mpsc::Sender<String>>,
+    ) -> Result<serde_json::Value, String> {
+        let mut local = self.local.lock().unwrap();
+
+        if let Some(ns) = req.noise_filter {
+            local.noise_filter = ns;
+        }
+        if let Some(agc) = req.agc {
+            local.agc = agc;
+        }
+        if let Some(vg) = req.vad_gate {
+            local.vad_gate = vg;
+        }
+        if let Some(hr) = req.hand_raised {
+            local.hand_raised = hr;
+        }
+
+        let mic_dev_changed = req
+            .mic_device
+            .as_ref()
+            .is_some_and(|d| d.trim() != local.mic_device);
+        if let Some(ref d) = req.mic_device {
+            local.mic_device = d.trim().to_string();
+        }
+
+        let want_mic = req.mic_on.unwrap_or(local.mic_on);
+        if want_mic && (!local.mic_on || mic_dev_changed || local.mic.is_none()) {
+            local.mic = None;
+            let tx_opus = self.local_mic_tx.clone();
+            let tap_tx = self.audio_tap_tx.clone();
+            let ns = local.noise_filter;
+            let agc = local.agc;
+            let vg = local.vad_gate;
+            let dev_opt = if local.mic_device.is_empty() {
+                None
+            } else {
+                Some(local.mic_device.as_str())
+            };
+            let mic = MicCapture::start(
+                dev_opt,
+                ns,
+                agc,
+                vg,
+                move |opus: &[u8], ts_us: u64, speaking: bool| {
+                    let _ = tx_opus.send(MeshMediaPacket {
+                        kind: 4,
+                        flags: if speaking { 1 } else { 0 },
+                        codec: 0,
+                        ts_us,
+                        data: Arc::from(opus),
+                    });
+                },
+                Some(move |pcm: &[i16], ts_us: u64, speaking: bool| {
+                    if tap_tx.receiver_count() > 0 {
+                        let _ = tap_tx.send(RoomAudioChunk {
+                            speaker_id: "self".to_string(),
+                            ts_us,
+                            speaking,
+                            pcm_48k_mono: Arc::from(pcm),
+                        });
+                    }
+                }),
+            )
+            .ok_or_else(|| "Không mở được micro (kiểm tra quyền / thiết bị thu âm).".to_string())?;
+            mic.set_muted(false);
+            local.mic = Some(mic);
+            local.mic_on = true;
+        } else if !want_mic {
+            local.mic = None;
+            local.mic_on = false;
+        } else if let Some(ref mic) = local.mic {
+            mic.set_dsp(local.noise_filter, local.agc, local.vad_gate);
+        }
+
+        let cam_dev_changed = req
+            .cam_device
+            .as_ref()
+            .is_some_and(|d| d.trim() != local.cam_device);
+        if let Some(ref d) = req.cam_device {
+            local.cam_device = d.trim().to_string();
+        }
+        let mut cam_cfg_changed = cam_dev_changed;
+        if let Some(w) = req.cam_width {
+            if w > 0 && w != local.cam_w {
+                local.cam_w = w;
+                cam_cfg_changed = true;
+            }
+        }
+        if let Some(h) = req.cam_height {
+            if h > 0 && h != local.cam_h {
+                local.cam_h = h;
+                cam_cfg_changed = true;
+            }
+        }
+        if let Some(fps) = req.cam_fps {
+            if fps > 0 && fps != local.cam_fps {
+                local.cam_fps = fps;
+                cam_cfg_changed = true;
+            }
+        }
+        if let Some(br) = req.cam_bitrate {
+            if br > 0 && br != local.cam_bitrate {
+                local.cam_bitrate = br;
+                cam_cfg_changed = true;
+            }
+        }
+
+        let want_cam = req.cam_on.unwrap_or(local.cam_on);
+        if want_cam && (!local.cam_on || cam_cfg_changed || local.cam.is_none()) {
+            local.cam = None;
+            let chosen_dev = if !local.cam_device.is_empty() {
+                local.cam_device.clone()
+            } else {
+                lantern_client::list_cam_devices()
+                    .into_iter()
+                    .next()
+                    .map(|d| d.id)
+                    .ok_or_else(|| "Không tìm thấy webcam nào trên máy.".to_string())?
+            };
+            local.cam_device = chosen_dev.clone();
+            let tx_h264 = self.local_cam_tx.clone();
+            let preview_cell = Arc::clone(&self.local_cam_rgba);
+            let self_weak = Arc::downgrade(self);
+            let cam = CamCapture::start(
+                &chosen_dev,
+                local.cam_w,
+                local.cam_h,
+                local.cam_fps,
+                local.cam_bitrate,
+                move |pkt: &[u8], is_key: bool, ts_us: u64| {
+                    let _ = tx_h264.send(MeshMediaPacket {
+                        kind: 3,
+                        flags: if is_key { 1 } else { 0 },
+                        codec: 1,
+                        ts_us,
+                        data: Arc::from(pkt),
+                    });
+                },
+                Some(move |rgba: &[u8], w: u32, h: u32, _ts_us: u64| {
+                    let seq = self_weak
+                        .upgrade()
+                        .map(|s| s.local_cam_seq.fetch_add(1, Ordering::Relaxed) + 1)
+                        .unwrap_or(1);
+                    *preview_cell.lock().unwrap() = Some((w, h, seq, rgba.to_vec()));
+                }),
+            )
+            .ok_or_else(|| "Không mở được camera (thiết bị bận hoặc không hỗ trợ).".to_string())?;
+            local.cam = Some(cam);
+            local.cam_on = true;
+        } else if !want_cam {
+            local.cam = None;
+            local.cam_on = false;
+            *self.local_cam_rgba.lock().unwrap() = None;
+        }
+
+        let msg = serde_json::json!({
+            "type": "media_state",
+            "mic_on": local.mic_on,
+            "cam_on": local.cam_on,
+            "hand_raised": local.hand_raised,
+            "noise_filter": local.noise_filter,
+        });
+        if let Some(tx) = ws_tx {
+            let _ = tx.try_send(msg.to_string());
+        }
+        Ok(serde_json::json!({
+            "ok": true,
+            "mic_on": local.mic_on,
+            "cam_on": local.cam_on,
+            "hand_raised": local.hand_raised,
+            "noise_filter": local.noise_filter,
+            "mic_device": local.mic_device,
+            "cam_device": local.cam_device,
+        }))
+    }
+
+    pub fn shutdown(&self) {
+        {
+            let mut local = self.local.lock().unwrap();
+            local.mic = None;
+            local.cam = None;
+            local.mic_on = false;
+            local.cam_on = false;
+        }
+        *self.local_cam_rgba.lock().unwrap() = None;
+        self.peer_cam_frames.lock().unwrap().clear();
+        self.peer_rtts.lock().unwrap().clear();
+        *self.voice_mixer.lock().unwrap() = None;
+    }
 }
 
 #[derive(Clone)]
@@ -66,6 +477,7 @@ pub struct ActiveRoomSession {
     pub from_room_tx: broadcast::Sender<RemoteWsMsg>,
     pub to_room_tx: mpsc::Sender<String>,
     pub cancel: Arc<AtomicBool>,
+    pub mesh: Arc<RoomMeshContext>,
 }
 
 #[derive(Deserialize)]
@@ -501,6 +913,323 @@ fn spawn_room_presenter_p2p_peer(
     });
 }
 
+type PendingMeshOffers = Arc<Mutex<HashMap<String, (String, oneshot::Sender<RoomP2pOffer>)>>>;
+type MeshPeersMap = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
+
+async fn send_mesh_packet(
+    sock: &UdpSocket,
+    peer_addr: SocketAddr,
+    key: &[u8; 16],
+    send_dir: u32,
+    tx_seq: &AtomicU64,
+    frame_id: &mut u32,
+    pkt: &MeshMediaPacket,
+) {
+    let fid = *frame_id;
+    *frame_id = frame_id.wrapping_add(1);
+    let chunks: Vec<&[u8]> = pkt.data.chunks(MAX_UDP_CHUNK_PAYLOAD).collect();
+    let total = chunks.len().max(1) as u16;
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let lp = build_lp_packet(
+            PKT_MEDIA,
+            pkt.flags,
+            fid,
+            idx as u16,
+            total,
+            pkt.kind,
+            pkt.codec,
+            pkt.ts_us,
+            chunk,
+        );
+        let seq = tx_seq.fetch_add(1, Ordering::Relaxed);
+        if let Some(enc) = encrypt_udp_packet(key, send_dir, seq, &lp) {
+            let _ = sock.send_to(&enc, peer_addr).await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_room_mesh_peer(
+    state: AppState,
+    mesh: Arc<RoomMeshContext>,
+    coord_url: &str,
+    room_code: &str,
+    peer_id: String,
+    incoming_hello: Option<RoomP2pHello>,
+    ws_text_tx: mpsc::Sender<String>,
+    pending_offers: &PendingMeshOffers,
+    mesh_peers: &MeshPeersMap,
+    session_cancel: Arc<AtomicBool>,
+) {
+    let is_initiator = incoming_hello.is_none();
+    let peer_cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut peers = mesh_peers.lock().unwrap();
+        if let Some(prev) = peers.remove(&peer_id) {
+            prev.store(true, Ordering::Release);
+        }
+        if peers.len() >= 12 {
+            return;
+        }
+        peers.insert(peer_id.clone(), Arc::clone(&peer_cancel));
+    }
+
+    let local_only = is_local_coord(coord_url);
+    let coord_owned = coord_url.to_string();
+    let room_code_owned = room_code.to_string();
+    let pending_owned = Arc::clone(pending_offers);
+    let peers_map = Arc::clone(mesh_peers);
+    let peer_cancel_bg = Arc::clone(&peer_cancel);
+
+    tokio::spawn(async move {
+        let sock = match UdpSocket::bind("0.0.0.0:0").await {
+            Ok(s) => Arc::new(s),
+            Err(_) => {
+                let mut peers = peers_map.lock().unwrap();
+                if peers.get(&peer_id).is_some_and(|c| Arc::ptr_eq(c, &peer_cancel_bg)) {
+                    peers.remove(&peer_id);
+                }
+                return;
+            }
+        };
+
+        let consent = state.consent.lock().unwrap().clone();
+        let (token, token_hex, remote_candidates) = if let Some(hello) = incoming_hello {
+            let Ok(tb) = hex::decode(&hello.session_token_hex) else {
+                let mut peers = peers_map.lock().unwrap();
+                if peers.get(&peer_id).is_some_and(|c| Arc::ptr_eq(c, &peer_cancel_bg)) {
+                    peers.remove(&peer_id);
+                }
+                return;
+            };
+            if tb.len() != 16 {
+                let mut peers = peers_map.lock().unwrap();
+                if peers.get(&peer_id).is_some_and(|c| Arc::ptr_eq(c, &peer_cancel_bg)) {
+                    peers.remove(&peer_id);
+                }
+                return;
+            }
+            let mut tok = [0u8; 16];
+            tok.copy_from_slice(&tb);
+            let cands = if hello.udp_candidates.is_empty() {
+                Vec::new()
+            } else {
+                gather_udp_candidates(&sock, local_only, &consent).await
+            };
+            let offer = RoomP2pOffer {
+                kind: "room_mesh_offer".to_string(),
+                target_id: peer_id.clone(),
+                from_id: None,
+                session_token_hex: hello.session_token_hex.clone(),
+                udp_candidates: cands,
+            };
+            if let Ok(txt) = serde_json::to_string(&offer) {
+                let _ = ws_text_tx.send(txt).await;
+            }
+            (tok, hello.session_token_hex, hello.udp_candidates)
+        } else {
+            let mut tok = [0u8; 16];
+            rand::thread_rng().fill_bytes(&mut tok);
+            let tok_hex = hex::encode(tok);
+            let cands = gather_udp_candidates(&sock, local_only, &consent).await;
+            let (otx, orx) = oneshot::channel::<RoomP2pOffer>();
+            pending_owned
+                .lock()
+                .unwrap()
+                .insert(peer_id.clone(), (tok_hex.clone(), otx));
+            let hello = RoomP2pHello {
+                kind: "room_mesh_hello".to_string(),
+                target_id: peer_id.clone(),
+                from_id: None,
+                session_token_hex: tok_hex.clone(),
+                udp_candidates: cands,
+            };
+            if let Ok(txt) = serde_json::to_string(&hello) {
+                if ws_text_tx.send(txt).await.is_err() {
+                    pending_owned.lock().unwrap().remove(&peer_id);
+                    let mut peers = peers_map.lock().unwrap();
+                    if peers.get(&peer_id).is_some_and(|c| Arc::ptr_eq(c, &peer_cancel_bg)) {
+                        peers.remove(&peer_id);
+                    }
+                    return;
+                }
+            }
+            let offer = match tokio::time::timeout(Duration::from_secs(6), orx).await {
+                Ok(Ok(o)) => o,
+                _ => {
+                    pending_owned.lock().unwrap().remove(&peer_id);
+                    let mut peers = peers_map.lock().unwrap();
+                    if peers.get(&peer_id).is_some_and(|c| Arc::ptr_eq(c, &peer_cancel_bg)) {
+                        peers.remove(&peer_id);
+                    }
+                    return;
+                }
+            };
+            pending_owned.lock().unwrap().remove(&peer_id);
+            (tok, tok_hex, offer.udp_candidates)
+        };
+
+        if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
+            let mut peers = peers_map.lock().unwrap();
+            if peers.get(&peer_id).is_some_and(|c| Arc::ptr_eq(c, &peer_cancel_bg)) {
+                peers.remove(&peer_id);
+            }
+            return;
+        }
+
+        let key = derive_room_p2p_key(&format!("mesh:{room_code_owned}"), &token_hex);
+        let _ = &coord_owned;
+        let punch = if !remote_candidates.is_empty() {
+            punch_udp_candidates(
+                &sock,
+                &remote_candidates,
+                &token,
+                Duration::from_millis(3500),
+            )
+            .await
+            .ok()
+        } else {
+            None
+        };
+
+        let Some(punch) = punch else {
+            let fail = RoomP2pFailed {
+                kind: "room_mesh_failed".to_string(),
+                target_id: peer_id.clone(),
+                session_token_hex: token_hex,
+                error: "Không nối được P2P UDP mesh trực tiếp".to_string(),
+            };
+            if let Ok(txt) = serde_json::to_string(&fail) {
+                let _ = ws_text_tx.send(txt).await;
+            }
+            let mut peers = peers_map.lock().unwrap();
+            if peers.get(&peer_id).is_some_and(|c| Arc::ptr_eq(c, &peer_cancel_bg)) {
+                peers.remove(&peer_id);
+            }
+            return;
+        };
+
+        if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
+            let mut peers = peers_map.lock().unwrap();
+            if peers.get(&peer_id).is_some_and(|c| Arc::ptr_eq(c, &peer_cancel_bg)) {
+                peers.remove(&peer_id);
+            }
+            return;
+        }
+
+        mesh.peer_rtts.lock().unwrap().insert(peer_id.clone(), punch.rtt_ms);
+        mesh.request_cam_idr();
+        let ready = RoomP2pReady {
+            kind: "room_mesh_ready".to_string(),
+            target_id: peer_id.clone(),
+            session_token_hex: token_hex,
+            transport: "p2p-udp".to_string(),
+            rtt_ms: punch.rtt_ms,
+        };
+        if let Ok(txt) = serde_json::to_string(&ready) {
+            let _ = ws_text_tx.send(txt).await;
+        }
+
+        let (send_dir, recv_dir) = if is_initiator {
+            (DIR_CLIENT_TO_HOST, DIR_HOST_TO_CLIENT)
+        } else {
+            (DIR_HOST_TO_CLIENT, DIR_CLIENT_TO_HOST)
+        };
+        let tx_seq = AtomicU64::new(1);
+        let mut frame_id = 1u32;
+        let mut mic_rx = mesh.local_mic_tx.subscribe();
+        let mut cam_rx = mesh.local_cam_tx.subscribe();
+        let mut reasm = UdpFrameReassembler::new();
+        let mut cam_dec: Option<MemVideoDecoder> = None;
+        let mut awaiting_cam_idr = true;
+        let mut cam_frame_seq = 1u64;
+        let mut buf = [0u8; 4096];
+        let mut keepalive = tokio::time::interval(Duration::from_secs(2));
+
+        while !peer_cancel_bg.load(Ordering::Acquire) && !session_cancel.load(Ordering::Acquire) {
+            tokio::select! {
+                res = sock.recv_from(&mut buf) => {
+                    let Ok((n, from)) = res else { break; };
+                    let pkt = &buf[..n];
+                    if n >= 25 && &pkt[..8] == b"LNTPUNCH" && pkt[8] == 0x01 {
+                        let mut ack = pkt[..n.min(29)].to_vec();
+                        ack[8] = 0x02;
+                        let _ = sock.send_to(&ack, from).await;
+                        continue;
+                    }
+                    if let Some(pt) = decrypt_udp_packet(&key, recv_dir, pkt) {
+                        if pt.len() >= LP_HEADER_LEN && &pt[..2] == LP_MAGIC && pt[2] == PKT_MEDIA {
+                            if let Some(frame_bytes) = reasm.push_media_chunk(&pt) {
+                                if frame_bytes.len() > 12 {
+                                    let kind = frame_bytes[0];
+                                    let flags = frame_bytes[1];
+                                    let codec = frame_bytes[2] as i32;
+                                    let ts_us = u64::from_le_bytes(frame_bytes[4..12].try_into().unwrap_or([0; 8]));
+                                    let payload = &frame_bytes[12..];
+                                    if kind == 4 {
+                                        if let Some(slot) = mesh.slot_for_peer(&peer_id) {
+                                            if let Some(ref mixer) = *mesh.voice_mixer.lock().unwrap() {
+                                                let _ = mixer.push_opus(slot, payload, ts_us);
+                                            }
+                                        }
+                                    } else if kind == 3 {
+                                        let is_key = (flags & 1) != 0;
+                                        if awaiting_cam_idr && !is_key {
+                                            continue;
+                                        }
+                                        if cam_dec.as_ref().map(|d| d.codec_id() != codec).unwrap_or(true) {
+                                            cam_dec = MemVideoDecoder::new(codec);
+                                        }
+                                        if let Some(ref mut d) = cam_dec {
+                                            if let Some((w, h, rgba)) = d.decode_rgba(payload) {
+                                                awaiting_cam_idr = false;
+                                                mesh.peer_cam_frames.lock().unwrap().insert(
+                                                    peer_id.clone(),
+                                                    (w, h, cam_frame_seq, rgba),
+                                                );
+                                                cam_frame_seq = cam_frame_seq.wrapping_add(1);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                mic_res = mic_rx.recv() => match mic_res {
+                    Ok(pkt) => {
+                        send_mesh_packet(&sock, punch.peer_addr, &key, send_dir, &tx_seq, &mut frame_id, &pkt).await;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+                cam_res = cam_rx.recv() => match cam_res {
+                    Ok(pkt) => {
+                        send_mesh_packet(&sock, punch.peer_addr, &key, send_dir, &tx_seq, &mut frame_id, &pkt).await;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        mesh.request_cam_idr();
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+                _ = keepalive.tick() => {
+                    let lp = build_lp_packet(PKT_KEEPALIVE, 0, 0, 0, 1, 0, 0, 0, &[]);
+                    let seq = tx_seq.fetch_add(1, Ordering::Relaxed);
+                    if let Some(enc) = encrypt_udp_packet(&key, send_dir, seq, &lp) {
+                        let _ = sock.send_to(&enc, punch.peer_addr).await;
+                    }
+                }
+            }
+        }
+
+        mesh.peer_rtts.lock().unwrap().remove(&peer_id);
+        let mut peers = peers_map.lock().unwrap();
+        if peers.get(&peer_id).is_some_and(|c| Arc::ptr_eq(c, &peer_cancel_bg)) {
+            peers.remove(&peer_id);
+        }
+    });
+}
+
 fn pct_encode(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for b in raw.as_bytes() {
@@ -749,6 +1478,7 @@ pub async fn join_room_session(
     let my_role_cell = Arc::new(Mutex::new(initial_role));
     let approved_flag = Arc::new(AtomicBool::new(initial_approved));
     let last_room_cell = Arc::new(Mutex::new(initial_room_val.clone()));
+    let mesh = RoomMeshContext::new();
 
     let session = ActiveRoomSession {
         session_id: session_id.clone(),
@@ -761,6 +1491,7 @@ pub async fn join_room_session(
         from_room_tx: from_room_tx.clone(),
         to_room_tx: to_room_tx.clone(),
         cancel: Arc::clone(&cancel),
+        mesh: Arc::clone(&mesh),
     };
     state
         .room_sessions
@@ -784,6 +1515,8 @@ pub async fn join_room_session(
         let mut viewer_p2p_cancel: Option<Arc<AtomicBool>> = None;
         let pending_viewer_offer: PendingOfferSlot = Arc::new(Mutex::new(None));
         let presenter_peers: PresenterPeersMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending_mesh_offers: PendingMeshOffers = Arc::new(Mutex::new(HashMap::new()));
+        let mesh_peers: MeshPeersMap = Arc::new(Mutex::new(HashMap::new()));
 
         if approved_flag.load(Ordering::Acquire) {
             if let Some(ref init_rm) = initial_room_val {
@@ -803,6 +1536,32 @@ pub async fn join_room_session(
                         );
                         viewer_p2p_cancel = Some(pc);
                         viewer_p2p_presenter = Some(pid.to_string());
+                    }
+                }
+                if let (Some(mid), Some(arr)) = (
+                    my_id.as_deref(),
+                    init_rm.get("members").and_then(|x| x.as_array()),
+                ) {
+                    for m in arr {
+                        if !m.get("approved").and_then(|x| x.as_bool()).unwrap_or(true) {
+                            continue;
+                        }
+                        if let Some(pid) = extract_room_member_id(m) {
+                            if pid != mid && mid < pid {
+                                spawn_room_mesh_peer(
+                                    bg_state.clone(),
+                                    Arc::clone(&mesh),
+                                    &coord_url_bg,
+                                    &room_code_bg,
+                                    pid.to_string(),
+                                    None,
+                                    ws_text_tx.clone(),
+                                    &pending_mesh_offers,
+                                    &mesh_peers,
+                                    Arc::clone(&cancel),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -870,8 +1629,69 @@ pub async fn join_room_session(
                                 let _ = from_room_tx.send(RemoteWsMsg::Text(txt));
                                 break;
                             }
-                            if matches!(msg_type, "room_p2p_ready" | "room_p2p_failed") {
+                            if matches!(msg_type, "room_p2p_ready" | "room_p2p_failed" | "room_mesh_ready" | "room_mesh_failed") {
                                 continue;
+                            }
+                            if msg_type == "room_mesh_hello" {
+                                if approved_flag.load(Ordering::Acquire) {
+                                    if let Ok(hello) = serde_json::from_value::<RoomP2pHello>(v) {
+                                        if let Some(peer_id) = hello.from_id.clone() {
+                                            spawn_room_mesh_peer(
+                                                bg_state.clone(),
+                                                Arc::clone(&mesh),
+                                                &coord_url_bg,
+                                                &room_code_bg,
+                                                peer_id,
+                                                Some(hello),
+                                                ws_text_tx.clone(),
+                                                &pending_mesh_offers,
+                                                &mesh_peers,
+                                                Arc::clone(&cancel),
+                                            );
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            if msg_type == "room_mesh_offer" {
+                                if let Ok(offer) = serde_json::from_value::<RoomP2pOffer>(v) {
+                                    if let Some(peer_id) = offer.from_id.clone() {
+                                        let mut guard = pending_mesh_offers.lock().unwrap();
+                                        if let Some((expected_tok, tx)) = guard.remove(&peer_id) {
+                                            if expected_tok == offer.session_token_hex {
+                                                let _ = tx.send(offer);
+                                            } else {
+                                                guard.insert(peer_id, (expected_tok, tx));
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            if msg_type == "director_cmd" {
+                                match v.get("action").and_then(|x| x.as_str()) {
+                                    Some("mute_mic") => {
+                                        let _ = mesh.apply_media_req(
+                                            &RoomMediaReq {
+                                                session_id: bg_session_id.clone(),
+                                                mic_on: Some(false),
+                                                ..Default::default()
+                                            },
+                                            Some(&ws_text_tx),
+                                        );
+                                    }
+                                    Some("stop_cam") => {
+                                        let _ = mesh.apply_media_req(
+                                            &RoomMediaReq {
+                                                session_id: bg_session_id.clone(),
+                                                cam_on: Some(false),
+                                                ..Default::default()
+                                            },
+                                            Some(&ws_text_tx),
+                                        );
+                                    }
+                                    _ => {}
+                                }
                             }
                             if matches!(msg_type, "room_state" | "room_approved" | "room_welcome") {
                                 let room_obj = v.get("room").unwrap_or(&v);
@@ -930,6 +1750,57 @@ pub async fn join_room_session(
                                 }
                                 if msg_type == "room_approved" {
                                     approved_flag.store(true, Ordering::Release);
+                                }
+                                if approved_flag.load(Ordering::Acquire) {
+                                    if let (Some(mid), Some(arr)) = (
+                                        my_id.as_deref(),
+                                        room_obj.get("members").and_then(|x| x.as_array()),
+                                    ) {
+                                        let active_approved: HashSet<String> = arr
+                                            .iter()
+                                            .filter(|m| m.get("approved").and_then(|x| x.as_bool()).unwrap_or(true))
+                                            .filter_map(extract_room_member_id)
+                                            .map(str::to_string)
+                                            .collect();
+                                        let removed_ids: Vec<String> = {
+                                            let mut mp = mesh_peers.lock().unwrap();
+                                            let mut gone = Vec::new();
+                                            mp.retain(|pid, p_cancel| {
+                                                let keep = active_approved.contains(pid);
+                                                if !keep {
+                                                    p_cancel.store(true, Ordering::Release);
+                                                    gone.push(pid.clone());
+                                                }
+                                                keep
+                                            });
+                                            gone
+                                        };
+                                        for gid in removed_ids {
+                                            mesh.release_peer(&gid);
+                                        }
+                                        for pid in &active_approved {
+                                            if pid != mid && mid < pid.as_str() {
+                                                let need_spawn = {
+                                                    let mp = mesh_peers.lock().unwrap();
+                                                    mp.get(pid).map(|c| c.load(Ordering::Acquire)).unwrap_or(true)
+                                                };
+                                                if need_spawn {
+                                                    spawn_room_mesh_peer(
+                                                        bg_state.clone(),
+                                                        Arc::clone(&mesh),
+                                                        &coord_url_bg,
+                                                        &room_code_bg,
+                                                        pid.clone(),
+                                                        None,
+                                                        ws_text_tx.clone(),
+                                                        &pending_mesh_offers,
+                                                        &mesh_peers,
+                                                        Arc::clone(&cancel),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 if approved_flag.load(Ordering::Acquire)
                                     && matches!(presenter_id, Some(pid) if Some(pid) != my_id.as_deref())
@@ -1006,6 +1877,13 @@ pub async fn join_room_session(
                 p_cancel.store(true, Ordering::Release);
             }
         }
+        {
+            let mut mp = mesh_peers.lock().unwrap();
+            for (_, p_cancel) in mp.drain() {
+                p_cancel.store(true, Ordering::Release);
+            }
+        }
+        mesh.shutdown();
         let _ = writer.close().await;
         bg_state.room_sessions.lock().unwrap().remove(&bg_session_id);
     });
