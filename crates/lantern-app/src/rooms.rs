@@ -549,6 +549,7 @@ fn ensure_host_started_for_room(state: &AppState, synthetic: bool) {
         "pick" => 2,
         _ => 0,
     };
+    let cap = state.host_quality.lock().unwrap().clone();
     let mut guard = state.host.lock().unwrap();
     if guard.is_none() {
         let make_opts = |base_port: Option<u16>| {
@@ -588,7 +589,7 @@ fn ensure_host_started_for_room(state: &AppState, synthetic: bool) {
         let tel = host.telemetry();
         if !tel.session_active {
             host.set_capture_source(cap_src);
-            let _ = host.start_web_stream(1280, 720, 60, 6000, 0);
+            let _ = host.start_web_stream(cap.max_w, cap.max_h, cap.max_fps, cap.max_bitrate_kbps, 0);
         }
         host.request_idr();
     }

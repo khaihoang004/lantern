@@ -468,6 +468,23 @@ class MainActivity : ComponentActivity() {
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
+                                Text("Chất lượng nhận:", fontSize = 12.sp, color = Color(0xFF8B949E))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    listOf(
+                                        QualityPreset.MOBILE_4G to "480p · 4G",
+                                        QualityPreset.BALANCED to "720p · 60fps",
+                                        QualityPreset.HIGH_WIFI to "1080p · 60fps",
+                                    ).forEach { (p, shortLbl) ->
+                                        FilterChip(
+                                            selected = preset == p,
+                                            onClick = { preset = p },
+                                            label = { Text(shortLbl, fontSize = 11.sp) },
+                                        )
+                                    }
+                                }
                                 Button(
                                     onClick = {
                                         startJoin(coordUrl, codeInput, pinInput, displayName, publicStun, preset)

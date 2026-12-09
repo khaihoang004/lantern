@@ -275,6 +275,8 @@ pub(crate) fn handle_browser_cmd(
         return;
     }
     if let BrowserCmd::Start { w, h, fps, bitrate, codec } = cmd {
+        let cap = state.host_quality.lock().unwrap().clone();
+        let (eff_w, eff_h, eff_fps, eff_br) = cap.clamp_start(w, h, fps, bitrate);
         let state_bg = state.clone();
         tokio::task::spawn_blocking(move || {
             let guard = state_bg.host.lock().unwrap();
@@ -282,10 +284,10 @@ pub(crate) fn handle_browser_cmd(
                 return;
             };
             let _ = host.start_web_stream(
-                w.unwrap_or(1280).clamp(320, 7680),
-                h.unwrap_or(720).clamp(240, 4320),
-                fps.unwrap_or(60).clamp(15, 240),
-                bitrate.unwrap_or(12000).clamp(500, 150_000),
+                eff_w,
+                eff_h,
+                eff_fps,
+                eff_br,
                 if codec.unwrap_or(0) == 1 { 1 } else { 0 },
             );
             host.request_idr();
@@ -293,13 +295,14 @@ pub(crate) fn handle_browser_cmd(
         return;
     }
     let policy = state.policy.lock().unwrap().clone();
+    let max_br = state.host_quality.lock().unwrap().max_bitrate_kbps.max(500);
     let guard = state.host.lock().unwrap();
     let Some(host) = guard.as_ref() else {
         return;
     };
     match cmd {
         BrowserCmd::Start { .. } | BrowserCmd::Ping { .. } => unreachable!(),
-        BrowserCmd::Abr { kbps } => host.set_web_bitrate(kbps.clamp(1000, 100_000)),
+        BrowserCmd::Abr { kbps } => host.set_web_bitrate(kbps.clamp(500, max_br)),
         BrowserCmd::Idr {} => host.request_idr(),
         BrowserCmd::Clip { text } => {
             if !guest_view_only && policy.allow_clipboard {
@@ -813,5 +816,15 @@ mod tests {
             }
             _ => panic!("expected BrowserCmd::Text"),
         }
+    }
+
+    #[test]
+    fn host_quality_cap_clamps_viewer_request_by_preset() {
+        let cap_720 = crate::HostQualityCap::from_preset("720p");
+        assert_eq!(cap_720.clamp_start(Some(1920), Some(1080), Some(60), Some(12000)), (1280, 720, 60, 6000));
+        assert_eq!(cap_720.clamp_start(Some(854), Some(480), Some(30), Some(2000)), (854, 480, 30, 2000));
+
+        let cap_480 = crate::HostQualityCap::from_preset("480p");
+        assert_eq!(cap_480.clamp_start(Some(1920), Some(1080), Some(60), Some(10000)), (854, 480, 30, 2000));
     }
 }
