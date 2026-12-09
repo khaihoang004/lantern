@@ -1124,6 +1124,18 @@ impl LanternDesktopApp {
                         self.host_status = format!("Đã chuyển nguồn phát: {}", self.capture_source.label_vi());
                     }
                 });
+                let mut allow_audio = snap
+                    .get("policy")
+                    .and_then(|p| p.get("allow_audio"))
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(true);
+                if ui.checkbox(&mut allow_audio, "🔊 Phát âm thanh hệ thống (Audio)").changed() {
+                    let mut pol = self.state.policy.lock().unwrap().clone();
+                    pol.allow_audio = allow_audio;
+                    pol.save();
+                    *self.state.policy.lock().unwrap() = pol;
+                    self.refresh_state();
+                }
                 ui.add_space(6.0);
                 if !host_running {
                     if ui.button("▶ Bắt đầu chia sẻ").clicked() {
@@ -1813,6 +1825,28 @@ impl LanternDesktopApp {
                 }
             });
             ui.label(&self.accounts_status);
+        });
+
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.heading("Quyền chia sẻ của Host (Audio / Điều khiển / Clipboard)");
+            let p = &snap["policy"];
+            let mut allow_audio = p["allow_audio"].as_bool().unwrap_or(true);
+            let mut allow_input = p["allow_input"].as_bool().unwrap_or(true);
+            let mut allow_clip = p["allow_clipboard"].as_bool().unwrap_or(true);
+            let mut changed = false;
+            changed |= ui.checkbox(&mut allow_audio, "Phát âm thanh hệ thống (Opus 48kHz)").changed();
+            changed |= ui.checkbox(&mut allow_input, "Cho phép điều khiển chuột & bàn phím").changed();
+            changed |= ui.checkbox(&mut allow_clip, "Đồng bộ Clipboard").changed();
+            if changed {
+                let mut pol = self.state.policy.lock().unwrap().clone();
+                pol.allow_audio = allow_audio;
+                pol.allow_input = allow_input;
+                pol.allow_clipboard = allow_clip;
+                pol.save();
+                *self.state.policy.lock().unwrap() = pol;
+                self.refresh_state();
+            }
         });
 
         ui.add_space(6.0);

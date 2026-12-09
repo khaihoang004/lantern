@@ -5515,14 +5515,21 @@ static void* audio_worker_fn(void* arg) {
 
     pa_simple* pa = NULL;
     int active_ch = req_ch;
+    pa_sample_spec ss = {
+        .format = PA_SAMPLE_S16LE,
+        .rate = 48000,
+        .channels = (uint8_t)active_ch,
+    };
+    pa_channel_map cmap;
+    pa_channel_map_init(&cmap);
+    pa_buffer_attr attr = {
+        .maxlength = (uint32_t)-1,
+        .tlength = (uint32_t)-1,
+        .prebuf = (uint32_t)-1,
+        .minreq = (uint32_t)-1,
+        .fragsize = 240U * (uint32_t)active_ch * sizeof(int16_t),
+    };
     if (!g_host.cfg.synthetic) {
-        pa_sample_spec ss = {
-            .format = PA_SAMPLE_S16LE,
-            .rate = 48000,
-            .channels = (uint8_t)active_ch,
-        };
-        pa_channel_map cmap;
-        pa_channel_map_init(&cmap);
         cmap.channels = (uint8_t)active_ch;
         if (active_ch == 2) {
             cmap.map[0] = PA_CHANNEL_POSITION_FRONT_LEFT;
@@ -5539,13 +5546,6 @@ static void* audio_worker_fn(void* arg) {
                 cmap.map[7] = PA_CHANNEL_POSITION_SIDE_RIGHT;
             }
         }
-        pa_buffer_attr attr = {
-            .maxlength = (uint32_t)-1,
-            .tlength = (uint32_t)-1,
-            .prebuf = (uint32_t)-1,
-            .minreq = (uint32_t)-1,
-            .fragsize = 240U * (uint32_t)active_ch * sizeof(int16_t),
-        };
         int pa_err = 0;
         pa = pa_simple_new(
             NULL, "LanternHost", PA_STREAM_RECORD, "@DEFAULT_MONITOR@", "System Audio", &ss, &cmap, &attr, &pa_err
@@ -5595,13 +5595,30 @@ static void* audio_worker_fn(void* arg) {
     fec_pkt.rtp.packetType = 127;
     fec_pkt.fecHeader.payloadType = 97;
 
+    uint64_t last_pa_retry_us = mono_us();
     while (atomic_load(&g_host.session_active)) {
         uint64_t t0 = mono_us();
+        if (!g_host.cfg.synthetic && !pa && t0 - last_pa_retry_us >= 2000000ULL) {
+            last_pa_retry_us = t0;
+            int pa_err = 0;
+            pa = pa_simple_new(
+                NULL,
+                "LanternHost",
+                PA_STREAM_RECORD,
+                "@DEFAULT_MONITOR@",
+                "System Audio",
+                &ss,
+                active_ch == 2 ? NULL : &cmap,
+                &attr,
+                &pa_err
+            );
+        }
         if (pa) {
             int pa_err = 0;
             if (pa_simple_read(pa, pcm, pcm_bytes, &pa_err) < 0) {
                 pa_simple_free(pa);
                 pa = NULL;
+                last_pa_retry_us = t0;
                 memset(pcm, 0, pcm_bytes);
             }
         } else {
