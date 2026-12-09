@@ -47,6 +47,7 @@ enum BrowserCmd {
     Btn { b: i32, d: bool },
     Wheel { dy: i32 },
     Key { vk: i32, d: bool },
+    Text { text: String },
     Pad {
         idx: Option<i32>,
         btns: u16,
@@ -303,6 +304,16 @@ pub(crate) fn handle_browser_cmd(
         BrowserCmd::Clip { text } => {
             if !guest_view_only && policy.allow_clipboard {
                 host.set_clipboard(&text);
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let clip_txt = text;
+                    tokio::task::spawn_blocking(move || {
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            let _ = cb.set_text(clip_txt);
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                        }
+                    });
+                }
             }
         }
         BrowserCmd::GetClip {} => {
@@ -335,6 +346,29 @@ pub(crate) fn handle_browser_cmd(
         BrowserCmd::Key { vk, d } => {
             if !guest_view_only && policy.allow_input {
                 host.inject_web_input(5, vk, if d { 1 } else { 0 });
+            }
+        }
+        BrowserCmd::Text { text } => {
+            if !guest_view_only && policy.allow_input && !text.is_empty() {
+                let mut end = text.len().min(4096);
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let bounded = &text[..end];
+                if !bounded.is_empty() {
+                    #[cfg(target_os = "windows")]
+                    {
+                        host.inject_text(bounded);
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        let state_bg = state.clone();
+                        let text_owned = bounded.to_string();
+                        tokio::task::spawn_blocking(move || {
+                            inject_utf8_text_linux(&state_bg, &text_owned);
+                        });
+                    }
+                }
             }
         }
         BrowserCmd::Pad { idx, btns, lt, rt, lx, ly, rx, ry } => {
@@ -606,4 +640,107 @@ async fn handle_remote_ws_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     send_task.abort();
     session.cancel.store(true, std::sync::atomic::Ordering::Release);
     state.remote_sessions.lock().unwrap().remove(&session_id);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn inject_utf8_text_linux(state: &AppState, text: &str) {
+    if let Ok(mut cb) = arboard::Clipboard::new() {
+        if cb.set_text(text.to_string()).is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(45));
+            {
+                let guard = state.host.lock().unwrap();
+                if let Some(host) = guard.as_ref() {
+                    host.set_clipboard(text);
+                    host.inject_web_input(5, 0xA2, 1);
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    host.inject_web_input(5, 0x56, 1);
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    host.inject_web_input(5, 0x56, 0);
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    host.inject_web_input(5, 0xA2, 0);
+                }
+            }
+            // Keep clipboard owner alive until target X11/Wayland app reads selection.
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            drop(cb);
+            return;
+        }
+    }
+    let guard = state.host.lock().unwrap();
+    if let Some(host) = guard.as_ref() {
+        host.inject_text(text);
+        inject_ascii_fallback(host, text);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn inject_ascii_fallback(host: &lantern_host::LanternHostService, text: &str) {
+    for ch in text.chars() {
+        let (vk, shift): (i32, bool) = match ch {
+            'a'..='z' => ((ch as u8 - b'a' + b'A') as i32, false),
+            'A'..='Z' => (ch as i32, true),
+            '0'..='9' => (ch as i32, false),
+            ' ' => (0x20, false),
+            '\n' => (0x0D, false),
+            '\t' => (0x09, false),
+            ';' => (0xBA, false),
+            ':' => (0xBA, true),
+            '=' => (0xBB, false),
+            '+' => (0xBB, true),
+            ',' => (0xBC, false),
+            '<' => (0xBC, true),
+            '-' => (0xBD, false),
+            '_' => (0xBD, true),
+            '.' => (0xBE, false),
+            '>' => (0xBE, true),
+            '/' => (0xBF, false),
+            '?' => (0xBF, true),
+            '`' => (0xC0, false),
+            '~' => (0xC0, true),
+            '[' => (0xDB, false),
+            '{' => (0xDB, true),
+            '\\' => (0xDC, false),
+            '|' => (0xDC, true),
+            ']' => (0xDD, false),
+            '}' => (0xDD, true),
+            '\'' => (0xDE, false),
+            '"' => (0xDE, true),
+            '!' => (b'1' as i32, true),
+            '@' => (b'2' as i32, true),
+            '#' => (b'3' as i32, true),
+            '$' => (b'4' as i32, true),
+            '%' => (b'5' as i32, true),
+            '^' => (b'6' as i32, true),
+            '&' => (b'7' as i32, true),
+            '*' => (b'8' as i32, true),
+            '(' => (b'9' as i32, true),
+            ')' => (b'0' as i32, true),
+            _ => continue,
+        };
+        if shift {
+            host.inject_web_input(5, 0xA0, 1);
+        }
+        host.inject_web_input(5, vk, 1);
+        host.inject_web_input(5, vk, 0);
+        if shift {
+            host.inject_web_input(5, 0xA0, 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_cmd_text_parses_vietnamese_utf8() {
+        let raw = r#"{"t":"text","text":"Xin chào Việt Nam! @2026"}"#;
+        let cmd: BrowserCmd = serde_json::from_str(raw).expect("parse BrowserCmd::Text");
+        match cmd {
+            BrowserCmd::Text { text } => {
+                assert_eq!(text, "Xin chào Việt Nam! @2026");
+            }
+            _ => panic!("expected BrowserCmd::Text"),
+        }
+    }
 }

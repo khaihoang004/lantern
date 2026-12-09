@@ -767,8 +767,8 @@ class MainActivity : ComponentActivity() {
                         OutlinedTextField(
                             value = typedText,
                             onValueChange = { typedText = it },
-                            label = { Text("Nhập chuỗi ký tự ASCII") },
-                            singleLine = true,
+                            label = { Text("Nhập văn bản (hỗ trợ Tiếng Việt)") },
+                            maxLines = 3,
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf("Enter" to 13, "Esc" to 27, "Bksp" to 8, "Tab" to 9).forEach { (lbl, vk) ->
@@ -785,8 +785,11 @@ class MainActivity : ComponentActivity() {
                 },
                 confirmButton = {
                     Button(onClick = {
-                        sendAsciiString(typedText)
-                        typedText = ""
+                        if (typedText.isNotEmpty()) {
+                            val obj = JSONObject().put("t", "text").put("text", typedText)
+                            LanternNative.sendJson(obj.toString())
+                            typedText = ""
+                        }
                         showKeyboardDialog = false
                     }) { Text("Gửi chữ") }
                 },
@@ -833,22 +836,4 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun hypotDist(dx: Float, dy: Float): Float = kotlin.math.sqrt(dx * dx + dy * dy)
-
-    private fun sendAsciiString(s: String) {
-        for (ch in s) {
-            val vk = when {
-                ch in 'a'..'z' -> ch.uppercaseChar().code
-                ch in 'A'..'Z' || ch in '0'..'9' -> ch.code
-                ch == ' ' -> 0x20
-                ch == '.' -> 0xBE
-                ch == ',' -> 0xBC
-                ch == '-' -> 0xBD
-                ch == '/' -> 0xBF
-                ch == '\n' -> 0x0D
-                else -> continue
-            }
-            LanternNative.sendJson("{\"t\":\"key\",\"vk\":$vk,\"d\":true}")
-            LanternNative.sendJson("{\"t\":\"key\",\"vk\":$vk,\"d\":false}")
-        }
-    }
 }

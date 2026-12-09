@@ -1548,6 +1548,7 @@ name = "lantern-app"
 version = "0.6.3"
 dependencies = [
  "anyhow",
+ "arboard",
  "axum",
  "clap",
  "eframe",

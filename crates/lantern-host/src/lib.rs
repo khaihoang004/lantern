@@ -187,6 +187,7 @@ extern "C" {
     ) -> c_int;
     fn lantern_host_set_clipboard(text: *const c_char, len: c_int);
     fn lantern_host_get_clipboard(out_buf: *mut c_char, max_len: c_int, out_seq: *mut u32) -> c_int;
+    fn lantern_host_inject_text(utf8: *const c_char, len: c_int);
 }
 
 /// Verifies direct BGR0 -> NVENC encoding (zero CPU swscale) on real GPU hardware.
@@ -396,6 +397,11 @@ impl LanternHostService {
 
     pub fn inject_web_input(&self, kind: i32, a: i32, b: i32) {
         unsafe { lantern_host_inject_web_input(kind as c_int, a as c_int, b as c_int) };
+    }
+
+    pub fn inject_text(&self, text: &str) {
+        let bytes = text.as_bytes();
+        unsafe { lantern_host_inject_text(bytes.as_ptr() as *const c_char, bytes.len() as c_int) };
     }
 
     pub fn inject_web_gamepad(
