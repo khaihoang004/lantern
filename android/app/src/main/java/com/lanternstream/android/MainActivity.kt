@@ -237,11 +237,23 @@ class MainActivity : ComponentActivity() {
                     chatMessages.add(who to msg)
                 }
             }
-            "error", "room_error" -> {
+            "error" -> {
                 val err = v.optString("error", "Lỗi kết nối")
                 Log.w("LanternMobile", "error: $err")
                 statusTextState.value = err
                 Toast.makeText(this, err, Toast.LENGTH_LONG).show()
+                if (isStreamingState.value) {
+                    stopStreamUiOnly()
+                }
+            }
+            "room_error" -> {
+                val err = v.optString("error", "Lỗi phòng họp")
+                Log.w("LanternMobile", "room_error: $err")
+                statusTextState.value = err
+                Toast.makeText(this, err, Toast.LENGTH_LONG).show()
+                if (isStreamingState.value && roomCodeState.value == null) {
+                    stopStreamUiOnly()
+                }
             }
             "room_closed" -> {
                 val reason = v.optString("reason", "Chủ phòng đã kết thúc phòng họp")
@@ -291,18 +303,24 @@ class MainActivity : ComponentActivity() {
         publicStun: Boolean,
         preset: QualityPreset,
     ) {
+        val digits = code.filter { it.isDigit() }
+        if (digits.length != 9) {
+            statusTextState.value = "Vui lòng nhập đủ 9 chữ số (hoặc dán dòng mời lantern://...)"
+            Toast.makeText(this, "Mã kết nối cần đủ 9 chữ số", Toast.LENGTH_SHORT).show()
+            return
+        }
         chatMessages.clear()
         roomCodeState.value = null
         activeRoomPinState.value = pin.trim()
         transportState.value = "Đang dò STUN & P2P UDP..."
-        statusTextState.value = "Đang kết nối tới $code..."
+        statusTextState.value = "Đang kết nối tới $digits..."
         videoDecoder.start()
         audioPlayer.start()
         audioPlayer.setMuted(audioMutedState.value)
         isStreamingState.value = true
         LanternNative.smartJoin(
             coordUrl,
-            code,
+            digits,
             pin,
             displayName,
             publicStun,
@@ -459,6 +477,8 @@ class MainActivity : ComponentActivity() {
                         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22))) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Text("Vào máy PC hoặc Phòng họp (Không cần đăng nhập)", fontWeight = FontWeight.SemiBold)
+                                val digitCount = codeInput.count { it.isDigit() }
+                                val hasPartialCode = codeInput.isNotEmpty() && digitCount != 9
                                 OutlinedTextField(
                                     value = codeInput,
                                     onValueChange = { raw ->
@@ -476,6 +496,12 @@ class MainActivity : ComponentActivity() {
                                     },
                                     label = { Text("Dán dòng mời hoặc Mã 9 chữ số") },
                                     placeholder = { Text("VD: lantern://join?c=... hoặc 515 737 209") },
+                                    isError = hasPartialCode,
+                                    supportingText = if (hasPartialCode) {
+                                        { Text("Cần đủ 9 chữ số ($digitCount/9)") }
+                                    } else {
+                                        null
+                                    },
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
