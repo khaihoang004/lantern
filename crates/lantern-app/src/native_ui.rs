@@ -247,7 +247,7 @@ fn install_vietnamese_fonts(ctx: &egui::Context) {
         if let Ok(bytes) = std::fs::read(path) {
             fonts
                 .font_data
-                .insert("lantern_ui".to_owned(), egui::FontData::from_owned(bytes));
+                .insert("lantern_ui".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)
