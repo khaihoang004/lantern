@@ -229,6 +229,7 @@ struct LanternDesktopApp {
     feed: Option<Arc<StreamFeedState>>,
     video_tex: Option<egui::TextureHandle>,
     last_tex_seq: u64,
+    ime_preedit_active: bool,
     active_room_pin: String,
     room_chat_input: String,
     show_clip_modal: bool,
@@ -352,6 +353,7 @@ impl LanternDesktopApp {
             feed: None,
             video_tex: None,
             last_tex_seq: 0,
+            ime_preedit_active: false,
             active_room_pin: String::new(),
             room_chat_input: String::new(),
             show_clip_modal: false,
@@ -937,6 +939,10 @@ impl LanternDesktopApp {
 }
 
 impl eframe::App for LanternDesktopApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        normalize_ime_events(&mut raw_input.events, &mut self.ime_preedit_active);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events(ctx);
         if self.last_poll.elapsed() >= Duration::from_millis(1200) {
@@ -2131,12 +2137,15 @@ impl LanternDesktopApp {
                 }
             });
             ui.horizontal(|ui| {
-                let enter = ui.text_edit_singleline(&mut self.room_chat_input).lost_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let resp = ui.text_edit_singleline(&mut self.room_chat_input);
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if (ui.button("Gửi").clicked() || enter) && !self.room_chat_input.trim().is_empty() {
                     let txt = self.room_chat_input.trim().to_string();
                     self.room_chat_input.clear();
                     self.send_room_json(session_id, serde_json::json!({"type": "room_chat", "text": txt}));
+                }
+                if enter {
+                    resp.request_focus();
                 }
             });
         });
@@ -2312,6 +2321,37 @@ impl LanternDesktopApp {
     }
 }
 
+fn normalize_ime_events(events: &mut Vec<egui::Event>, preedit_active: &mut bool) {
+    let raw = std::mem::take(events);
+    events.reserve(raw.len());
+    for ev in raw {
+        match ev {
+            egui::Event::Ime(egui::ImeEvent::Preedit(s)) => {
+                if !s.is_empty() {
+                    *preedit_active = true;
+                    events.push(egui::Event::Ime(egui::ImeEvent::Preedit(s)));
+                } else if *preedit_active {
+                    *preedit_active = false;
+                    events.push(egui::Event::Ime(egui::ImeEvent::Preedit(s)));
+                }
+            }
+            egui::Event::Ime(egui::ImeEvent::Commit(s)) => {
+                if *preedit_active {
+                    *preedit_active = false;
+                    events.push(egui::Event::Ime(egui::ImeEvent::Commit(s)));
+                } else if !s.is_empty() && s != "\n" && s != "\r" {
+                    events.push(egui::Event::Text(s));
+                }
+            }
+            egui::Event::Ime(egui::ImeEvent::Disabled) => {
+                *preedit_active = false;
+                events.push(egui::Event::Ime(egui::ImeEvent::Disabled));
+            }
+            other => events.push(other),
+        }
+    }
+}
+
 fn ctx_copy(ctx: &egui::Context, text: &str) {
     ctx.copy_text(text.to_string());
 }
@@ -2356,4 +2396,50 @@ pub fn run_native_app(state: AppState, rt: tokio::runtime::Handle, base_url: Str
         Box::new(move |cc| Ok(Box::new(LanternDesktopApp::new(cc, state, rt, base_url)))),
     )
     .map_err(|e| anyhow::anyhow!("Native UI error: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_ime_commit_without_preedit_becomes_text_event() {
+        let mut preedit = false;
+        let mut events = vec![egui::Event::Ime(egui::ImeEvent::Commit(
+            "Xin chào Tiếng Việt".into(),
+        ))];
+        normalize_ime_events(&mut events, &mut preedit);
+        assert!(!preedit);
+        assert_eq!(events, vec![egui::Event::Text("Xin chào Tiếng Việt".into())]);
+    }
+
+    #[test]
+    fn ime_preedit_followed_by_commit_preserves_composition_and_resets() {
+        let mut preedit = false;
+        let mut events = vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit("a".into())),
+            egui::Event::Ime(egui::ImeEvent::Commit("á".into())),
+        ];
+        normalize_ime_events(&mut events, &mut preedit);
+        assert!(!preedit);
+        assert_eq!(
+            events,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Preedit("a".into())),
+                egui::Event::Ime(egui::ImeEvent::Commit("á".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn stray_empty_preedit_when_not_composing_is_filtered() {
+        let mut preedit = false;
+        let mut events = vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit(String::new())),
+            egui::Event::Text("a".into()),
+        ];
+        normalize_ime_events(&mut events, &mut preedit);
+        assert!(!preedit);
+        assert_eq!(events, vec![egui::Event::Text("a".into())]);
+    }
 }
