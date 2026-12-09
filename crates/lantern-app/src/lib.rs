@@ -579,12 +579,18 @@ async fn post_host_stop(State(state): State<AppState>) -> Json<serde_json::Value
     if let Some(cancel) = state.wan_agent_cancel.lock().unwrap().take() {
         cancel.store(true, Ordering::Release);
     }
-    if let Some(h) = state.host.lock().unwrap().as_ref() {
-        h.set_frame_callback(None, std::ptr::null_mut());
-    }
-    *state.host.lock().unwrap() = None;
+    let old_host = {
+        let mut guard = state.host.lock().unwrap();
+        if let Some(h) = guard.as_ref() {
+            h.set_frame_callback(None, std::ptr::null_mut());
+        }
+        guard.take()
+    };
     *state.host_pin.lock().unwrap() = None;
     *state.host_device_code.lock().unwrap() = None;
+    if let Some(host) = old_host {
+        let _ = tokio::task::spawn_blocking(move || drop(host)).await;
+    }
     Json(serde_json::json!({ "running": false }))
 }
 

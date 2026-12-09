@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -43,6 +44,8 @@ pub struct HostControlServer {
     pub http_port: u16,
     pub https_port: u16,
     pub rtsp_port: u16,
+    shutdown: Arc<AtomicBool>,
+    threads: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 
 impl HostControlServer {
@@ -58,6 +61,27 @@ impl HostControlServer {
         let https_port = base_port.saturating_sub(5);
         let rtsp_port = base_port.saturating_add(21);
 
+        // Bind both listeners before spawning any accept loops so failures leak zero sockets/threads.
+        let http_addr = SocketAddr::new(bind_ip, http_port);
+        let http_listener = TcpListener::bind(http_addr)?;
+        http_listener.set_nonblocking(true)?;
+
+        let https_addr = SocketAddr::new(bind_ip, https_port);
+        let https_listener = TcpListener::bind(https_addr)?;
+        https_listener.set_nonblocking(true)?;
+
+        let mut tls_builder = SslAcceptor::mozilla_intermediate(SslMethod::tls())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        tls_builder
+            .set_certificate(&identity.cert)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        tls_builder
+            .set_private_key(&identity.pkey)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        tls_builder.set_verify_callback(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT, |_, _| true);
+        let acceptor = Arc::new(tls_builder.build());
+
+        let shutdown = Arc::new(AtomicBool::new(false));
         let srv = Arc::new(Self {
             identity,
             pairing,
@@ -66,72 +90,103 @@ impl HostControlServer {
             http_port,
             https_port,
             rtsp_port,
+            shutdown: Arc::clone(&shutdown),
+            threads: Mutex::new(Vec::new()),
         });
 
         // HTTP listener (serverinfo + /pair stages 1-4), bounded concurrency + socket timeouts
-        let http_addr = SocketAddr::new(bind_ip, http_port);
-        let http_listener = TcpListener::bind(http_addr)?;
         let srv_http = Arc::clone(&srv);
+        let shutdown_http = Arc::clone(&shutdown);
         let active_http = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        thread::spawn(move || {
+        let http_handle = thread::spawn(move || {
             info!("Lantern Host HTTP listening on {}", http_addr);
-            for stream in http_listener.incoming().flatten() {
-                if active_http.load(std::sync::atomic::Ordering::Acquire) >= 32 {
-                    drop(stream);
-                    continue;
+            while !shutdown_http.load(Ordering::Acquire) {
+                match http_listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        if active_http.load(Ordering::Acquire) >= 32 {
+                            drop(stream);
+                            continue;
+                        }
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+                        let s = Arc::clone(&srv_http);
+                        let ctr = Arc::clone(&active_http);
+                        ctr.fetch_add(1, Ordering::AcqRel);
+                        thread::spawn(move || {
+                            s.handle_http_conn(stream);
+                            ctr.fetch_sub(1, Ordering::AcqRel);
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Err(_) => {
+                        if shutdown_http.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(std::time::Duration::from_millis(20));
+                    }
                 }
-                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
-                let s = Arc::clone(&srv_http);
-                let ctr = Arc::clone(&active_http);
-                ctr.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                thread::spawn(move || {
-                    s.handle_http_conn(stream);
-                    ctr.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                });
             }
         });
 
         // Mutual-TLS HTTPS listener (authenticated serverinfo, pairchallenge, applist, launch, resume, cancel)
-        let https_addr = SocketAddr::new(bind_ip, https_port);
-        let https_listener = TcpListener::bind(https_addr)?;
-        let mut tls_builder = SslAcceptor::mozilla_intermediate(SslMethod::tls())
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-        tls_builder
-            .set_certificate(&srv.identity.cert)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-        tls_builder
-            .set_private_key(&srv.identity.pkey)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-        tls_builder.set_verify_callback(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT, |_, _| true);
-        let acceptor = Arc::new(tls_builder.build());
-
         let srv_https = Arc::clone(&srv);
+        let shutdown_https = Arc::clone(&shutdown);
         let active_https = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        thread::spawn(move || {
+        let https_handle = thread::spawn(move || {
             info!("Lantern Host HTTPS listening on {}", https_addr);
-            for tcp in https_listener.incoming().flatten() {
-                if active_https.load(std::sync::atomic::Ordering::Acquire) >= 32 {
-                    drop(tcp);
-                    continue;
-                }
-                let _ = tcp.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-                let _ = tcp.set_write_timeout(Some(std::time::Duration::from_secs(5)));
-                let s = Arc::clone(&srv_https);
-                let acc = Arc::clone(&acceptor);
-                let ctr = Arc::clone(&active_https);
-                ctr.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                thread::spawn(move || {
-                    match acc.accept(tcp) {
-                        Ok(tls) => s.handle_https_conn(tls),
-                        Err(err) => debug!("HTTPS handshake rejected: {}", err),
+            while !shutdown_https.load(Ordering::Acquire) {
+                match https_listener.accept() {
+                    Ok((tcp, _)) => {
+                        let _ = tcp.set_nonblocking(false);
+                        if active_https.load(Ordering::Acquire) >= 32 {
+                            drop(tcp);
+                            continue;
+                        }
+                        let _ = tcp.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                        let _ = tcp.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+                        let s = Arc::clone(&srv_https);
+                        let acc = Arc::clone(&acceptor);
+                        let ctr = Arc::clone(&active_https);
+                        ctr.fetch_add(1, Ordering::AcqRel);
+                        thread::spawn(move || {
+                            match acc.accept(tcp) {
+                                Ok(tls) => s.handle_https_conn(tls),
+                                Err(err) => debug!("HTTPS handshake rejected: {}", err),
+                            }
+                            ctr.fetch_sub(1, Ordering::AcqRel);
+                        });
                     }
-                    ctr.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                });
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Err(_) => {
+                        if shutdown_https.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
             }
         });
 
+        {
+            let mut guards = srv.threads.lock().unwrap();
+            guards.push(http_handle);
+            guards.push(https_handle);
+        }
+
         Ok(srv)
+    }
+
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        let handles: Vec<_> = self.threads.lock().unwrap().drain(..).collect();
+        for h in handles {
+            let _ = h.join();
+        }
     }
 
     fn handle_http_conn(&self, mut stream: TcpStream) {

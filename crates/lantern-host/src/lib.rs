@@ -310,14 +310,20 @@ impl LanternHostService {
             )));
         }
 
-        let control = HostControlServer::spawn(
+        let control = match HostControlServer::spawn(
             identity.clone(),
             Arc::clone(&pairing),
             book,
             backend,
             opts.bind_ip,
             opts.base_port,
-        )?;
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                unsafe { lantern_host_shutdown() };
+                return Err(e.into());
+            }
+        };
 
         let mdns = if opts.advertise_mdns {
             HostMdnsAdvertiser::advertise(&identity.unique_id, &identity.hostname, opts.base_port).ok()
@@ -418,6 +424,7 @@ impl LanternHostService {
 
 impl Drop for LanternHostService {
     fn drop(&mut self) {
+        self._control.shutdown();
         unsafe {
             lantern_host_set_frame_cb(None, std::ptr::null_mut());
             lantern_host_shutdown();
@@ -782,5 +789,22 @@ mod tests {
             telem.sent_frames > 0,
             "Expected synthetic frames emitted on Windows (telem={telem:?})"
         );
+    }
+
+    #[test]
+    fn start_stop_restart_reuses_same_ports_cleanly() {
+        let _guard = HOST_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        for cycle in 0..3 {
+            let svc = LanternHostService::start(HostOptions {
+                synthetic: true,
+                base_port: 56989,
+                advertise_mdns: false,
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("cycle {cycle} start failed on same base_port: {e}"));
+            svc.start_web_stream(640, 360, 30, 3000, 0)
+                .unwrap_or_else(|e| panic!("cycle {cycle} start_web_stream failed: {e}"));
+            drop(svc);
+        }
     }
 }
