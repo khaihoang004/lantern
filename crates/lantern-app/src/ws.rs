@@ -308,6 +308,7 @@ pub(crate) fn handle_browser_cmd(
                 {
                     let clip_txt = text;
                     tokio::task::spawn_blocking(move || {
+                        let _ = set_wayland_clipboard(&clip_txt);
                         if let Ok(mut cb) = arboard::Clipboard::new() {
                             let _ = cb.set_text(clip_txt);
                             std::thread::sleep(std::time::Duration::from_millis(250));
@@ -643,28 +644,98 @@ async fn handle_remote_ws_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
 }
 
 #[cfg(not(target_os = "windows"))]
-fn inject_utf8_text_linux(state: &AppState, text: &str) {
-    if let Ok(mut cb) = arboard::Clipboard::new() {
-        if cb.set_text(text.to_string()).is_ok() {
-            std::thread::sleep(std::time::Duration::from_millis(45));
-            {
-                let guard = state.host.lock().unwrap();
-                if let Some(host) = guard.as_ref() {
-                    host.set_clipboard(text);
-                    host.inject_web_input(5, 0xA2, 1);
-                    std::thread::sleep(std::time::Duration::from_millis(15));
-                    host.inject_web_input(5, 0x56, 1);
-                    std::thread::sleep(std::time::Duration::from_millis(15));
-                    host.inject_web_input(5, 0x56, 0);
-                    std::thread::sleep(std::time::Duration::from_millis(15));
-                    host.inject_web_input(5, 0xA2, 0);
-                }
-            }
-            // Keep clipboard owner alive until target X11/Wayland app reads selection.
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            drop(cb);
-            return;
+fn set_wayland_clipboard(text: &str) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return false;
+    }
+
+    if let Ok(mut child) = Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
         }
+        if let Ok(st) = child.wait() {
+            if st.success() {
+                return true;
+            }
+        }
+    }
+
+    let gtk_script = r#"import sys
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+txt = sys.stdin.read()
+w = Gtk.Window()
+w.set_decorated(False)
+w.set_skip_taskbar_hint(True)
+w.set_skip_pager_hint(True)
+w.set_default_size(1, 1)
+w.show_all()
+w.present()
+def go():
+    cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+    cb.set_text(txt, -1)
+    cb.store()
+    GLib.timeout_add(120, Gtk.main_quit)
+    return False
+GLib.timeout_add(100, go)
+Gtk.main()
+"#;
+    if let Ok(mut child) = Command::new("python3")
+        .arg("-c")
+        .arg(gtk_script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        if let Ok(st) = child.wait() {
+            return st.success();
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "windows"))]
+fn inject_utf8_text_linux(state: &AppState, text: &str) {
+    let wl_ok = set_wayland_clipboard(text);
+    let x11_cb = arboard::Clipboard::new().ok().and_then(|mut cb| {
+        if cb.set_text(text.to_string()).is_ok() {
+            Some(cb)
+        } else {
+            None
+        }
+    });
+    if wl_ok || x11_cb.is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        {
+            let guard = state.host.lock().unwrap();
+            if let Some(host) = guard.as_ref() {
+                host.set_clipboard(text);
+                host.inject_web_input(5, 0xA2, 1);
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                host.inject_web_input(5, 0x56, 1);
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                host.inject_web_input(5, 0x56, 0);
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                host.inject_web_input(5, 0xA2, 0);
+            }
+        }
+        // Keep X11 clipboard owner alive until target app reads selection.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        drop(x11_cb);
+        return;
     }
     let guard = state.host.lock().unwrap();
     if let Some(host) = guard.as_ref() {
