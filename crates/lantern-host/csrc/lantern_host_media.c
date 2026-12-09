@@ -144,6 +144,7 @@ typedef struct LanternHostState {
     atomic_bool server_running;
     atomic_bool session_active;
     atomic_bool idr_requested;
+    atomic_int capture_source;
     uint64_t last_idr_req_us;
 
     int rtsp_listen_fd;
@@ -1478,7 +1479,8 @@ static bool open_xdg_screencast(int* out_fd, uint32_t* out_node_id, char* out_se
     }
     if (!session_handle[0]) return false;
 
-    // 2. SelectSources (types=1 monitor, cursor_mode=2 embedded)
+    // 2. SelectSources (types: 1=monitor, 2=window, 3=both; cursor_mode=2 embedded)
+    int cs = atomic_load(&g_host.capture_source);
     s = atomic_fetch_add(&seq, 1);
     snprintf(req_tok, sizeof(req_tok), "lantern_sel_%u_%u", (unsigned)getpid(), s);
     msg = dbus_message_new_method_call(
@@ -1502,7 +1504,7 @@ static bool open_xdg_screencast(int* out_fd, uint32_t* out_node_id, char* out_se
     dbus_message_iter_close_container(&dict, &entry);
 
     const char* k_ty = "types";
-    uint32_t v_ty = 1;
+    uint32_t v_ty = (cs == 2) ? 2u : (cs == 3 ? 3u : 1u);
     dbus_message_iter_open_container(&dict, DBUS_TYPE_DICT_ENTRY, NULL, &entry);
     dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &k_ty);
     dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "u", &var);
@@ -1520,7 +1522,7 @@ static bool open_xdg_screencast(int* out_fd, uint32_t* out_node_id, char* out_se
     dbus_message_iter_close_container(&dict, &entry);
 
     const char* k_pm = "persist_mode";
-    uint32_t v_pm = 2; // PERSIST_UNTIL_REVOKED
+    uint32_t v_pm = (cs == 2 || cs == 3) ? 0u : 2u; // Do not overwrite saved monitor token when picking windows
     dbus_message_iter_open_container(&dict, DBUS_TYPE_DICT_ENTRY, NULL, &entry);
     dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &k_pm);
     dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "u", &var);
@@ -1529,7 +1531,10 @@ static bool open_xdg_screencast(int* out_fd, uint32_t* out_node_id, char* out_se
     dbus_message_iter_close_container(&dict, &entry);
 
     char saved_token[256];
-    load_portal_token(token_path, saved_token, sizeof(saved_token));
+    saved_token[0] = '\0';
+    if (cs == 0) {
+        load_portal_token(token_path, saved_token, sizeof(saved_token));
+    }
     if (saved_token[0]) {
         const char* k_rt = "restore_token";
         const char* v_rt = saved_token;
@@ -1670,7 +1675,7 @@ static bool open_xdg_screencast(int* out_fd, uint32_t* out_node_id, char* out_se
                                     }
                                 }
                             }
-                        } else if (k && strcmp(k, "restore_token") == 0) {
+                        } else if (k && strcmp(k, "restore_token") == 0 && v_pm != 0) {
                             const char* rt = NULL;
                             dbus_message_iter_recurse(&e, &v);
                             dbus_message_iter_get_basic(&v, &rt);
@@ -2160,6 +2165,8 @@ typedef struct HostCudaEgl {
     CUfunction bgr_to_p010_fn;
     CUfunction tex_to_nv12_fn;
     CUfunction tex_to_p010_fn;
+    CUfunction tex_to_nv12_scaled_fn;
+    CUfunction tex_to_p010_scaled_fn;
     CUdeviceptr dev_bgr;
     int dev_bgr_pitch;
     size_t dev_bgr_cap;
@@ -2168,6 +2175,15 @@ typedef struct HostCudaEgl {
     bool p010_kernel_ready;
     bool tex_nv12_ready;
     bool tex_p010_ready;
+    bool tex_nv12_scaled_ready;
+    bool tex_p010_scaled_ready;
+    struct SwsContext* scale_sws;
+    int scale_sws_sw;
+    int scale_sws_sh;
+    int scale_sws_dw;
+    int scale_sws_dh;
+    enum AVPixelFormat scale_sws_src_fmt;
+    enum AVPixelFormat scale_sws_dst_fmt;
 } HostCudaEgl;
 
 static void clear_dmabuf_cache(HostCudaEgl* ce) {
@@ -2243,12 +2259,20 @@ static void destroy_host_cuda_egl(HostCudaEgl* ce) {
         ce->bgr_to_p010_fn = NULL;
         ce->tex_to_nv12_fn = NULL;
         ce->tex_to_p010_fn = NULL;
+        ce->tex_to_nv12_scaled_fn = NULL;
+        ce->tex_to_p010_scaled_fn = NULL;
         ce->nv12_kernel_ready = false;
         ce->p010_kernel_ready = false;
         ce->tex_nv12_ready = false;
         ce->tex_p010_ready = false;
+        ce->tex_nv12_scaled_ready = false;
+        ce->tex_p010_scaled_ready = false;
         ce->pinned_host = NULL;
         ce->pinned_cap = 0;
+    }
+    if (ce->scale_sws) {
+        sws_freeContext(ce->scale_sws);
+        ce->scale_sws = NULL;
     }
     if (ce->egl_dpy != EGL_NO_DISPLAY) {
         eglMakeCurrent(ce->egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -2621,6 +2645,161 @@ static bool init_host_cuda_egl(HostCudaEgl* ce, int w, int h, enum AVPixelFormat
             "  st.global.u32 [%rd8], %r30; st.global.u32 [%rd9], %r31; st.global.u32 [%rd10], %r34;\n"
             "TDONE10:\n"
             "  ret;\n"
+            "}\n"
+            ".visible .entry tex_bgrx_to_nv12_scaled(\n"
+            "  .param .u64 p_tex,\n"
+            "  .param .u64 p_dy,  .param .u32 p_yp,\n"
+            "  .param .u64 p_duv, .param .u32 p_uvp,\n"
+            "  .param .u32 p_w,   .param .u32 p_h, .param .u32 p_swap,\n"
+            "  .param .f32 p_off_x, .param .f32 p_off_y, .param .f32 p_inv_fw, .param .f32 p_inv_fh\n"
+            ") {\n"
+            "  .reg .pred %p<4>;\n"
+            "  .reg .u16 %rs<4>;\n"
+            "  .reg .u32 %r<40>;\n"
+            "  .reg .s32 %s<8>;\n"
+            "  .reg .f32 %f<25>;\n"
+            "  .reg .u64 %rd<12>;\n"
+            "  ld.param.u64 %rd0, [p_tex];\n"
+            "  ld.param.u64 %rd1, [p_dy];  ld.param.u32 %r1, [p_yp];\n"
+            "  ld.param.u64 %rd2, [p_duv]; ld.param.u32 %r2, [p_uvp];\n"
+            "  ld.param.u32 %r3, [p_w]; ld.param.u32 %r4, [p_h]; ld.param.u32 %r5, [p_swap];\n"
+            "  ld.param.f32 %f21, [p_off_x]; ld.param.f32 %f22, [p_off_y];\n"
+            "  ld.param.f32 %f23, [p_inv_fw]; ld.param.f32 %f24, [p_inv_fh];\n"
+            "  mov.u32 %r6, %ctaid.x; mov.u32 %r7, %tid.x; mad.lo.u32 %r8, %r6, 16, %r7; shl.b32 %r8, %r8, 1;\n"
+            "  mov.u32 %r9, %ctaid.y; mov.u32 %r10, %tid.y; mad.lo.u32 %r11, %r9, 16, %r10; shl.b32 %r11, %r11, 1;\n"
+            "  add.u32 %r12, %r8, 1; add.u32 %r13, %r11, 1;\n"
+            "  setp.ge.u32 %p0, %r12, %r3; setp.ge.u32 %p1, %r13, %r4; or.pred %p2, %p0, %p1;\n"
+            "  @%p2 bra TSDONE;\n"
+            "  and.b32 %r36, %r5, 1; setp.ne.u32 %p3, %r36, 0;\n"
+            "  cvt.rn.f32.u32 %f17, %r8;  add.f32 %f17, %f17, 0f3f000000; sub.f32 %f17, %f17, %f21; mul.f32 %f17, %f17, %f23;\n"
+            "  cvt.rn.f32.u32 %f18, %r12; add.f32 %f18, %f18, 0f3f000000; sub.f32 %f18, %f18, %f21; mul.f32 %f18, %f18, %f23;\n"
+            "  cvt.rn.f32.u32 %f19, %r11; add.f32 %f19, %f19, 0f3f000000; sub.f32 %f19, %f19, %f22; mul.f32 %f19, %f19, %f24;\n"
+            "  cvt.rn.f32.u32 %f20, %r13; add.f32 %f20, %f20, 0f3f000000; sub.f32 %f20, %f20, %f22; mul.f32 %f20, %f20, %f24;\n"
+            "  mov.f32 %f16, 0f437f0000;\n"
+            "  tex.2d.v4.f32.f32 {%f0, %f1, %f2, %f3}, [%rd0, {%f17, %f19}];\n"
+            "  tex.2d.v4.f32.f32 {%f4, %f5, %f6, %f7}, [%rd0, {%f18, %f19}];\n"
+            "  tex.2d.v4.f32.f32 {%f8, %f9, %f10, %f11}, [%rd0, {%f17, %f20}];\n"
+            "  tex.2d.v4.f32.f32 {%f12, %f13, %f14, %f15}, [%rd0, {%f18, %f20}];\n"
+            "  mul.f32 %f0, %f0, %f16; mul.f32 %f1, %f1, %f16; mul.f32 %f2, %f2, %f16;\n"
+            "  cvt.rni.u32.f32 %r19, %f0; cvt.rni.u32.f32 %r20, %f1; cvt.rni.u32.f32 %r21, %f2;\n"
+            "  selp.u32 %r22, %r19, %r21, %p3; selp.u32 %r23, %r21, %r19, %p3;\n"
+            "  mul.lo.u32 %r18, %r22, 47; mad.lo.u32 %r18, %r20, 157, %r18; mad.lo.u32 %r18, %r23, 16, %r18;\n"
+            "  add.u32 %r18, %r18, 128; shr.u32 %r18, %r18, 8; add.u32 %r18, %r18, 16;\n"
+            "  mov.u32 %r24, %r22; mov.u32 %r25, %r20; mov.u32 %r26, %r23;\n"
+            "  mul.f32 %f4, %f4, %f16; mul.f32 %f5, %f5, %f16; mul.f32 %f6, %f6, %f16;\n"
+            "  cvt.rni.u32.f32 %r19, %f4; cvt.rni.u32.f32 %r20, %f5; cvt.rni.u32.f32 %r21, %f6;\n"
+            "  selp.u32 %r22, %r19, %r21, %p3; selp.u32 %r23, %r21, %r19, %p3;\n"
+            "  mul.lo.u32 %r27, %r22, 47; mad.lo.u32 %r27, %r20, 157, %r27; mad.lo.u32 %r27, %r23, 16, %r27;\n"
+            "  add.u32 %r27, %r27, 128; shr.u32 %r27, %r27, 8; add.u32 %r27, %r27, 16;\n"
+            "  add.u32 %r24, %r24, %r22; add.u32 %r25, %r25, %r20; add.u32 %r26, %r26, %r23;\n"
+            "  mul.f32 %f8, %f8, %f16; mul.f32 %f9, %f9, %f16; mul.f32 %f10, %f10, %f16;\n"
+            "  cvt.rni.u32.f32 %r19, %f8; cvt.rni.u32.f32 %r20, %f9; cvt.rni.u32.f32 %r21, %f10;\n"
+            "  selp.u32 %r22, %r19, %r21, %p3; selp.u32 %r23, %r21, %r19, %p3;\n"
+            "  mul.lo.u32 %r28, %r22, 47; mad.lo.u32 %r28, %r20, 157, %r28; mad.lo.u32 %r28, %r23, 16, %r28;\n"
+            "  add.u32 %r28, %r28, 128; shr.u32 %r28, %r28, 8; add.u32 %r28, %r28, 16;\n"
+            "  add.u32 %r24, %r24, %r22; add.u32 %r25, %r25, %r20; add.u32 %r26, %r26, %r23;\n"
+            "  mul.f32 %f12, %f12, %f16; mul.f32 %f13, %f13, %f16; mul.f32 %f14, %f14, %f16;\n"
+            "  cvt.rni.u32.f32 %r19, %f12; cvt.rni.u32.f32 %r20, %f13; cvt.rni.u32.f32 %r21, %f14;\n"
+            "  selp.u32 %r22, %r19, %r21, %p3; selp.u32 %r23, %r21, %r19, %p3;\n"
+            "  mul.lo.u32 %r29, %r22, 47; mad.lo.u32 %r29, %r20, 157, %r29; mad.lo.u32 %r29, %r23, 16, %r29;\n"
+            "  add.u32 %r29, %r29, 128; shr.u32 %r29, %r29, 8; add.u32 %r29, %r29, 16;\n"
+            "  add.u32 %r24, %r24, %r22; add.u32 %r25, %r25, %r20; add.u32 %r26, %r26, %r23;\n"
+            "  add.u32 %r24, %r24, 2; shr.u32 %r24, %r24, 2;\n"
+            "  add.u32 %r25, %r25, 2; shr.u32 %r25, %r25, 2;\n"
+            "  add.u32 %r26, %r26, 2; shr.u32 %r26, %r26, 2;\n"
+            "  cvt.s32.u32 %s0, %r24; cvt.s32.u32 %s1, %r25; cvt.s32.u32 %s2, %r26;\n"
+            "  mul.lo.s32 %s3, %s0, -26; mad.lo.s32 %s3, %s1, -86, %s3; mad.lo.s32 %s3, %s2, 112, %s3;\n"
+            "  add.s32 %s3, %s3, 128; shr.s32 %s3, %s3, 8; add.s32 %s3, %s3, 128;\n"
+            "  max.s32 %s3, %s3, 0; min.s32 %s3, %s3, 255;\n"
+            "  mul.lo.s32 %s4, %s0, 112; mad.lo.s32 %s4, %s1, -102, %s4; mad.lo.s32 %s4, %s2, -10, %s4;\n"
+            "  add.s32 %s4, %s4, 128; shr.s32 %s4, %s4, 8; add.s32 %s4, %s4, 128;\n"
+            "  max.s32 %s4, %s4, 0; min.s32 %s4, %s4, 255;\n"
+            "  shl.b32 %r27, %r27, 8; or.b32 %r30, %r18, %r27; cvt.u16.u32 %rs0, %r30;\n"
+            "  shl.b32 %r29, %r29, 8; or.b32 %r31, %r28, %r29; cvt.u16.u32 %rs1, %r31;\n"
+            "  cvt.u32.s32 %r32, %s3; cvt.u32.s32 %r33, %s4; shl.b32 %r33, %r33, 8; or.b32 %r34, %r32, %r33; cvt.u16.u32 %rs2, %r34;\n"
+            "  mul.wide.u32 %rd8, %r11, %r1; cvt.u64.u32 %rd9, %r8; add.u64 %rd8, %rd8, %rd9; add.u64 %rd8, %rd1, %rd8;\n"
+            "  cvt.u64.u32 %rd10, %r1; add.u64 %rd9, %rd8, %rd10;\n"
+            "  shr.b32 %r35, %r11, 1; mul.wide.u32 %rd10, %r35, %r2; cvt.u64.u32 %rd11, %r8; add.u64 %rd10, %rd10, %rd11; add.u64 %rd10, %rd2, %rd10;\n"
+            "  st.global.u16 [%rd8], %rs0; st.global.u16 [%rd9], %rs1; st.global.u16 [%rd10], %rs2;\n"
+            "TSDONE:\n"
+            "  ret;\n"
+            "}\n"
+            ".visible .entry tex_bgrx_to_p010_scaled(\n"
+            "  .param .u64 p_tex,\n"
+            "  .param .u64 p_dy,  .param .u32 p_yp,\n"
+            "  .param .u64 p_duv, .param .u32 p_uvp,\n"
+            "  .param .u32 p_w,   .param .u32 p_h, .param .u32 p_swap,\n"
+            "  .param .f32 p_off_x, .param .f32 p_off_y, .param .f32 p_inv_fw, .param .f32 p_inv_fh\n"
+            ") {\n"
+            "  .reg .pred %p<4>;\n"
+            "  .reg .u32 %r<40>;\n"
+            "  .reg .s32 %s<8>;\n"
+            "  .reg .f32 %f<25>;\n"
+            "  .reg .u64 %rd<12>;\n"
+            "  ld.param.u64 %rd0, [p_tex];\n"
+            "  ld.param.u64 %rd1, [p_dy];  ld.param.u32 %r1, [p_yp];\n"
+            "  ld.param.u64 %rd2, [p_duv]; ld.param.u32 %r2, [p_uvp];\n"
+            "  ld.param.u32 %r3, [p_w]; ld.param.u32 %r4, [p_h]; ld.param.u32 %r5, [p_swap];\n"
+            "  ld.param.f32 %f21, [p_off_x]; ld.param.f32 %f22, [p_off_y];\n"
+            "  ld.param.f32 %f23, [p_inv_fw]; ld.param.f32 %f24, [p_inv_fh];\n"
+            "  mov.u32 %r6, %ctaid.x; mov.u32 %r7, %tid.x; mad.lo.u32 %r8, %r6, 16, %r7; shl.b32 %r8, %r8, 1;\n"
+            "  mov.u32 %r9, %ctaid.y; mov.u32 %r10, %tid.y; mad.lo.u32 %r11, %r9, 16, %r10; shl.b32 %r11, %r11, 1;\n"
+            "  add.u32 %r12, %r8, 1; add.u32 %r13, %r11, 1;\n"
+            "  setp.ge.u32 %p0, %r12, %r3; setp.ge.u32 %p1, %r13, %r4; or.pred %p2, %p0, %p1;\n"
+            "  @%p2 bra TSDONE10;\n"
+            "  and.b32 %r36, %r5, 1; setp.ne.u32 %p3, %r36, 0;\n"
+            "  cvt.rn.f32.u32 %f17, %r8;  add.f32 %f17, %f17, 0f3f000000; sub.f32 %f17, %f17, %f21; mul.f32 %f17, %f17, %f23;\n"
+            "  cvt.rn.f32.u32 %f18, %r12; add.f32 %f18, %f18, 0f3f000000; sub.f32 %f18, %f18, %f21; mul.f32 %f18, %f18, %f23;\n"
+            "  cvt.rn.f32.u32 %f19, %r11; add.f32 %f19, %f19, 0f3f000000; sub.f32 %f19, %f19, %f22; mul.f32 %f19, %f19, %f24;\n"
+            "  cvt.rn.f32.u32 %f20, %r13; add.f32 %f20, %f20, 0f3f000000; sub.f32 %f20, %f20, %f22; mul.f32 %f20, %f20, %f24;\n"
+            "  mov.f32 %f16, 0f447fc000;\n"
+            "  tex.2d.v4.f32.f32 {%f0, %f1, %f2, %f3}, [%rd0, {%f17, %f19}];\n"
+            "  tex.2d.v4.f32.f32 {%f4, %f5, %f6, %f7}, [%rd0, {%f18, %f19}];\n"
+            "  tex.2d.v4.f32.f32 {%f8, %f9, %f10, %f11}, [%rd0, {%f17, %f20}];\n"
+            "  tex.2d.v4.f32.f32 {%f12, %f13, %f14, %f15}, [%rd0, {%f18, %f20}];\n"
+            "  mul.f32 %f0, %f0, %f16; mul.f32 %f1, %f1, %f16; mul.f32 %f2, %f2, %f16;\n"
+            "  cvt.rni.u32.f32 %r19, %f0; cvt.rni.u32.f32 %r20, %f1; cvt.rni.u32.f32 %r21, %f2;\n"
+            "  selp.u32 %r22, %r19, %r21, %p3; selp.u32 %r23, %r21, %r19, %p3;\n"
+            "  mul.lo.u32 %r18, %r22, 188; mad.lo.u32 %r18, %r20, 629, %r18; mad.lo.u32 %r18, %r23, 63, %r18;\n"
+            "  add.u32 %r18, %r18, 512; shr.u32 %r18, %r18, 10; add.u32 %r18, %r18, 64; shl.b32 %r18, %r18, 6;\n"
+            "  mov.u32 %r24, %r22; mov.u32 %r25, %r20; mov.u32 %r26, %r23;\n"
+            "  mul.f32 %f4, %f4, %f16; mul.f32 %f5, %f5, %f16; mul.f32 %f6, %f6, %f16;\n"
+            "  cvt.rni.u32.f32 %r19, %f4; cvt.rni.u32.f32 %r20, %f5; cvt.rni.u32.f32 %r21, %f6;\n"
+            "  selp.u32 %r22, %r19, %r21, %p3; selp.u32 %r23, %r21, %r19, %p3;\n"
+            "  mul.lo.u32 %r27, %r22, 188; mad.lo.u32 %r27, %r20, 629, %r27; mad.lo.u32 %r27, %r23, 63, %r27;\n"
+            "  add.u32 %r27, %r27, 512; shr.u32 %r27, %r27, 10; add.u32 %r27, %r27, 64; shl.b32 %r27, %r27, 22;\n"
+            "  add.u32 %r24, %r24, %r22; add.u32 %r25, %r25, %r20; add.u32 %r26, %r26, %r23;\n"
+            "  mul.f32 %f8, %f8, %f16; mul.f32 %f9, %f9, %f16; mul.f32 %f10, %f10, %f16;\n"
+            "  cvt.rni.u32.f32 %r19, %f8; cvt.rni.u32.f32 %r20, %f9; cvt.rni.u32.f32 %r21, %f10;\n"
+            "  selp.u32 %r22, %r19, %r21, %p3; selp.u32 %r23, %r21, %r19, %p3;\n"
+            "  mul.lo.u32 %r28, %r22, 188; mad.lo.u32 %r28, %r20, 629, %r28; mad.lo.u32 %r28, %r23, 63, %r28;\n"
+            "  add.u32 %r28, %r28, 512; shr.u32 %r28, %r28, 10; add.u32 %r28, %r28, 64; shl.b32 %r28, %r28, 6;\n"
+            "  add.u32 %r24, %r24, %r22; add.u32 %r25, %r25, %r20; add.u32 %r26, %r26, %r23;\n"
+            "  mul.f32 %f12, %f12, %f16; mul.f32 %f13, %f13, %f16; mul.f32 %f14, %f14, %f16;\n"
+            "  cvt.rni.u32.f32 %r19, %f12; cvt.rni.u32.f32 %r20, %f13; cvt.rni.u32.f32 %r21, %f14;\n"
+            "  selp.u32 %r22, %r19, %r21, %p3; selp.u32 %r23, %r21, %r19, %p3;\n"
+            "  mul.lo.u32 %r29, %r22, 188; mad.lo.u32 %r29, %r20, 629, %r29; mad.lo.u32 %r29, %r23, 63, %r29;\n"
+            "  add.u32 %r29, %r29, 512; shr.u32 %r29, %r29, 10; add.u32 %r29, %r29, 64; shl.b32 %r29, %r29, 22;\n"
+            "  add.u32 %r24, %r24, %r22; add.u32 %r25, %r25, %r20; add.u32 %r26, %r26, %r23;\n"
+            "  add.u32 %r24, %r24, 2; shr.u32 %r24, %r24, 2;\n"
+            "  add.u32 %r25, %r25, 2; shr.u32 %r25, %r25, 2;\n"
+            "  add.u32 %r26, %r26, 2; shr.u32 %r26, %r26, 2;\n"
+            "  cvt.s32.u32 %s0, %r24; cvt.s32.u32 %s1, %r25; cvt.s32.u32 %s2, %r26;\n"
+            "  mul.lo.s32 %s3, %s0, -104; mad.lo.s32 %s3, %s1, -344, %s3; mad.lo.s32 %s3, %s2, 448, %s3;\n"
+            "  add.s32 %s3, %s3, 512; shr.s32 %s3, %s3, 10; add.s32 %s3, %s3, 512;\n"
+            "  max.s32 %s3, %s3, 0; min.s32 %s3, %s3, 1023;\n"
+            "  mul.lo.s32 %s4, %s0, 448; mad.lo.s32 %s4, %s1, -408, %s4; mad.lo.s32 %s4, %s2, -40, %s4;\n"
+            "  add.s32 %s4, %s4, 512; shr.s32 %s4, %s4, 10; add.s32 %s4, %s4, 512;\n"
+            "  max.s32 %s4, %s4, 0; min.s32 %s4, %s4, 1023;\n"
+            "  or.b32 %r30, %r18, %r27; or.b32 %r31, %r28, %r29;\n"
+            "  cvt.u32.s32 %r32, %s3; shl.b32 %r32, %r32, 6;\n"
+            "  cvt.u32.s32 %r33, %s4; shl.b32 %r33, %r33, 22; or.b32 %r34, %r32, %r33;\n"
+            "  mul.wide.u32 %rd8, %r11, %r1; mul.wide.u32 %rd9, %r8, 2; add.u64 %rd8, %rd8, %rd9; add.u64 %rd8, %rd1, %rd8;\n"
+            "  cvt.u64.u32 %rd10, %r1; add.u64 %rd9, %rd8, %rd10;\n"
+            "  shr.b32 %r35, %r11, 1; mul.wide.u32 %rd10, %r35, %r2; mul.wide.u32 %rd11, %r8, 2; add.u64 %rd10, %rd10, %rd11; add.u64 %rd10, %rd2, %rd10;\n"
+            "  st.global.u32 [%rd8], %r30; st.global.u32 [%rd9], %r31; st.global.u32 [%rd10], %r34;\n"
+            "TSDONE10:\n"
+            "  ret;\n"
             "}\n";
         CUcontext dummy = NULL;
         if (ce->cu.cuCtxPushCurrent(ce->cuda_hwctx->cuda_ctx) == CUDA_SUCCESS) {
@@ -2636,6 +2815,12 @@ static bool init_host_cuda_egl(HostCudaEgl* ce, int w, int h, enum AVPixelFormat
                 }
                 if (ce->cu.cuModuleGetFunction(&ce->tex_to_p010_fn, ce->bgr_mod, "tex_bgrx_to_p010") == CUDA_SUCCESS) {
                     ce->tex_p010_ready = true;
+                }
+                if (ce->cu.cuModuleGetFunction(&ce->tex_to_nv12_scaled_fn, ce->bgr_mod, "tex_bgrx_to_nv12_scaled") == CUDA_SUCCESS) {
+                    ce->tex_nv12_scaled_ready = true;
+                }
+                if (ce->cu.cuModuleGetFunction(&ce->tex_to_p010_scaled_fn, ce->bgr_mod, "tex_bgrx_to_p010_scaled") == CUDA_SUCCESS) {
+                    ce->tex_p010_scaled_ready = true;
                 }
             }
             if (ce->cu.cuEventCreate) {
@@ -3026,46 +3211,163 @@ static void fill_synthetic_cuda_pinned(
     }
 }
 
+static void compute_aspect_fit(
+    int src_w,
+    int src_h,
+    int dst_w,
+    int dst_h,
+    int* out_w,
+    int* out_h,
+    int* out_x,
+    int* out_y
+) {
+    if (src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) {
+        *out_w = dst_w;
+        *out_h = dst_h;
+        *out_x = 0;
+        *out_y = 0;
+        return;
+    }
+    int fw = dst_w;
+    int fh = (int)((double)dst_w * (double)src_h / (double)src_w + 0.5);
+    if (fh > dst_h) {
+        fh = dst_h;
+        fw = (int)((double)dst_h * (double)src_w / (double)src_h + 0.5);
+    }
+    fw &= ~1;
+    fh &= ~1;
+    if (fw < 2) fw = 2;
+    if (fh < 2) fh = 2;
+    if (fw > dst_w) fw = dst_w & ~1;
+    if (fh > dst_h) fh = dst_h & ~1;
+    *out_w = fw;
+    *out_h = fh;
+    *out_x = ((dst_w - fw) / 2) & ~1;
+    *out_y = ((dst_h - fh) / 2) & ~1;
+}
+
+static int launch_cuda_tex_to_nv12_scaled(
+    HostCudaEgl* ce,
+    CUarray src_arr,
+    AVFrame* dst_nv12,
+    int src_w,
+    int src_h,
+    int dst_w,
+    int dst_h,
+    uint32_t swap_rb
+) {
+    if (!ce || !src_arr || !dst_nv12 || !dst_nv12->data[0] || !dst_nv12->data[1]) return -1;
+    if (!ce->cu.cuTexObjectCreate || !ce->cu.cuTexObjectDestroy) return -1;
+
+    bool is_p010 = false;
+    if (dst_nv12->hw_frames_ctx) {
+        AVHWFramesContext* fc = (AVHWFramesContext*)dst_nv12->hw_frames_ctx->data;
+        if (fc && fc->sw_format == AV_PIX_FMT_P010LE) is_p010 = true;
+    }
+    CUfunction kfn = is_p010 ? ce->tex_to_p010_scaled_fn : ce->tex_to_nv12_scaled_fn;
+    if (!kfn) return -1;
+
+    CUDA_RESOURCE_DESC rdesc;
+    memset(&rdesc, 0, sizeof(rdesc));
+    rdesc.resType = CU_RESOURCE_TYPE_ARRAY;
+    rdesc.res.array.hArray = src_arr;
+
+    CUDA_TEXTURE_DESC tdesc;
+    memset(&tdesc, 0, sizeof(tdesc));
+    tdesc.addressMode[0] = CU_TR_ADDRESS_MODE_BORDER;
+    tdesc.addressMode[1] = CU_TR_ADDRESS_MODE_BORDER;
+    tdesc.addressMode[2] = CU_TR_ADDRESS_MODE_BORDER;
+    tdesc.filterMode = CU_TR_FILTER_MODE_LINEAR;
+    tdesc.flags = CU_TRSF_NORMALIZED_COORDINATES;
+
+    CUtexObject tex = 0;
+    if (ce->cu.cuTexObjectCreate(&tex, &rdesc, &tdesc, NULL) != CUDA_SUCCESS || !tex) {
+        return -1;
+    }
+
+    int fit_w = dst_w, fit_h = dst_h, off_x = 0, off_y = 0;
+    compute_aspect_fit(src_w, src_h, dst_w, dst_h, &fit_w, &fit_h, &off_x, &off_y);
+    float off_x_f = (float)off_x;
+    float off_y_f = (float)off_y;
+    float inv_fw = 1.0f / (float)fit_w;
+    float inv_fh = 1.0f / (float)fit_h;
+
+    uint64_t p_tex = (uint64_t)tex;
+    uint64_t p_dy = (uint64_t)(uintptr_t)dst_nv12->data[0];
+    uint32_t p_yp = (uint32_t)dst_nv12->linesize[0];
+    uint64_t p_duv = (uint64_t)(uintptr_t)dst_nv12->data[1];
+    uint32_t p_uvp = (uint32_t)dst_nv12->linesize[1];
+    uint32_t p_w = (uint32_t)dst_w;
+    uint32_t p_h = (uint32_t)dst_h;
+    void* params[] = {
+        &p_tex, &p_dy, &p_yp, &p_duv, &p_uvp, &p_w, &p_h, &swap_rb,
+        &off_x_f, &off_y_f, &inv_fw, &inv_fh
+    };
+    unsigned int gx = ((unsigned int)(dst_w / 2) + 15u) / 16u;
+    unsigned int gy = ((unsigned int)(dst_h / 2) + 15u) / 16u;
+    int rc = -1;
+    if (ce->cu.cuLaunchKernel(
+            kfn,
+            gx > 0 ? gx : 1u, gy > 0 ? gy : 1u, 1u,
+            16u, 16u, 1u,
+            0, ce->cuda_hwctx->stream, params, NULL
+        ) == CUDA_SUCCESS) {
+        sync_cuda_work(ce);
+        rc = 0;
+    }
+    ce->cu.cuTexObjectDestroy(tex);
+    return rc;
+}
+
 static int copy_cu_array_to_cuda_frame(
     HostCudaEgl* ce,
     CUarray arr,
-    int w,
-    int h,
+    int src_w,
+    int src_h,
+    int dst_w,
+    int dst_h,
     uint32_t fourcc,
     AVFrame* dst_cuda_frame
 ) {
+    bool same_size = (src_w == dst_w && src_h == dst_h);
     bool want_nv12 = (ce->nv12_kernel_ready || ce->p010_kernel_ready ||
-                      ce->tex_nv12_ready || ce->tex_p010_ready) &&
+                      ce->tex_nv12_ready || ce->tex_p010_ready ||
+                      ce->tex_nv12_scaled_ready || ce->tex_p010_scaled_ready) &&
                      dst_cuda_frame->data[1] != NULL;
     uint32_t swap_rb = (fourcc == DRM_FORMAT_XBGR8888 || fourcc == DRM_FORMAT_ABGR8888) ? 1u : 0u;
     if (want_nv12) {
         // OpenGL EGLImage textures map DRM_FORMAT_XRGB8888 -> GL_RGBA order (.x=R, .y=G, .z=B)
         // when read via CUtexObject normalized float sampler, whereas XBGR has R/B already swapped.
         uint32_t tex_swap = (fourcc == DRM_FORMAT_XBGR8888 || fourcc == DRM_FORMAT_ABGR8888) ? 0u : 1u;
-        if (launch_cuda_tex_to_nv12(ce, arr, dst_cuda_frame, w, h, tex_swap) == 0) {
-            return 0;
+        if (same_size) {
+            if (launch_cuda_tex_to_nv12(ce, arr, dst_cuda_frame, dst_w, dst_h, tex_swap) == 0) {
+                return 0;
+            }
+        } else {
+            return launch_cuda_tex_to_nv12_scaled(ce, arr, dst_cuda_frame, src_w, src_h, dst_w, dst_h, tex_swap);
         }
-        if (ensure_cuda_dev_bgr(ce, w, h) == 0) {
+        if (same_size && ensure_cuda_dev_bgr(ce, dst_w, dst_h) == 0) {
             CUDA_MEMCPY2D cpy = {0};
             cpy.srcMemoryType = CU_MEMORYTYPE_ARRAY;
             cpy.srcArray = arr;
             cpy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
             cpy.dstDevice = ce->dev_bgr;
             cpy.dstPitch = (size_t)ce->dev_bgr_pitch;
-            cpy.WidthInBytes = (size_t)w * 4;
-            cpy.Height = (size_t)h;
+            cpy.WidthInBytes = (size_t)dst_w * 4;
+            cpy.Height = (size_t)dst_h;
             CUresult mr = ce->cu.cuMemcpy2DAsync
                 ? ce->cu.cuMemcpy2DAsync(&cpy, ce->cuda_hwctx->stream)
                 : ce->cu.cuMemcpy2D(&cpy);
             if (mr == CUDA_SUCCESS) {
                 uint32_t mode = swap_rb | (fourcc == DRM_FORMAT_XBGR2101010 ? 2u : 0u);
-                if (launch_cuda_bgrx_to_nv12(ce, ce->dev_bgr, ce->dev_bgr_pitch, dst_cuda_frame, w, h, mode) == 0) {
+                if (launch_cuda_bgrx_to_nv12(ce, ce->dev_bgr, ce->dev_bgr_pitch, dst_cuda_frame, dst_w, dst_h, mode) == 0) {
                     sync_cuda_work(ce);
                     return 0;
                 }
             }
         }
     }
+    if (!same_size) return -1;
 
     CUDA_MEMCPY2D cpy = {0};
     cpy.srcMemoryType = CU_MEMORYTYPE_ARRAY;
@@ -3073,8 +3375,8 @@ static int copy_cu_array_to_cuda_frame(
     cpy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
     cpy.dstDevice = (CUdeviceptr)dst_cuda_frame->data[0];
     cpy.dstPitch = (size_t)dst_cuda_frame->linesize[0];
-    cpy.WidthInBytes = (size_t)w * 4;
-    cpy.Height = (size_t)h;
+    cpy.WidthInBytes = (size_t)dst_w * 4;
+    cpy.Height = (size_t)dst_h;
     CUresult mr = ce->cu.cuMemcpy2DAsync
         ? ce->cu.cuMemcpy2DAsync(&cpy, ce->cuda_hwctx->stream)
         : ce->cu.cuMemcpy2D(&cpy);
@@ -3090,6 +3392,8 @@ static int dmabuf_import_to_cuda_frame(
     int dmabuf_fd,
     int w,
     int h,
+    int dst_w,
+    int dst_h,
     int stride,
     int offset,
     uint32_t fourcc,
@@ -3124,7 +3428,7 @@ static int dmabuf_import_to_cuda_frame(
             if (ce->cu.cuGraphicsMapResources(1, &slot->res, ce->cuda_hwctx->stream) == CUDA_SUCCESS) {
                 CUarray arr = NULL;
                 if (ce->cu.cuGraphicsSubResourceGetMappedArray(&arr, slot->res, 0, 0) == CUDA_SUCCESS && arr) {
-                    rc = copy_cu_array_to_cuda_frame(ce, arr, w, h, fourcc, dst_cuda_frame);
+                    rc = copy_cu_array_to_cuda_frame(ce, arr, w, h, dst_w, dst_h, fourcc, dst_cuda_frame);
                 }
                 ce->cu.cuGraphicsUnmapResources(1, &slot->res, ce->cuda_hwctx->stream);
             }
@@ -3207,7 +3511,7 @@ static int dmabuf_import_to_cuda_frame(
             if (ce->cu.cuGraphicsMapResources(1, &res, ce->cuda_hwctx->stream) == CUDA_SUCCESS) {
                 CUarray arr = NULL;
                 if (ce->cu.cuGraphicsSubResourceGetMappedArray(&arr, res, 0, 0) == CUDA_SUCCESS && arr) {
-                    rc = copy_cu_array_to_cuda_frame(ce, arr, w, h, fourcc, dst_cuda_frame);
+                    rc = copy_cu_array_to_cuda_frame(ce, arr, w, h, dst_w, dst_h, fourcc, dst_cuda_frame);
                 }
                 ce->cu.cuGraphicsUnmapResources(1, &res, ce->cuda_hwctx->stream);
             }
@@ -3257,8 +3561,8 @@ static int cuda_ingest_dmabuf_frame(
     if (out_zerocopy) *out_zerocopy = false;
     if (!ce || dfd < 0 || !dst_cuda_frame) return -1;
 
-    if (dw == dst_w && dh == dst_h &&
-        dmabuf_import_to_cuda_frame(ce, dfd, dw, dh, dstride, doff, dfourcc, dmod, dst_cuda_frame) == 0) {
+    if (dw > 0 && dh > 0 &&
+        dmabuf_import_to_cuda_frame(ce, dfd, dw, dh, dst_w, dst_h, dstride, doff, dfourcc, dmod, dst_cuda_frame) == 0) {
         if (out_zerocopy) *out_zerocopy = true;
         return 0;
     }
@@ -3334,19 +3638,51 @@ static int cuda_ingest_dmabuf_frame(
     ioctl(dfd, DMA_BUF_IOCTL_SYNC, &sync_start);
 #endif
     int rc = -1;
-    int cw = dw < dst_w ? dw : dst_w;
-    int ch = dh < dst_h ? dh : dst_h;
     uint8_t* pin = ensure_cuda_pinned(ce, (size_t)dst_w * (size_t)dst_h * 4);
     if (pin) {
-        if (cw < dst_w || ch < dst_h) memset(pin, 0, (size_t)dst_w * (size_t)dst_h * 4);
         const uint8_t* src_base = (const uint8_t*)mapped + doff;
-        for (int y = 0; y < ch; y++) {
-            memcpy(pin + (size_t)y * (size_t)dst_w * 4,
-                   src_base + (size_t)y * (size_t)dstride,
-                   (size_t)cw * 4);
-        }
         uint32_t mode = ((dfourcc == DRM_FORMAT_XBGR8888 || dfourcc == DRM_FORMAT_ABGR8888 || dfourcc == DRM_FORMAT_XBGR2101010) ? 1u : 0u) |
                         (dfourcc == DRM_FORMAT_XBGR2101010 ? 2u : 0u);
+        if (dw == dst_w && dh == dst_h) {
+            for (int y = 0; y < dst_h; y++) {
+                memcpy(pin + (size_t)y * (size_t)dst_w * 4,
+                       src_base + (size_t)y * (size_t)dstride,
+                       (size_t)dst_w * 4);
+            }
+        } else {
+            enum AVPixelFormat sfmt =
+                (dfourcc == DRM_FORMAT_XBGR8888 || dfourcc == DRM_FORMAT_ABGR8888) ? AV_PIX_FMT_RGB0 :
+                (dfourcc == DRM_FORMAT_XBGR2101010 || dfourcc == DRM_FORMAT_ARGB2101010) ? AV_PIX_FMT_X2BGR10LE :
+                AV_PIX_FMT_BGR0;
+            enum AVPixelFormat dfmt = (sfmt == AV_PIX_FMT_RGB0) ? AV_PIX_FMT_RGB0 : AV_PIX_FMT_BGR0;
+            if (dfmt == AV_PIX_FMT_BGR0) mode = 0u;
+            int fit_w = dst_w, fit_h = dst_h, off_x = 0, off_y = 0;
+            compute_aspect_fit(dw, dh, dst_w, dst_h, &fit_w, &fit_h, &off_x, &off_y);
+            if (off_x > 0 || off_y > 0 || fit_w < dst_w || fit_h < dst_h) {
+                memset(pin, 0, (size_t)dst_w * (size_t)dst_h * 4);
+            }
+            if (!ce->scale_sws || ce->scale_sws_sw != dw || ce->scale_sws_sh != dh ||
+                ce->scale_sws_dw != fit_w || ce->scale_sws_dh != fit_h ||
+                ce->scale_sws_src_fmt != sfmt || ce->scale_sws_dst_fmt != dfmt) {
+                if (ce->scale_sws) sws_freeContext(ce->scale_sws);
+                ce->scale_sws = sws_getContext(
+                    dw, dh, sfmt, fit_w, fit_h, dfmt, SWS_FAST_BILINEAR, NULL, NULL, NULL
+                );
+                ce->scale_sws_sw = dw;
+                ce->scale_sws_sh = dh;
+                ce->scale_sws_dw = fit_w;
+                ce->scale_sws_dh = fit_h;
+                ce->scale_sws_src_fmt = sfmt;
+                ce->scale_sws_dst_fmt = dfmt;
+            }
+            if (ce->scale_sws) {
+                const uint8_t* src_sl[1] = { src_base };
+                int src_st[1] = { dstride };
+                uint8_t* dst_sl[1] = { pin + (size_t)off_y * (size_t)dst_w * 4 + (size_t)off_x * 4 };
+                int dst_st[1] = { dst_w * 4 };
+                sws_scale(ce->scale_sws, src_sl, src_st, 0, dh, dst_sl, dst_st);
+            }
+        }
         if ((cuda_sw_fmt == AV_PIX_FMT_NV12 || cuda_sw_fmt == AV_PIX_FMT_P010LE) &&
             dst_cuda_frame->data[1]) {
             rc = upload_pinned_bgrx_via_kernel(ce, pin, dst_w * 4, dst_w, dst_h, mode, dst_cuda_frame);
@@ -4716,19 +5052,51 @@ static void* video_worker_fn(void* arg) {
                     close(dfd);
                 } else if (enc->pix_fmt == AV_PIX_FMT_CUDA && pw_ctx->frame_buf && pw_ctx->frame_w > 0 && pw_ctx->frame_h > 0) {
                     enum AVPixelFormat src_fmt = spa_to_av_pix_fmt(pw_ctx->spa_format);
-                    int cw = pw_ctx->frame_w < w ? pw_ctx->frame_w : w;
-                    int ch = pw_ctx->frame_h < h ? pw_ctx->frame_h : h;
+                    int fw = pw_ctx->frame_w;
+                    int fh = pw_ctx->frame_h;
+                    int fstride = pw_ctx->frame_stride;
                     if (src_fmt == AV_PIX_FMT_NV12 && cuda_sw_fmt == AV_PIX_FMT_NV12) {
-                        const uint8_t* src_y = pw_ctx->frame_buf;
-                        const uint8_t* src_uv = pw_ctx->frame_buf + (size_t)pw_ctx->frame_h * (size_t)pw_ctx->frame_stride;
                         uint8_t* pin = ensure_cuda_pinned(&cuda_egl, (size_t)w * (size_t)h * 3 / 2);
                         if (pin) {
-                            for (int y = 0; y < ch; y++) {
-                                memcpy(pin + (size_t)y * (size_t)w, src_y + (size_t)y * (size_t)pw_ctx->frame_stride, (size_t)cw);
-                            }
+                            const uint8_t* src_y = pw_ctx->frame_buf;
+                            const uint8_t* src_uv = pw_ctx->frame_buf + (size_t)fh * (size_t)fstride;
                             uint8_t* pin_uv = pin + (size_t)w * (size_t)h;
-                            for (int y = 0; y < ch / 2; y++) {
-                                memcpy(pin_uv + (size_t)y * (size_t)w, src_uv + (size_t)y * (size_t)pw_ctx->frame_stride, (size_t)cw);
+                            if (fw == w && fh == h) {
+                                for (int y = 0; y < h; y++) {
+                                    memcpy(pin + (size_t)y * (size_t)w, src_y + (size_t)y * (size_t)fstride, (size_t)w);
+                                }
+                                for (int y = 0; y < h / 2; y++) {
+                                    memcpy(pin_uv + (size_t)y * (size_t)w, src_uv + (size_t)y * (size_t)fstride, (size_t)w);
+                                }
+                            } else {
+                                int fit_w = w, fit_h = h, off_x = 0, off_y = 0;
+                                compute_aspect_fit(fw, fh, w, h, &fit_w, &fit_h, &off_x, &off_y);
+                                if (off_x > 0 || off_y > 0 || fit_w < w || fit_h < h) {
+                                    memset(pin, 16, (size_t)w * (size_t)h);
+                                    memset(pin_uv, 128, (size_t)w * (size_t)h / 2);
+                                }
+                                if (!cuda_egl.scale_sws || cuda_egl.scale_sws_sw != fw || cuda_egl.scale_sws_sh != fh ||
+                                    cuda_egl.scale_sws_dw != fit_w || cuda_egl.scale_sws_dh != fit_h ||
+                                    cuda_egl.scale_sws_src_fmt != AV_PIX_FMT_NV12 || cuda_egl.scale_sws_dst_fmt != AV_PIX_FMT_NV12) {
+                                    if (cuda_egl.scale_sws) sws_freeContext(cuda_egl.scale_sws);
+                                    cuda_egl.scale_sws = sws_getContext(
+                                        fw, fh, AV_PIX_FMT_NV12, fit_w, fit_h, AV_PIX_FMT_NV12,
+                                        SWS_FAST_BILINEAR, NULL, NULL, NULL
+                                    );
+                                    cuda_egl.scale_sws_sw = fw; cuda_egl.scale_sws_sh = fh;
+                                    cuda_egl.scale_sws_dw = fit_w; cuda_egl.scale_sws_dh = fit_h;
+                                    cuda_egl.scale_sws_src_fmt = AV_PIX_FMT_NV12; cuda_egl.scale_sws_dst_fmt = AV_PIX_FMT_NV12;
+                                }
+                                if (cuda_egl.scale_sws) {
+                                    const uint8_t* src_sl[2] = { src_y, src_uv };
+                                    int src_st[2] = { fstride, fstride };
+                                    uint8_t* dst_sl[2] = {
+                                        pin + (size_t)off_y * (size_t)w + (size_t)off_x,
+                                        pin_uv + (size_t)(off_y / 2) * (size_t)w + (size_t)off_x
+                                    };
+                                    int dst_st[2] = { w, w };
+                                    sws_scale(cuda_egl.scale_sws, src_sl, src_st, 0, fh, dst_sl, dst_st);
+                                }
                             }
                             pw_ctx->frame_updated = false;
                             pthread_mutex_unlock(&pw_ctx->frame_lock);
@@ -4741,14 +5109,43 @@ static void* video_worker_fn(void* arg) {
                     } else {
                         uint8_t* pin = ensure_cuda_pinned(&cuda_egl, (size_t)w * (size_t)h * 4);
                         if (pin && (src_fmt == AV_PIX_FMT_BGR0 || src_fmt == AV_PIX_FMT_RGB0 || src_fmt == AV_PIX_FMT_X2BGR10LE)) {
-                            for (int y = 0; y < ch; y++) {
-                                memcpy(pin + (size_t)y * (size_t)w * 4, pw_ctx->frame_buf + (size_t)y * (size_t)pw_ctx->frame_stride, (size_t)cw * 4);
+                            uint32_t mode = (src_fmt == AV_PIX_FMT_RGB0 ? 1u : 0u) |
+                                            (src_fmt == AV_PIX_FMT_X2BGR10LE ? 2u : 0u);
+                            if (fw == w && fh == h) {
+                                for (int y = 0; y < h; y++) {
+                                    memcpy(pin + (size_t)y * (size_t)w * 4, pw_ctx->frame_buf + (size_t)y * (size_t)fstride, (size_t)w * 4);
+                                }
+                            } else {
+                                enum AVPixelFormat dfmt = (src_fmt == AV_PIX_FMT_RGB0) ? AV_PIX_FMT_RGB0 : AV_PIX_FMT_BGR0;
+                                if (dfmt == AV_PIX_FMT_BGR0) mode = 0u;
+                                int fit_w = w, fit_h = h, off_x = 0, off_y = 0;
+                                compute_aspect_fit(fw, fh, w, h, &fit_w, &fit_h, &off_x, &off_y);
+                                if (off_x > 0 || off_y > 0 || fit_w < w || fit_h < h) {
+                                    memset(pin, 0, (size_t)w * (size_t)h * 4);
+                                }
+                                if (!cuda_egl.scale_sws || cuda_egl.scale_sws_sw != fw || cuda_egl.scale_sws_sh != fh ||
+                                    cuda_egl.scale_sws_dw != fit_w || cuda_egl.scale_sws_dh != fit_h ||
+                                    cuda_egl.scale_sws_src_fmt != src_fmt || cuda_egl.scale_sws_dst_fmt != dfmt) {
+                                    if (cuda_egl.scale_sws) sws_freeContext(cuda_egl.scale_sws);
+                                    cuda_egl.scale_sws = sws_getContext(
+                                        fw, fh, src_fmt, fit_w, fit_h, dfmt,
+                                        SWS_FAST_BILINEAR, NULL, NULL, NULL
+                                    );
+                                    cuda_egl.scale_sws_sw = fw; cuda_egl.scale_sws_sh = fh;
+                                    cuda_egl.scale_sws_dw = fit_w; cuda_egl.scale_sws_dh = fit_h;
+                                    cuda_egl.scale_sws_src_fmt = src_fmt; cuda_egl.scale_sws_dst_fmt = dfmt;
+                                }
+                                if (cuda_egl.scale_sws) {
+                                    const uint8_t* src_sl[1] = { pw_ctx->frame_buf };
+                                    int src_st[1] = { fstride };
+                                    uint8_t* dst_sl[1] = { pin + (size_t)off_y * (size_t)w * 4 + (size_t)off_x * 4 };
+                                    int dst_st[1] = { w * 4 };
+                                    sws_scale(cuda_egl.scale_sws, src_sl, src_st, 0, fh, dst_sl, dst_st);
+                                }
                             }
                             pw_ctx->frame_updated = false;
                             pthread_mutex_unlock(&pw_ctx->frame_lock);
                             if ((cuda_egl.nv12_kernel_ready || cuda_egl.p010_kernel_ready) && enc_frame->data[1]) {
-                                uint32_t mode = (src_fmt == AV_PIX_FMT_RGB0 ? 1u : 0u) |
-                                                (src_fmt == AV_PIX_FMT_X2BGR10LE ? 2u : 0u);
                                 upload_pinned_bgrx_via_kernel(
                                     &cuda_egl, pin, w * 4, w, h, mode, enc_frame
                                 );
@@ -5999,6 +6396,7 @@ int lantern_host_start(const LanternHostConfig* cfg) {
     g_host.cfg = *cfg;
     g_host.cfg.bind_ip = g_host.bind_ip_buf;
     g_host.cfg.portal_token_path = g_host.portal_token_path_buf;
+    atomic_store(&g_host.capture_source, cfg->capture_source);
     enet_initialize();
 
     const char* ip = g_host.bind_ip_buf;
@@ -6124,6 +6522,19 @@ void lantern_host_set_web_bitrate(int bitrate_kbps) {
 
 void lantern_host_request_idr(void) {
     atomic_store(&g_host.idr_requested, true);
+}
+
+void lantern_host_set_capture_source(int source_mode) {
+    atomic_store(&g_host.capture_source, source_mode);
+    pthread_mutex_lock(&g_host.lock);
+    bool restart_web = atomic_load(&g_host.session_active) && g_host.web_stream_only;
+    if (atomic_load(&g_host.session_active)) {
+        stop_active_media_locked();
+        if (restart_web) {
+            start_active_media_ex(true);
+        }
+    }
+    pthread_mutex_unlock(&g_host.lock);
 }
 
 void lantern_host_inject_web_input(int kind, int a, int b) {
@@ -7404,7 +7815,7 @@ int lantern_host_test_pipewire_live_dmabuf_soak(
                 gbm_bo_unmap(nv_bo, md);
             }
             if (nv_fd >= 0) {
-                int zc_rc = dmabuf_import_to_cuda_frame(&ce, nv_fd, cur_w, cur_h, (int)nv_stride, 0,
+                int zc_rc = dmabuf_import_to_cuda_frame(&ce, nv_fd, cur_w, cur_h, cur_w, cur_h, (int)nv_stride, 0,
                                                         DRM_FORMAT_XRGB8888, nv_mod, hw_frame);
                 uint8_t nv_uv[2] = {0, 0};
                 if (zc_rc == 0 && ce.cu.cuCtxPushCurrent && ce.cuda_hwctx) {

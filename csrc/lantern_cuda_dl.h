@@ -56,6 +56,8 @@ typedef enum CUfilter_mode_enum {
     CU_TR_FILTER_MODE_LINEAR = 1
 } CUfilter_mode;
 
+#define CU_TRSF_NORMALIZED_COORDINATES 0x02
+
 typedef struct CUDA_ARRAY_DESCRIPTOR_st {
     size_t Width;
     size_t Height;

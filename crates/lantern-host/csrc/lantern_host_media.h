@@ -17,6 +17,7 @@ typedef struct LanternHostConfig {
     bool synthetic;
     int fec_percentage;
     const char* portal_token_path;
+    int capture_source;
 } LanternHostConfig;
 
 typedef struct LanternHostSessionLaunch {
@@ -59,6 +60,7 @@ void lantern_host_set_frame_cb(LanternHostFrameCb cb, void* user);
 int lantern_host_start_web_stream(int width, int height, int fps, int bitrate_kbps, int video_fmt);
 void lantern_host_set_web_bitrate(int bitrate_kbps);
 void lantern_host_request_idr(void);
+void lantern_host_set_capture_source(int source_mode);
 void lantern_host_set_clipboard(const char* utf8, int len);
 int lantern_host_get_clipboard(char* out_buf, int out_cap, uint32_t* out_seq);
 void lantern_host_inject_web_input(int kind, int a, int b);

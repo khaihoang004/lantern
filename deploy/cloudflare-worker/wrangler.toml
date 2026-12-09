@@ -12,3 +12,10 @@ bindings = [
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["RoomCoordinator"]
+
+[previews]
+
+[previews.durable_objects]
+bindings = [
+  { name = "ROOMS", class_name = "RoomCoordinator" }
+]

@@ -25,6 +25,31 @@ enum ShareModeChoice {
     Meeting,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureSourceChoice {
+    FullScreen,
+    AppWindow,
+    PickEachTime,
+}
+
+impl CaptureSourceChoice {
+    fn as_api_str(self) -> &'static str {
+        match self {
+            Self::FullScreen => "monitor",
+            Self::AppWindow => "window",
+            Self::PickEachTime => "pick",
+        }
+    }
+
+    fn label_vi(self) -> &'static str {
+        match self {
+            Self::FullScreen => "Toàn màn hình",
+            Self::AppWindow => "Cửa sổ ứng dụng",
+            Self::PickEachTime => "Hỏi mỗi lần phát",
+        }
+    }
+}
+
 enum ActiveStage {
     Console,
     WanRemote {
@@ -128,6 +153,7 @@ struct LanternDesktopApp {
     tab: NavTab,
     dark_mode: bool,
     share_mode: ShareModeChoice,
+    capture_source: CaptureSourceChoice,
     stage: ActiveStage,
 
     // Cached backend snapshots
@@ -263,6 +289,7 @@ impl LanternDesktopApp {
             tab: NavTab::Connect,
             dark_mode: true,
             share_mode: ShareModeChoice::RemoteControl,
+            capture_source: CaptureSourceChoice::FullScreen,
             stage: ActiveStage::Console,
             snapshot: None,
             devices: Vec::new(),
@@ -676,7 +703,9 @@ impl LanternDesktopApp {
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
+        let mut need_state_refresh = false;
         while let Ok(ev) = self.evt_rx.try_recv() {
+            ctx.request_repaint();
             match ev {
                 UiEvent::StateSnapshot(v) => {
                     if self.guest_name_input.is_empty() {
@@ -724,7 +753,10 @@ impl LanternDesktopApp {
                 }
                 UiEvent::StatusMsg(slot, msg) => match slot.as_str() {
                     "quick" => self.quick_status = msg,
-                    "host" => self.host_status = msg,
+                    "host" => {
+                        self.host_status = msg;
+                        need_state_refresh = true;
+                    }
                     "room_create" => self.room_create_status = msg,
                     "room_join" => self.room_join_status = msg,
                     "devices" => self.devices_status = msg,
@@ -762,6 +794,9 @@ impl LanternDesktopApp {
                     };
                 }
             }
+        }
+        if need_state_refresh {
+            self.refresh_state();
         }
     }
 
@@ -1077,11 +1112,25 @@ impl LanternDesktopApp {
                     ui.selectable_value(&mut self.share_mode, ShareModeChoice::Present, "📽 Trình chiếu (Chỉ xem)");
                     ui.selectable_value(&mut self.share_mode, ShareModeChoice::Meeting, "👥 Tạo Phòng họp");
                 });
+                ui.horizontal(|ui| {
+                    ui.label("Nguồn phát:");
+                    let prev_src = self.capture_source;
+                    ui.selectable_value(&mut self.capture_source, CaptureSourceChoice::FullScreen, "🖥 Toàn màn hình");
+                    ui.selectable_value(&mut self.capture_source, CaptureSourceChoice::AppWindow, "🪟 Cửa sổ ứng dụng");
+                    ui.selectable_value(&mut self.capture_source, CaptureSourceChoice::PickEachTime, "🎯 Hỏi mỗi lần");
+                    if host_running && self.capture_source != prev_src {
+                        let mode = self.capture_source.as_api_str();
+                        self.call_api("POST", "/api/host/capture-source".into(), Some(serde_json::json!({ "source": mode })), |_, _| {});
+                        self.host_status = format!("Đã chuyển nguồn phát: {}", self.capture_source.label_vi());
+                    }
+                });
                 ui.add_space(6.0);
                 if !host_running {
                     if ui.button("▶ Bắt đầu chia sẻ").clicked() {
                         if self.share_mode == ShareModeChoice::Meeting {
                             self.host_status = "Đang tạo Phòng họp...".into();
+                            let cap_src = self.capture_source.as_api_str();
+                            self.call_api("POST", "/api/host/capture-source".into(), Some(serde_json::json!({ "source": cap_src })), |_, _| {});
                             self.call_api(
                                 "POST",
                                 "/api/rooms/create".into(),
@@ -1107,11 +1156,16 @@ impl LanternDesktopApp {
                             } else {
                                 "remote_control"
                             };
+                            let cap_src = self.capture_source.as_api_str();
                             self.host_status = "Đang khởi động Host & đăng ký mã 9 số...".into();
                             self.call_api(
                                 "POST",
                                 "/api/host/quick-share".into(),
-                                Some(serde_json::json!({ "synthetic": false, "room_mode": mode_str })),
+                                Some(serde_json::json!({
+                                    "synthetic": false,
+                                    "room_mode": mode_str,
+                                    "capture_source": cap_src,
+                                })),
                                 |res, tx| {
                                     let msg = match res {
                                         Ok(v) => format!(
@@ -1127,23 +1181,50 @@ impl LanternDesktopApp {
                         }
                     }
                 } else {
-                    if ui.button("⏹ Dừng chia sẻ").clicked() {
-                        self.call_api("POST", "/api/host/stop".into(), Some(serde_json::json!({})), |_, _| {});
-                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("⏹ Dừng chia sẻ").clicked() {
+                            self.call_api("POST", "/api/host/stop".into(), Some(serde_json::json!({})), |_, tx| {
+                                let _ = tx.send(UiEvent::StatusMsg("host".into(), "Đã dừng chia sẻ.".into()));
+                            });
+                        }
+                        if ui.button("🔄 Chọn lại màn hình / cửa sổ").clicked() {
+                            self.call_api("POST", "/api/host/capture-source".into(), Some(serde_json::json!({ "source": "pick" })), |_, _| {});
+                            self.host_status = "Sẵn sàng mở hộp thoại chọn màn hình / cửa sổ.".into();
+                        }
+                    });
                     ui.add_space(6.0);
                     ui.group(|ui| {
-                        ui.label(format!("Mã phòng P2P:  {}", format_9_code(host_code)));
-                        ui.label(format!("PIN:  {host_pin}"));
                         ui.horizontal(|ui| {
-                            if ui.button("Copy mã").clicked() && !host_code.is_empty() {
-                                ctx_copy(ui.ctx(), host_code);
-                                self.host_status = format!("Đã copy mã {}", format_9_code(host_code));
-                            }
-                            if ui.button("Copy Link Web (Phụ)").clicked() {
-                                if let Some(u) = snap.get("invite_url").and_then(|x| x.as_str()) {
-                                    ctx_copy(ui.ctx(), u);
-                                    self.host_status = format!("Đã copy link Web phụ: {u}");
-                                }
+                            ui.vertical(|ui| {
+                                ui.label(format!("Mã phòng P2P:  {}", format_9_code(host_code)));
+                                ui.label(format!("PIN:  {host_pin}"));
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if ui.button("Copy mã").clicked() && !host_code.is_empty() {
+                                        ctx_copy(ui.ctx(), host_code);
+                                        self.host_status = format!("Đã copy mã {}", format_9_code(host_code));
+                                    }
+                                    if ui.button("Copy Mã + PIN").clicked() && !host_code.is_empty() {
+                                        ctx_copy(
+                                            ui.ctx(),
+                                            &format!("Mã: {} | PIN: {host_pin}", format_9_code(host_code)),
+                                        );
+                                        self.host_status = "Đã copy Mã + PIN".into();
+                                    }
+                                });
+                            });
+                            if !host_code.is_empty() {
+                                ui.add_space(10.0);
+                                ui.vertical_centered(|ui| {
+                                    let payload = crate::qr::build_join_qr_payload(
+                                        host_code,
+                                        host_pin,
+                                        self.coord_url_input.trim(),
+                                        crate::DEFAULT_COORD_URL,
+                                    );
+                                    draw_qr_box(ui, &payload, 128.0);
+                                    ui.small("Quét QR bằng Android");
+                                });
                             }
                         });
                     });
@@ -1200,6 +1281,7 @@ impl LanternDesktopApp {
                                     "coord_url": self.coord_url_input.trim(),
                                     "device_code": digits,
                                     "pin": pin,
+                                    "force_wan": true,
                                 })),
                                 |res, tx| match res {
                                     Ok(v) => {
@@ -1682,7 +1764,7 @@ impl LanternDesktopApp {
                 ("public_stun", "Hỏi STUN công cộng (Google/Cloudflare — Mặc định BẬT, 0 media)", "UDP: stun.l.google.com, stun.cloudflare.com", "Dò IP:Port công cộng để đục lỗ UDP P2P."),
                 ("router_portmap", "Mở port Router cục bộ (UPnP IGD / NAT-PMP)", "LAN Gateway: UPnP / NAT-PMP", "Ánh xạ port UDP tạm thời trên Router."),
                 ("other_vpn_overlays", "Hiển thị/Quảng bá VPN ngoài (ZeroTier / WireGuard)", "Interface: zt*, wg*", "Cho phép sử dụng IP VPN ngoài."),
-                ("github_updates", "Kiểm tra & Tải cập nhật từ GitHub Releases", "HTTPS: https://github.com/khaihoang004/latern", "Tải manifest & bộ cài có chữ ký Ed25519."),
+                ("github_updates", "Kiểm tra & Tải cập nhật từ GitHub Releases", "HTTPS: https://github.com/khaihoang004/lantern", "Tải manifest & bộ cài có chữ ký Ed25519."),
             ] {
                 let mut cur_val = c[key].as_bool().unwrap_or(false);
                 if ui.checkbox(&mut cur_val, label).changed() {
@@ -1744,7 +1826,7 @@ impl LanternDesktopApp {
                     } else {
                         self.pending_consent = Some(PendingConsent {
                             title: "Cho phép kết nối GitHub Releases?".into(),
-                            target: "HTTPS: https://github.com/khaihoang004/latern/releases".into(),
+                            target: "HTTPS: https://github.com/khaihoang004/lantern/releases".into(),
                             detail: "Kiểm tra phiên bản mới từ GitHub Releases (latest.json).".into(),
                             on_confirm: ConsentAction::GithubCheck,
                         });
@@ -1756,7 +1838,7 @@ impl LanternDesktopApp {
                     } else {
                         self.pending_consent = Some(PendingConsent {
                             title: "Cho phép tải bộ cài từ GitHub Releases?".into(),
-                            target: "HTTPS: https://github.com/khaihoang004/latern/releases".into(),
+                            target: "HTTPS: https://github.com/khaihoang004/lantern/releases".into(),
                             detail: "Tải bản mới kèm xác minh Ed25519 + SHA-256.".into(),
                             on_confirm: ConsentAction::GithubInstall,
                         });
@@ -1889,6 +1971,26 @@ impl LanternDesktopApp {
         });
 
         egui::SidePanel::right("room_sidebar").default_width(300.0).show(ctx, |ui| {
+            ui.collapsing("📱 Mã QR mời vào phòng", |ui| {
+                let payload = crate::qr::build_join_qr_payload(
+                    room_code,
+                    self.room_create_pin.trim(),
+                    self.coord_url_input.trim(),
+                    crate::DEFAULT_COORD_URL,
+                );
+                draw_qr_box(ui, &payload, 132.0);
+                ui.horizontal(|ui| {
+                    ui.small("Nguồn chiếu:");
+                    let prev_src = self.capture_source;
+                    ui.selectable_value(&mut self.capture_source, CaptureSourceChoice::FullScreen, "Màn hình");
+                    ui.selectable_value(&mut self.capture_source, CaptureSourceChoice::AppWindow, "Cửa sổ");
+                    if self.capture_source != prev_src {
+                        let mode = self.capture_source.as_api_str();
+                        self.call_api("POST", "/api/host/capture-source".into(), Some(serde_json::json!({ "source": mode })), |_, _| {});
+                    }
+                });
+            });
+            ui.separator();
             if is_owner {
                 ui.strong("Quản trị Chủ phòng");
                 let mut any = allow_anyone;
@@ -2142,6 +2244,32 @@ impl LanternDesktopApp {
 
 fn ctx_copy(ctx: &egui::Context, text: &str) {
     ctx.copy_text(text.to_string());
+}
+
+fn draw_qr_box(ui: &mut egui::Ui, payload: &str, box_px: f32) {
+    let Some(qr) = crate::qr::encode_qr(payload) else {
+        ui.small("QR quá dài");
+        return;
+    };
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(box_px, box_px), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, egui::Color32::WHITE);
+    let quiet = 2.0f32;
+    let total_mods = qr.size as f32 + quiet * 2.0;
+    let cell = box_px / total_mods;
+    let ox = rect.left() + quiet * cell;
+    let oy = rect.top() + quiet * cell;
+    for r in 0..qr.size {
+        for c in 0..qr.size {
+            if qr.get(r, c) {
+                let cr = egui::Rect::from_min_size(
+                    egui::pos2(ox + c as f32 * cell, oy + r as f32 * cell),
+                    egui::vec2(cell + 0.35, cell + 0.35),
+                );
+                painter.rect_filled(cr, 0.0, egui::Color32::BLACK);
+            }
+        }
+    }
 }
 
 pub fn run_native_app(state: AppState, rt: tokio::runtime::Handle, base_url: String) -> anyhow::Result<()> {

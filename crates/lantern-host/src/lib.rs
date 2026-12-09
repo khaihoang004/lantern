@@ -45,6 +45,7 @@ struct LanternHostConfigC {
     synthetic: bool,
     fec_percentage: c_int,
     portal_token_path: *const c_char,
+    capture_source: c_int,
 }
 
 #[repr(C)]
@@ -105,6 +106,7 @@ extern "C" {
     ) -> c_int;
     fn lantern_host_set_web_bitrate(bitrate_kbps: c_int);
     fn lantern_host_request_idr();
+    fn lantern_host_set_capture_source(source_mode: c_int);
     fn lantern_host_inject_web_input(kind: c_int, a: c_int, b: c_int);
     fn lantern_host_inject_web_gamepad(
         idx: c_int,
@@ -254,6 +256,7 @@ pub struct HostOptions {
     pub synthetic: bool,
     pub fec_percentage: i32,
     pub advertise_mdns: bool,
+    pub capture_source: i32,
 }
 
 impl Default for HostOptions {
@@ -264,6 +267,7 @@ impl Default for HostOptions {
             synthetic: false,
             fec_percentage: 20,
             advertise_mdns: true,
+            capture_source: 0,
         }
     }
 }
@@ -302,6 +306,7 @@ impl LanternHostService {
             synthetic: opts.synthetic,
             fec_percentage: opts.fec_percentage,
             portal_token_path: token_path.as_ptr(),
+            capture_source: opts.capture_source as c_int,
         };
         let rc = unsafe { lantern_host_start(&cfg) };
         if rc != 0 {
@@ -383,6 +388,10 @@ impl LanternHostService {
 
     pub fn request_idr(&self) {
         unsafe { lantern_host_request_idr() };
+    }
+
+    pub fn set_capture_source(&self, mode: i32) {
+        unsafe { lantern_host_set_capture_source(mode as c_int) };
     }
 
     pub fn inject_web_input(&self, kind: i32, a: i32, b: i32) {
@@ -708,6 +717,7 @@ mod tests {
             synthetic: true,
             fec_percentage: 20,
             advertise_mdns: false,
+            capture_source: 0,
         };
         if let Ok(svc) = LanternHostService::start(cfg) {
             assert!(svc.telemetry().server_running);

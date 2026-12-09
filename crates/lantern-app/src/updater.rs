@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::TcpStream as StdTcpStream;
+use std::net::{SocketAddr, TcpStream as StdTcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use openssl::pkey::{Id, PKey};
@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 pub const DEFAULT_UPDATE_MANIFEST_URL: &str =
-    "https://github.com/khaihoang004/latern/releases/latest/download/latest.json";
+    "https://github.com/khaihoang004/lantern/releases/latest/download/latest.json";
 
 pub const DEFAULT_UPDATE_PUBKEY_HEX: &str =
     "43cf7c70df27f455ffc0e83cc06917c283bec6e2fc5998128513d834cc1f5554";
@@ -293,6 +293,23 @@ pub async fn http_fetch_raw(
     http_fetch_with_headers(method, url, &[], body, timeout).await
 }
 
+fn connect_tcp_prefer_ipv4(target: &str, timeout: Duration) -> Result<StdTcpStream, String> {
+    let mut addrs: Vec<SocketAddr> = target
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS lỗi ({target}): {e}"))?
+        .collect();
+    addrs.sort_by_key(|a| if a.is_ipv4() { 0 } else { 1 });
+    let per_addr = timeout.min(Duration::from_millis(1500));
+    let mut last_err = "không có địa chỉ".to_string();
+    for addr in addrs {
+        match StdTcpStream::connect_timeout(&addr, per_addr) {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(format!("Không kết nối được {target}: {last_err}"))
+}
+
 /// Fetch HTTP or HTTPS endpoints with custom headers and up to 4 redirects.
 pub async fn http_fetch_with_headers(
     method: &str,
@@ -316,8 +333,7 @@ pub async fn http_fetch_with_headers(
                         .map_err(|e| format!("TLS builder error: {e}"))?;
                     builder.set_options(SslOptions::IGNORE_UNEXPECTED_EOF);
                     let connector = builder.build();
-                    let tcp = StdTcpStream::connect(&connect_target)
-                        .map_err(|e| format!("Không kết nối được {connect_target}: {e}"))?;
+                    let tcp = connect_tcp_prefer_ipv4(&connect_target, timeout)?;
                     let _ = tcp.set_read_timeout(Some(timeout));
                     let _ = tcp.set_write_timeout(Some(timeout));
                     let mut ssl = connector
@@ -335,8 +351,18 @@ pub async fn http_fetch_with_headers(
             .map_err(|_| format!("HTTPS timeout ({})", parsed.host_header))?
             .map_err(|e| format!("Task join error: {e}"))??
         } else {
+            let target_owned = connect_target.clone();
+            let std_tcp = tokio::time::timeout(
+                timeout,
+                tokio::task::spawn_blocking(move || connect_tcp_prefer_ipv4(&target_owned, timeout)),
+            )
+            .await
+            .map_err(|_| format!("HTTP timeout ({connect_target})"))?
+            .map_err(|e| format!("Task join error: {e}"))??;
+            let _ = std_tcp.set_nonblocking(true);
+            let mut stream = TcpStream::from_std(std_tcp)
+                .map_err(|e| format!("Không kết nối được {connect_target}: {e}"))?;
             tokio::time::timeout(timeout, async {
-                let mut stream = TcpStream::connect(&connect_target).await?;
                 stream.write_all(&req_bytes).await?;
                 stream.flush().await?;
                 let mut resp = Vec::with_capacity(8192);

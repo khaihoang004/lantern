@@ -106,7 +106,7 @@ mod tests {
         assert!(is_loopback_url("http://127.0.0.1:8080/latest.json"));
         assert!(is_loopback_url("https://localhost/latest.json"));
         assert!(!is_loopback_url(
-            "https://github.com/khaihoang004/latern/releases/latest/download/latest.json"
+            "https://github.com/khaihoang004/lantern/releases/latest/download/latest.json"
         ));
     }
 }

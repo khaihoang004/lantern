@@ -1,0 +1,227 @@
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
+
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes128Gcm, Nonce};
+use lantern_net::interfaces::{list_ranked_interfaces, InterfaceKind};
+use lantern_net::stun::{probe_stun_on_socket, DEFAULT_STUN_SERVERS};
+use sha2::{Digest, Sha256};
+use tokio::net::UdpSocket;
+
+pub const LP_MAGIC: &[u8; 2] = b"LP";
+pub const PKT_MEDIA: u8 = 1;
+pub const PKT_CTRL: u8 = 2;
+pub const PKT_KEEPALIVE: u8 = 3;
+pub const LP_HEADER_LEN: usize = 22;
+pub const DIR_HOST_TO_CLIENT: u32 = 1;
+pub const DIR_CLIENT_TO_HOST: u32 = 2;
+
+pub fn is_local_coord(coord_url: &str) -> bool {
+    let lower = coord_url.to_ascii_lowercase();
+    lower.contains("://127.0.0.1") || lower.contains("://localhost") || lower.contains("://[::1]")
+}
+
+pub fn derive_wan_key(code: &str, pin: &str, token_hex: &str) -> [u8; 16] {
+    let digest = Sha256::digest(format!("lantern-wan-p2p-v1:{code}:{pin}:{token_hex}").as_bytes());
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&digest[..16]);
+    key
+}
+
+pub fn derive_room_p2p_key(room_code: &str, token_hex: &str) -> [u8; 16] {
+    let digest = Sha256::digest(format!("lantern-room-p2p-v1:{room_code}:{token_hex}").as_bytes());
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&digest[..16]);
+    key
+}
+
+pub fn encrypt_udp_packet(key: &[u8; 16], dir: u32, seq: u64, plaintext: &[u8]) -> Option<Vec<u8>> {
+    let cipher = Aes128Gcm::new_from_slice(key).ok()?;
+    let mut nonce_bytes = [0u8; 12];
+    nonce_bytes[..4].copy_from_slice(&dir.to_be_bytes());
+    nonce_bytes[4..12].copy_from_slice(&seq.to_be_bytes());
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let ct_tag = cipher.encrypt(nonce, plaintext).ok()?;
+    let mut out = Vec::with_capacity(12 + ct_tag.len());
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct_tag);
+    Some(out)
+}
+
+pub fn decrypt_udp_packet(key: &[u8; 16], expected_dir: u32, raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() < 28 {
+        return None;
+    }
+    let dir = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if dir != expected_dir {
+        return None;
+    }
+    let cipher = Aes128Gcm::new_from_slice(key).ok()?;
+    let nonce = Nonce::from_slice(&raw[..12]);
+    cipher.decrypt(nonce, &raw[12..]).ok()
+}
+
+pub fn build_lp_packet(
+    pkt_type: u8,
+    flags: u8,
+    frame_id: u32,
+    chunk_idx: u16,
+    total_chunks: u16,
+    kind: u8,
+    codec: u8,
+    ts_us: u64,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(LP_HEADER_LEN + payload.len());
+    out.extend_from_slice(LP_MAGIC);
+    out.push(pkt_type);
+    out.push(flags);
+    out.extend_from_slice(&frame_id.to_be_bytes());
+    out.extend_from_slice(&chunk_idx.to_be_bytes());
+    out.extend_from_slice(&total_chunks.to_be_bytes());
+    out.push(kind);
+    out.push(codec);
+    out.extend_from_slice(&ts_us.to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+pub struct DecodedMediaFrame {
+    pub kind: u8,
+    pub flags: u8,
+    pub codec: u8,
+    pub ts_us: u64,
+    pub payload: Vec<u8>,
+}
+
+struct PartialFrame {
+    flags: u8,
+    kind: u8,
+    codec: u8,
+    ts_us: u64,
+    total_chunks: u16,
+    received: u16,
+    chunks: Vec<Option<Vec<u8>>>,
+}
+
+pub struct UdpFrameReassembler {
+    frames: BTreeMap<u32, PartialFrame>,
+    newest_id: u32,
+}
+
+impl UdpFrameReassembler {
+    pub fn new() -> Self {
+        Self {
+            frames: BTreeMap::new(),
+            newest_id: 0,
+        }
+    }
+
+    pub fn push_media_chunk(&mut self, pt: &[u8]) -> Option<DecodedMediaFrame> {
+        if pt.len() < LP_HEADER_LEN || &pt[..2] != LP_MAGIC || pt[2] != PKT_MEDIA {
+            return None;
+        }
+        let flags = pt[3];
+        let frame_id = u32::from_be_bytes([pt[4], pt[5], pt[6], pt[7]]);
+        let chunk_idx = u16::from_be_bytes([pt[8], pt[9]]);
+        let total_chunks = u16::from_be_bytes([pt[10], pt[11]]);
+        let kind = pt[12];
+        let codec = pt[13];
+        let ts_us = u64::from_le_bytes([
+            pt[14], pt[15], pt[16], pt[17], pt[18], pt[19], pt[20], pt[21],
+        ]);
+        let payload = &pt[LP_HEADER_LEN..];
+
+        if total_chunks == 0 || total_chunks > 1024 || chunk_idx >= total_chunks {
+            return None;
+        }
+        if frame_id > self.newest_id {
+            self.newest_id = frame_id;
+        }
+        if frame_id.saturating_add(4) < self.newest_id {
+            return None;
+        }
+        let newest = self.newest_id;
+        self.frames.retain(|&fid, _| fid.saturating_add(4) >= newest);
+
+        if total_chunks == 1 {
+            return Some(DecodedMediaFrame {
+                kind,
+                flags,
+                codec,
+                ts_us,
+                payload: payload.to_vec(),
+            });
+        }
+
+        let entry = self.frames.entry(frame_id).or_insert_with(|| PartialFrame {
+            flags,
+            kind,
+            codec,
+            ts_us,
+            total_chunks,
+            received: 0,
+            chunks: vec![None; total_chunks as usize],
+        });
+        if entry.total_chunks != total_chunks {
+            return None;
+        }
+        let idx = chunk_idx as usize;
+        if entry.chunks[idx].is_none() {
+            entry.chunks[idx] = Some(payload.to_vec());
+            entry.received += 1;
+        }
+        if entry.received == entry.total_chunks {
+            let done = self.frames.remove(&frame_id)?;
+            let total_len: usize = done.chunks.iter().flatten().map(|c| c.len()).sum();
+            let mut merged = Vec::with_capacity(total_len);
+            for ch in done.chunks.into_iter().flatten() {
+                merged.extend_from_slice(&ch);
+            }
+            return Some(DecodedMediaFrame {
+                kind: done.kind,
+                flags: done.flags,
+                codec: done.codec,
+                ts_us: done.ts_us,
+                payload: merged,
+            });
+        }
+        None
+    }
+}
+
+pub async fn gather_udp_candidates(
+    sock: &UdpSocket,
+    local_only: bool,
+    public_stun: bool,
+) -> Vec<SocketAddr> {
+    let Ok(local_addr) = sock.local_addr() else {
+        return Vec::new();
+    };
+    let port = local_addr.port();
+    let mut cands = Vec::new();
+    if local_only {
+        cands.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+        return cands;
+    }
+    for iface in list_ranked_interfaces() {
+        if iface.kind == InterfaceKind::PhysicalLan {
+            if let IpAddr::V4(v4) = iface.ip {
+                let sa = SocketAddr::new(IpAddr::V4(v4), port);
+                if !cands.contains(&sa) {
+                    cands.push(sa);
+                }
+            }
+        }
+    }
+    if public_stun {
+        let stun = probe_stun_on_socket(sock, DEFAULT_STUN_SERVERS, Duration::from_millis(800)).await;
+        for sa in stun.mapped_addrs {
+            if !cands.contains(&sa) {
+                cands.push(sa);
+            }
+        }
+    }
+    cands
+}

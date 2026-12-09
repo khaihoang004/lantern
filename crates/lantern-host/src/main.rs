@@ -51,6 +51,7 @@ fn main() -> anyhow::Result<()> {
         synthetic: args.synthetic,
         fec_percentage: args.fec,
         advertise_mdns: !args.no_mdns,
+        capture_source: 0,
     })?;
 
     if let Some(pin) = args.pin {

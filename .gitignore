@@ -13,3 +13,10 @@ __pycache__/
 *.rs.bk
 /docs/
 /.secrets/
+/crates/lantern-mobile/target/
+/android/.gradle/
+/android/.kotlin/
+/android/build/
+/android/app/build/
+/android/local.properties
+/android/app/src/main/jniLibs/
