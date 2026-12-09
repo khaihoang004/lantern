@@ -545,9 +545,13 @@ pub fn spawn_host_wan_agent(
             if state.host.lock().unwrap().is_none() {
                 break;
             }
-            let Ok((reader, writer)) = connect_ws(&ws_url, Duration::from_secs(5)).await else {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue;
+            let (reader, writer) = match connect_ws(&ws_url, Duration::from_secs(5)).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    tracing::warn!("WAN host agent WS connect failed: {e}");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
             };
             let mut ws_in_rx = spawn_ws_reader_chan(reader);
             let (ws_tx, ws_rx) = mpsc::channel::<WsOut>(128);
@@ -684,9 +688,20 @@ pub async fn connect_wan_hybrid(
         .map_err(|e| (StatusCode::BAD_GATEWAY, format!("WAN hello send failed: {e}")))?;
 
     let mut host_offer: Option<WanOfferMsg> = None;
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let retry_at = Instant::now() + Duration::from_millis(3500);
+    let mut resent_hello = false;
     while Instant::now() < deadline {
-        let rem = deadline.saturating_duration_since(Instant::now());
+        if !resent_hello && Instant::now() >= retry_at {
+            resent_hello = true;
+            let _ = writer.send_text(&hello_json).await;
+        }
+        let next_tick = if !resent_hello && retry_at < deadline {
+            retry_at
+        } else {
+            deadline
+        };
+        let rem = next_tick.saturating_duration_since(Instant::now());
         match tokio::time::timeout(rem, ws_in_rx.recv()).await {
             Ok(Some(WsMsg::Ping(p))) => {
                 let _ = writer.send_pong(&p).await;
@@ -703,7 +718,14 @@ pub async fn connect_wan_hybrid(
             Ok(None) => {
                 return Err((StatusCode::BAD_GATEWAY, "Coordinator WS đóng kết nối trước wan_offer".to_string()));
             }
-            Err(_) => break,
+            Err(_) => {
+                if !resent_hello && Instant::now() >= retry_at {
+                    resent_hello = true;
+                    let _ = writer.send_text(&hello_json).await;
+                } else {
+                    break;
+                }
+            }
         }
     }
 

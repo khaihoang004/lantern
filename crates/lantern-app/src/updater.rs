@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use openssl::pkey::{Id, PKey};
 use openssl::sign::{Signer, Verifier};
-use openssl::ssl::{SslConnector, SslMethod, SslOptions};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -329,10 +328,7 @@ pub async fn http_fetch_with_headers(
             tokio::time::timeout(
                 timeout,
                 tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-                    let mut builder = SslConnector::builder(SslMethod::tls())
-                        .map_err(|e| format!("TLS builder error: {e}"))?;
-                    builder.set_options(SslOptions::IGNORE_UNEXPECTED_EOF);
-                    let connector = builder.build();
+                    let connector = crate::tls::build_client_tls_connector()?;
                     let tcp = connect_tcp_prefer_ipv4(&connect_target, timeout)?;
                     let _ = tcp.set_read_timeout(Some(timeout));
                     let _ = tcp.set_write_timeout(Some(timeout));

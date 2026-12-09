@@ -106,6 +106,16 @@ jobs:
             echo "::error::SDL2.dll is sdl2-compat and requires SDL3.dll, but dist/SDL3.dll is missing!"
             exit 1
           fi
+          for ca in /mingw64/etc/ssl/cert.pem /mingw64/ssl/cert.pem /usr/ssl/cert.pem /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem; do
+            if [ -f "$ca" ]; then
+              cp -u "$ca" dist/cacert.pem
+              break
+            fi
+          done
+          if [ ! -f dist/cacert.pem ]; then
+            echo "::error::Could not find MSYS2 CA bundle (cert.pem) to copy into dist/cacert.pem"
+            exit 1
+          fi
           # Smoke-test under minimal PATH so missing static or DllMain-loaded DLLs fail CI immediately.
           timeout 15 env PATH="/c/Windows/System32:/c/Windows" ./dist/lantern-app.exe --help >/dev/null
           timeout 15 env PATH="/c/Windows/System32:/c/Windows" ./dist/lantern-host.exe --help >/dev/null
