@@ -50,6 +50,47 @@ impl CaptureSourceChoice {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuickQualityChoice {
+    Auto,
+    Mobile480,
+    Balanced720,
+    Sharp1080,
+    Ultra1080,
+}
+
+impl QuickQualityChoice {
+    fn as_preset_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Mobile480 => "480p",
+            Self::Balanced720 => "720p",
+            Self::Sharp1080 => "1080p",
+            Self::Ultra1080 => "1080p_hq",
+        }
+    }
+
+    fn label_vi(self) -> &'static str {
+        match self {
+            Self::Auto => "Tự động (tối đa 1080p · 15 Mbps)",
+            Self::Mobile480 => "Tiết kiệm 4G (480p · 30fps · 2 Mbps)",
+            Self::Balanced720 => "Cân bằng (720p · 60fps · 6 Mbps)",
+            Self::Sharp1080 => "Sắc nét (1080p · 60fps · 10 Mbps)",
+            Self::Ultra1080 => "Siêu nét LAN (1080p · 60fps · 20 Mbps)",
+        }
+    }
+
+    fn params(self) -> (u32, u32, u32, u32) {
+        match self {
+            Self::Auto => (1920, 1080, 60, 15000),
+            Self::Mobile480 => (854, 480, 30, 2000),
+            Self::Balanced720 => (1280, 720, 60, 6000),
+            Self::Sharp1080 => (1920, 1080, 60, 10000),
+            Self::Ultra1080 => (1920, 1080, 60, 20000),
+        }
+    }
+}
+
 enum ActiveStage {
     Console,
     WanRemote {
@@ -160,6 +201,8 @@ struct LanternDesktopApp {
     dark_mode: bool,
     share_mode: ShareModeChoice,
     capture_source: CaptureSourceChoice,
+    host_quality: QuickQualityChoice,
+    viewer_quality: QuickQualityChoice,
     stage: ActiveStage,
 
     // Cached backend snapshots
@@ -298,6 +341,8 @@ impl LanternDesktopApp {
             dark_mode: true,
             share_mode: ShareModeChoice::RemoteControl,
             capture_source: CaptureSourceChoice::FullScreen,
+            host_quality: QuickQualityChoice::Auto,
+            viewer_quality: QuickQualityChoice::Balanced720,
             stage: ActiveStage::Console,
             snapshot: None,
             devices: Vec::new(),
@@ -453,10 +498,18 @@ impl LanternDesktopApp {
         let to_tx = sess.to_remote_tx.clone();
         let f_clone = Arc::clone(&feed);
         let evt_tx = self.evt_tx.clone();
+        let (vw, vh, vfps, vbr) = self.viewer_quality.params();
         self.rt.spawn(async move {
-            let _ = to_tx
-                .send(r#"{"t":"start","w":1280,"h":720,"fps":60,"bitrate":6000,"codec":0}"#.into())
-                .await;
+            let start_cmd = serde_json::json!({
+                "t": "start",
+                "w": vw,
+                "h": vh,
+                "fps": vfps,
+                "bitrate": vbr,
+                "codec": 0
+            })
+            .to_string();
+            let _ = to_tx.send(start_cmd).await;
             let mut dec: Option<MemVideoDecoder> = None;
             let mut opus = OpusAudioPlayer::new(48000, 2);
             let mut awaiting_key = true;
@@ -557,6 +610,7 @@ impl LanternDesktopApp {
         let to_tx = sess.to_room_tx.clone();
         let f_clone = Arc::clone(&feed);
         let evt_tx = self.evt_tx.clone();
+        let (vw, vh, vfps, vbr) = self.viewer_quality.params();
         self.rt.spawn(async move {
             let mut dec: Option<MemVideoDecoder> = None;
             let mut opus = OpusAudioPlayer::new(48000, 2);
@@ -635,9 +689,16 @@ impl LanternDesktopApp {
                                         started_for_presenter = presenter.clone();
                                         awaiting_key = true;
                                         if presenter.is_some() && presenter != my_id {
-                                            let _ = to_tx
-                                                .send(r#"{"t":"start","w":1280,"h":720,"fps":60,"bitrate":6000,"codec":0}"#.into())
-                                                .await;
+                                            let start_cmd = serde_json::json!({
+                                                "t": "start",
+                                                "w": vw,
+                                                "h": vh,
+                                                "fps": vfps,
+                                                "bitrate": vbr,
+                                                "codec": 0
+                                            })
+                                            .to_string();
+                                            let _ = to_tx.send(start_cmd).await;
                                         }
                                     }
                                     *f_clone.room_state.lock().unwrap() = Some(room_obj);
@@ -1183,6 +1244,27 @@ impl LanternDesktopApp {
                         self.host_status = format!("Đã chuyển nguồn phát: {}", self.capture_source.label_vi());
                     }
                 });
+                ui.horizontal(|ui| {
+                    ui.label("Chất lượng phát tối đa:");
+                    let prev_hq = self.host_quality;
+                    egui::ComboBox::from_id_salt("host_quality_cb")
+                        .selected_text(self.host_quality.label_vi())
+                        .show_ui(ui, |ui| {
+                            for q in [
+                                QuickQualityChoice::Auto,
+                                QuickQualityChoice::Mobile480,
+                                QuickQualityChoice::Balanced720,
+                                QuickQualityChoice::Sharp1080,
+                                QuickQualityChoice::Ultra1080,
+                            ] {
+                                ui.selectable_value(&mut self.host_quality, q, q.label_vi());
+                            }
+                        });
+                    if host_running && self.host_quality != prev_hq {
+                        let preset = self.host_quality.as_preset_str();
+                        self.call_api("POST", "/api/host/quality".into(), Some(serde_json::json!({ "preset": preset })), |_, _| {});
+                    }
+                });
                 let mut allow_audio = snap
                     .get("policy")
                     .and_then(|p| p.get("allow_audio"))
@@ -1201,7 +1283,9 @@ impl LanternDesktopApp {
                         if self.share_mode == ShareModeChoice::Meeting {
                             self.host_status = "Đang tạo Phòng họp...".into();
                             let cap_src = self.capture_source.as_api_str();
+                            let hq = self.host_quality.as_preset_str();
                             self.call_api("POST", "/api/host/capture-source".into(), Some(serde_json::json!({ "source": cap_src })), |_, _| {});
+                            self.call_api("POST", "/api/host/quality".into(), Some(serde_json::json!({ "preset": hq })), |_, _| {});
                             self.call_api(
                                 "POST",
                                 "/api/rooms/create".into(),
@@ -1233,6 +1317,7 @@ impl LanternDesktopApp {
                                 "remote_control"
                             };
                             let cap_src = self.capture_source.as_api_str();
+                            let hq = self.host_quality.as_preset_str();
                             self.host_status = "Đang khởi động Host & đăng ký mã 9 số...".into();
                             self.call_api(
                                 "POST",
@@ -1241,6 +1326,7 @@ impl LanternDesktopApp {
                                     "synthetic": false,
                                     "room_mode": mode_str,
                                     "capture_source": cap_src,
+                                    "quality": hq,
                                 })),
                                 |res, tx| {
                                     let msg = match res {
@@ -1342,6 +1428,22 @@ impl LanternDesktopApp {
                 ui.text_edit_singleline(&mut self.quick_target);
                 ui.label("PIN (bỏ trống nếu phòng họp mở):");
                 ui.text_edit_singleline(&mut self.quick_pin);
+                ui.horizontal(|ui| {
+                    ui.label("Chất lượng nhận:");
+                    egui::ComboBox::from_id_salt("viewer_quality_cb")
+                        .selected_text(self.viewer_quality.label_vi())
+                        .show_ui(ui, |ui| {
+                            for q in [
+                                QuickQualityChoice::Mobile480,
+                                QuickQualityChoice::Balanced720,
+                                QuickQualityChoice::Sharp1080,
+                                QuickQualityChoice::Ultra1080,
+                                QuickQualityChoice::Auto,
+                            ] {
+                                ui.selectable_value(&mut self.viewer_quality, q, q.label_vi());
+                            }
+                        });
+                });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui.button("🔗 Kết nối ngay").clicked() {

@@ -167,6 +167,81 @@ pub struct AppState {
     pub auto_settings: Arc<Mutex<auto_settings::AutoSettingsConfig>>,
     pub room_sessions: Arc<Mutex<HashMap<String, rooms::ActiveRoomSession>>>,
     pub host_capture_source: Arc<Mutex<String>>,
+    pub host_quality: Arc<Mutex<HostQualityCap>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostQualityCap {
+    pub preset: String,
+    pub max_w: u32,
+    pub max_h: u32,
+    pub max_fps: u32,
+    pub max_bitrate_kbps: u32,
+}
+
+impl Default for HostQualityCap {
+    fn default() -> Self {
+        Self::from_preset("auto")
+    }
+}
+
+impl HostQualityCap {
+    pub fn from_preset(preset: &str) -> Self {
+        match preset.trim() {
+            "480p" => Self {
+                preset: "480p".to_string(),
+                max_w: 854,
+                max_h: 480,
+                max_fps: 30,
+                max_bitrate_kbps: 2000,
+            },
+            "720p" => Self {
+                preset: "720p".to_string(),
+                max_w: 1280,
+                max_h: 720,
+                max_fps: 60,
+                max_bitrate_kbps: 6000,
+            },
+            "1080p" => Self {
+                preset: "1080p".to_string(),
+                max_w: 1920,
+                max_h: 1080,
+                max_fps: 60,
+                max_bitrate_kbps: 10000,
+            },
+            "1080p_hq" => Self {
+                preset: "1080p_hq".to_string(),
+                max_w: 1920,
+                max_h: 1080,
+                max_fps: 60,
+                max_bitrate_kbps: 20000,
+            },
+            _ => Self {
+                preset: "auto".to_string(),
+                max_w: 1920,
+                max_h: 1080,
+                max_fps: 60,
+                max_bitrate_kbps: 15000,
+            },
+        }
+    }
+
+    pub fn clamp_start(
+        &self,
+        w: Option<u32>,
+        h: Option<u32>,
+        fps: Option<u32>,
+        bitrate: Option<u32>,
+    ) -> (u32, u32, u32, u32) {
+        (
+            w.unwrap_or(1280).clamp(320, self.max_w.max(320)),
+            h.unwrap_or(720).clamp(240, self.max_h.max(240)),
+            fps.unwrap_or(60).clamp(15, self.max_fps.max(15)),
+            bitrate
+                .unwrap_or(self.max_bitrate_kbps.min(12000))
+                .clamp(500, self.max_bitrate_kbps.max(500)),
+        )
+    }
 }
 
 impl Default for AppState {
@@ -195,6 +270,7 @@ impl Default for AppState {
             auto_settings: Arc::new(Mutex::new(auto_settings::AutoSettingsConfig::load())),
             room_sessions: Arc::new(Mutex::new(HashMap::new())),
             host_capture_source: Arc::new(Mutex::new("monitor".to_string())),
+            host_quality: Arc::new(Mutex::new(HostQualityCap::default())),
         }
     }
 }
@@ -225,6 +301,7 @@ pub struct StateResp {
     pub recent_rooms: Vec<accounts::RecentRoom>,
     pub consent: consent::ExternalConsent,
     pub host_capture_source: String,
+    pub host_quality: HostQualityCap,
 }
 
 #[derive(Deserialize)]
@@ -236,6 +313,12 @@ struct HostStartReq {
     advertise_mdns: Option<bool>,
     room_mode: Option<String>,
     capture_source: Option<String>,
+    quality: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HostQualityReq {
+    preset: String,
 }
 
 #[derive(Deserialize)]
@@ -389,6 +472,7 @@ pub fn build_app_router(state: AppState) -> Router {
         .route("/api/host/stop", post(post_host_stop))
         .route("/api/host/pin", post(post_host_pin))
         .route("/api/host/capture-source", post(post_host_capture_source))
+        .route("/api/host/quality", post(post_host_quality))
         .route("/api/host/register-code", post(post_host_register_code))
         .route("/api/host/quick-share", post(post_host_quick_share))
         .route("/api/host/guest-decide", post(post_host_guest_decide))
@@ -523,6 +607,7 @@ async fn get_state(State(state): State<AppState>) -> Json<StateResp> {
     };
     let auto_settings = state.auto_settings.lock().unwrap().clone();
     let host_capture_source = state.host_capture_source.lock().unwrap().clone();
+    let host_quality = state.host_quality.lock().unwrap().clone();
     Json(StateResp {
         interfaces,
         paired_hosts,
@@ -548,7 +633,20 @@ async fn get_state(State(state): State<AppState>) -> Json<StateResp> {
         recent_rooms,
         consent,
         host_capture_source,
+        host_quality,
     })
+}
+
+async fn post_host_quality(
+    State(state): State<AppState>,
+    Json(req): Json<HostQualityReq>,
+) -> Json<serde_json::Value> {
+    let cap = HostQualityCap::from_preset(&req.preset);
+    *state.host_quality.lock().unwrap() = cap.clone();
+    if let Some(h) = state.host.lock().unwrap().as_ref() {
+        h.set_web_bitrate(cap.max_bitrate_kbps);
+    }
+    Json(serde_json::json!({ "ok": true, "hostQuality": cap }))
 }
 
 fn parse_capture_source_mode(raw: Option<&str>) -> (String, i32) {
@@ -576,6 +674,9 @@ async fn post_host_start(
     State(state): State<AppState>,
     Json(req): Json<HostStartReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if let Some(ref q) = req.quality {
+        *state.host_quality.lock().unwrap() = HostQualityCap::from_preset(q);
+    }
     let mut guard = state.host.lock().unwrap();
     if let Some(h) = guard.as_ref() {
         return Ok(Json(serde_json::json!({
