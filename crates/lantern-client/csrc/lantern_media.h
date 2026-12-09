@@ -86,6 +86,23 @@ int lantern_client_probe_c2_backends(
     int* out_gl_hdr_fallback
 );
 
+typedef struct LanternMemDecoder LanternMemDecoder;
+LanternMemDecoder* lantern_mem_decoder_create(int codec_id);
+int lantern_mem_decoder_decode(
+    LanternMemDecoder* dec,
+    const uint8_t* data,
+    int len,
+    uint8_t** out_rgba,
+    int* out_w,
+    int* out_h
+);
+void lantern_mem_decoder_destroy(LanternMemDecoder* dec);
+
+typedef struct LanternOpusSink LanternOpusSink;
+LanternOpusSink* lantern_opus_sink_create(int sample_rate, int channels);
+void lantern_opus_sink_push(LanternOpusSink* sink, const uint8_t* data, int len);
+void lantern_opus_sink_destroy(LanternOpusSink* sink);
+
 #ifdef __cplusplus
 }
 #endif

@@ -2134,3 +2134,172 @@ int lantern_client_probe_c2_backends(
     if (out_gl_hdr_fallback) *out_gl_hdr_fallback = gl_hdr_fallback;
     return (av1_ok && gl_hdr_fallback) ? 0 : -1;
 }
+
+// ---------- In-Process Memory Video + Opus Audio Decoder (for Native Desktop GUI) ----------
+
+struct LanternMemDecoder {
+    AVCodecContext* ctx;
+    AVPacket* pkt;
+    AVFrame* frame;
+    struct SwsContext* sws;
+    uint8_t* rgba_buf;
+    int rgba_cap;
+};
+
+LanternMemDecoder* lantern_mem_decoder_create(int codec_id) {
+    enum AVCodecID cid = (codec_id == 1) ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264;
+    const AVCodec* codec = avcodec_find_decoder(cid);
+    if (!codec) return NULL;
+    LanternMemDecoder* dec = (LanternMemDecoder*)calloc(1, sizeof(LanternMemDecoder));
+    if (!dec) return NULL;
+    dec->ctx = avcodec_alloc_context3(codec);
+    dec->pkt = av_packet_alloc();
+    dec->frame = av_frame_alloc();
+    if (!dec->ctx || !dec->pkt || !dec->frame) {
+        lantern_mem_decoder_destroy(dec);
+        return NULL;
+    }
+    dec->ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    dec->ctx->flags2 |= AV_CODEC_FLAG2_FAST;
+    dec->ctx->thread_count = 2;
+    if (avcodec_open2(dec->ctx, codec, NULL) < 0) {
+        lantern_mem_decoder_destroy(dec);
+        return NULL;
+    }
+    return dec;
+}
+
+int lantern_mem_decoder_decode(
+    LanternMemDecoder* dec,
+    const uint8_t* data,
+    int len,
+    uint8_t** out_rgba,
+    int* out_w,
+    int* out_h
+) {
+    if (!dec || !data || len <= 0 || !out_rgba || !out_w || !out_h) return -1;
+    dec->pkt->data = (uint8_t*)data;
+    dec->pkt->size = len;
+    if (avcodec_send_packet(dec->ctx, dec->pkt) < 0) {
+        return -1;
+    }
+    int rc = avcodec_receive_frame(dec->ctx, dec->frame);
+    if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) {
+        return 0;
+    }
+    if (rc < 0) return -1;
+
+    int w = dec->frame->width;
+    int h = dec->frame->height;
+    if (w <= 0 || h <= 0) {
+        av_frame_unref(dec->frame);
+        return 0;
+    }
+    int need = w * h * 4;
+    if (need > dec->rgba_cap) {
+        uint8_t* nb = (uint8_t*)realloc(dec->rgba_buf, (size_t)need);
+        if (!nb) {
+            av_frame_unref(dec->frame);
+            return -1;
+        }
+        dec->rgba_buf = nb;
+        dec->rgba_cap = need;
+    }
+    dec->sws = sws_getCachedContext(
+        dec->sws,
+        w, h, (enum AVPixelFormat)dec->frame->format,
+        w, h, AV_PIX_FMT_RGBA,
+        SWS_BILINEAR, NULL, NULL, NULL
+    );
+    if (!dec->sws) {
+        av_frame_unref(dec->frame);
+        return -1;
+    }
+    uint8_t* dst_slices[4] = { dec->rgba_buf, NULL, NULL, NULL };
+    int dst_stride[4] = { w * 4, 0, 0, 0 };
+    sws_scale(
+        dec->sws,
+        (const uint8_t* const*)dec->frame->data,
+        dec->frame->linesize,
+        0,
+        h,
+        dst_slices,
+        dst_stride
+    );
+    av_frame_unref(dec->frame);
+    *out_rgba = dec->rgba_buf;
+    *out_w = w;
+    *out_h = h;
+    return 1;
+}
+
+void lantern_mem_decoder_destroy(LanternMemDecoder* dec) {
+    if (!dec) return;
+    if (dec->sws) sws_freeContext(dec->sws);
+    if (dec->frame) av_frame_free(&dec->frame);
+    if (dec->pkt) av_packet_free(&dec->pkt);
+    if (dec->ctx) avcodec_free_context(&dec->ctx);
+    free(dec->rgba_buf);
+    free(dec);
+}
+
+struct LanternOpusSink {
+    OpusDecoder* opus;
+    SDL_AudioDeviceID dev;
+    int channels;
+    int sample_rate;
+};
+
+LanternOpusSink* lantern_opus_sink_create(int sample_rate, int channels) {
+    if (sample_rate <= 0) sample_rate = 48000;
+    if (channels <= 0 || channels > 2) channels = 2;
+    int err = 0;
+    OpusDecoder* opus = opus_decoder_create(sample_rate, channels, &err);
+    if (!opus || err != OPUS_OK) {
+        if (opus) opus_decoder_destroy(opus);
+        return NULL;
+    }
+    if (SDL_WasInit(SDL_INIT_AUDIO) == 0) {
+        SDL_InitSubSystem(SDL_INIT_AUDIO);
+    }
+    SDL_AudioSpec want = {0}, have = {0};
+    want.freq = sample_rate;
+    want.format = AUDIO_S16SYS;
+    want.channels = (Uint8)channels;
+    want.samples = 480;
+    SDL_AudioDeviceID dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    if (dev != 0) {
+        SDL_PauseAudioDevice(dev, 0);
+    }
+    LanternOpusSink* sink = (LanternOpusSink*)calloc(1, sizeof(LanternOpusSink));
+    if (!sink) {
+        if (dev != 0) SDL_CloseAudioDevice(dev);
+        opus_decoder_destroy(opus);
+        return NULL;
+    }
+    sink->opus = opus;
+    sink->dev = dev;
+    sink->channels = channels;
+    sink->sample_rate = sample_rate;
+    return sink;
+}
+
+void lantern_opus_sink_push(LanternOpusSink* sink, const uint8_t* data, int len) {
+    if (!sink || !sink->opus || !data || len <= 0 || sink->dev == 0) return;
+    int16_t pcm[5760 * 2];
+    int samples = opus_decode(sink->opus, data, len, pcm, 5760, 0);
+    if (samples > 0) {
+        Uint32 max_q = (Uint32)(sink->sample_rate * sink->channels * 2 / 8); // ~125ms cap
+        if (SDL_GetQueuedAudioSize(sink->dev) > max_q) {
+            SDL_ClearQueuedAudio(sink->dev);
+        }
+        SDL_QueueAudio(sink->dev, pcm, (Uint32)(samples * sink->channels * 2));
+    }
+}
+
+void lantern_opus_sink_destroy(LanternOpusSink* sink) {
+    if (!sink) return;
+    if (sink->dev != 0) SDL_CloseAudioDevice(sink->dev);
+    if (sink->opus) opus_decoder_destroy(sink->opus);
+    free(sink);
+}

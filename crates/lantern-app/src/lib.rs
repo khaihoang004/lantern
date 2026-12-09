@@ -30,6 +30,7 @@ pub mod accounts;
 pub mod api_v04;
 pub mod auto_settings;
 pub mod consent;
+pub mod native_ui;
 pub mod rooms;
 pub mod tailscale;
 pub mod tls;
@@ -225,7 +226,9 @@ pub struct StateResp {
 #[derive(Deserialize)]
 struct HostStartReq {
     synthetic: Option<bool>,
+    #[serde(alias = "basePort")]
     base_port: Option<u16>,
+    #[serde(alias = "advertiseMdns")]
     advertise_mdns: Option<bool>,
     room_mode: Option<String>,
 }

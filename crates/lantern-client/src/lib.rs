@@ -95,6 +95,19 @@ extern "C" {
         out_placebo_dlopen: *mut c_int,
         out_gl_hdr_fallback: *mut c_int,
     ) -> c_int;
+    fn lantern_mem_decoder_create(codec_id: c_int) -> *mut std::ffi::c_void;
+    fn lantern_mem_decoder_decode(
+        dec: *mut std::ffi::c_void,
+        data: *const u8,
+        len: c_int,
+        out_rgba: *mut *mut u8,
+        out_w: *mut c_int,
+        out_h: *mut c_int,
+    ) -> c_int;
+    fn lantern_mem_decoder_destroy(dec: *mut std::ffi::c_void);
+    fn lantern_opus_sink_create(sample_rate: c_int, channels: c_int) -> *mut std::ffi::c_void;
+    fn lantern_opus_sink_push(sink: *mut std::ffi::c_void, data: *const u8, len: c_int);
+    fn lantern_opus_sink_destroy(sink: *mut std::ffi::c_void);
 }
 
 #[derive(Debug, Error)]
@@ -190,6 +203,98 @@ pub fn telemetry_snapshot() -> TelemetrySnapshot {
 
 pub fn stop_stream_session() {
     unsafe { lantern_client_request_stop() };
+}
+
+/// Thread-safe in-process H.264 / HEVC -> RGBA8888 decoder for native `egui` desktop rendering.
+pub struct MemVideoDecoder {
+    raw: *mut std::ffi::c_void,
+    codec_id: i32,
+}
+
+unsafe impl Send for MemVideoDecoder {}
+
+impl MemVideoDecoder {
+    pub fn new(codec_id: i32) -> Option<Self> {
+        let raw = unsafe { lantern_mem_decoder_create(codec_id) };
+        if raw.is_null() {
+            None
+        } else {
+            Some(Self { raw, codec_id })
+        }
+    }
+
+    pub fn codec_id(&self) -> i32 {
+        self.codec_id
+    }
+
+    /// Decode an Annex-B compressed packet; returns `Some((width, height, rgba_bytes))` when a frame is ready.
+    pub fn decode_rgba(&mut self, data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+        if self.raw.is_null() || data.is_empty() {
+            return None;
+        }
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut w: c_int = 0;
+        let mut h: c_int = 0;
+        let rc = unsafe {
+            lantern_mem_decoder_decode(
+                self.raw,
+                data.as_ptr(),
+                data.len() as c_int,
+                &mut ptr,
+                &mut w,
+                &mut h,
+            )
+        };
+        if rc == 1 && !ptr.is_null() && w > 0 && h > 0 {
+            let len = (w as usize) * (h as usize) * 4;
+            let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+            Some((w as u32, h as u32, slice.to_vec()))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for MemVideoDecoder {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { lantern_mem_decoder_destroy(self.raw) };
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Thread-safe in-process Opus audio decoder & SDL2 audio output sink.
+pub struct OpusAudioPlayer {
+    raw: *mut std::ffi::c_void,
+}
+
+unsafe impl Send for OpusAudioPlayer {}
+
+impl OpusAudioPlayer {
+    pub fn new(sample_rate: i32, channels: i32) -> Option<Self> {
+        let raw = unsafe { lantern_opus_sink_create(sample_rate, channels) };
+        if raw.is_null() {
+            None
+        } else {
+            Some(Self { raw })
+        }
+    }
+
+    pub fn push_packet(&mut self, data: &[u8]) {
+        if !self.raw.is_null() && !data.is_empty() {
+            unsafe { lantern_opus_sink_push(self.raw, data.as_ptr(), data.len() as c_int) };
+        }
+    }
+}
+
+impl Drop for OpusAudioPlayer {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { lantern_opus_sink_destroy(self.raw) };
+            self.raw = std::ptr::null_mut();
+        }
+    }
 }
 
 #[cfg(test)]

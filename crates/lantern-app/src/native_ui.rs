@@ -1,0 +1,2145 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use lantern_client::{MemVideoDecoder, OpusAudioPlayer};
+use serde_json::Value;
+
+use crate::wan_tunnel::RemoteWsMsg;
+use crate::{updater, AppState};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NavTab {
+    Connect,
+    Rooms,
+    Devices,
+    Dashboard,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShareModeChoice {
+    RemoteControl,
+    Present,
+    Meeting,
+}
+
+enum ActiveStage {
+    Console,
+    WanRemote {
+        session_id: String,
+        hostname: String,
+        transport: String,
+        rtt_ms: u32,
+    },
+    MeetingRoom {
+        session_id: String,
+        room_code: String,
+    },
+}
+
+struct DecodedRgbaFrame {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    seq: u64,
+}
+
+struct StreamFeedState {
+    latest_frame: Arc<Mutex<Option<DecodedRgbaFrame>>>,
+    room_state: Arc<Mutex<Option<Value>>>,
+    chat_log: Arc<Mutex<Vec<(String, String)>>>,
+    clip_text: Arc<Mutex<String>>,
+    toast: Arc<Mutex<Option<String>>>,
+    member_id: Arc<Mutex<Option<String>>>,
+    my_role: Arc<Mutex<String>>,
+    approved: Arc<AtomicBool>,
+    waiting_room: Arc<AtomicBool>,
+    fps: Arc<std::sync::atomic::AtomicU32>,
+    kbps: Arc<std::sync::atomic::AtomicU32>,
+    audio_muted: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+}
+
+impl StreamFeedState {
+    fn new() -> Self {
+        Self {
+            latest_frame: Arc::new(Mutex::new(None)),
+            room_state: Arc::new(Mutex::new(None)),
+            chat_log: Arc::new(Mutex::new(Vec::new())),
+            clip_text: Arc::new(Mutex::new(String::new())),
+            toast: Arc::new(Mutex::new(None)),
+            member_id: Arc::new(Mutex::new(None)),
+            my_role: Arc::new(Mutex::new("viewer".to_string())),
+            approved: Arc::new(AtomicBool::new(true)),
+            waiting_room: Arc::new(AtomicBool::new(false)),
+            fps: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            kbps: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            audio_muted: Arc::new(AtomicBool::new(false)),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+struct PendingConsent {
+    title: String,
+    target: String,
+    detail: String,
+    on_confirm: ConsentAction,
+}
+
+enum ConsentAction {
+    ToggleConsentKey(String),
+    TailscaleLocal,
+    TailscaleApi,
+    GithubCheck,
+    GithubInstall,
+}
+
+enum UiEvent {
+    StateSnapshot(Value),
+    DevicesSnapshot(Value),
+    TailscaleSnapshot(Value),
+    AccountsSnapshot(Value),
+    AutoRecommend(Value),
+    DiscoveredHosts(Vec<Value>),
+    AppsLoaded(Vec<String>),
+    StatusMsg(String, String),
+    OpenWanRemote {
+        session_id: String,
+        hostname: String,
+        transport: String,
+        rtt_ms: u32,
+    },
+    OpenMeetingRoom {
+        session_id: String,
+        room_code: String,
+    },
+}
+
+struct LanternDesktopApp {
+    state: AppState,
+    rt: tokio::runtime::Handle,
+    base_url: String,
+    evt_tx: mpsc::Sender<UiEvent>,
+    evt_rx: mpsc::Receiver<UiEvent>,
+
+    tab: NavTab,
+    dark_mode: bool,
+    share_mode: ShareModeChoice,
+    stage: ActiveStage,
+
+    // Cached backend snapshots
+    snapshot: Option<Value>,
+    devices: Vec<Value>,
+    tailscale: Option<Value>,
+    accounts: Option<Value>,
+    auto_rec: Option<Value>,
+    discovered: Vec<Value>,
+    apps: Vec<String>,
+    last_poll: Instant,
+
+    // Form inputs
+    quick_target: String,
+    quick_pin: String,
+    quick_status: String,
+    host_status: String,
+
+    room_create_title: String,
+    room_create_mode: String,
+    room_create_pin: String,
+    room_create_name: String,
+    room_create_anyone: bool,
+    room_create_wait: bool,
+    room_create_status: String,
+
+    room_join_code: String,
+    room_join_pin: String,
+    room_join_name: String,
+    room_join_status: String,
+
+    dev_add_name: String,
+    dev_add_ip: String,
+    dev_add_code: String,
+    devices_status: String,
+
+    ts_show_api_form: bool,
+    ts_tailnet: String,
+    ts_apikey: String,
+    ts_prefer_route: bool,
+    ts_status: String,
+
+    play_host: String,
+    play_app: String,
+    play_res: String,
+    play_fps: u32,
+    play_bitrate: u32,
+    play_codec: String,
+    play_vsync: bool,
+    play_fullscreen: bool,
+    play_status: String,
+
+    auto_preset: String,
+    auto_status: String,
+    guest_name_input: String,
+    accounts_status: String,
+    coord_url_input: String,
+    update_url_input: String,
+    policy_status: String,
+    update_status: String,
+
+    // Modals
+    show_account_modal: bool,
+    auth_username: String,
+    auth_display: String,
+    auth_password: String,
+    auth_status: String,
+    pending_consent: Option<PendingConsent>,
+
+    // Live stage feed & texture
+    feed: Option<Arc<StreamFeedState>>,
+    video_tex: Option<egui::TextureHandle>,
+    last_tex_seq: u64,
+    room_chat_input: String,
+    show_clip_modal: bool,
+    clip_modal_text: String,
+}
+
+fn install_vietnamese_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let candidates = [
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\tahoma.ttf",
+    ];
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert("lantern_ui".to_owned(), egui::FontData::from_owned(bytes));
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "lantern_ui".to_owned());
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push("lantern_ui".to_owned());
+            break;
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn format_9_code(raw: &str) -> String {
+    let d: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if d.len() == 9 {
+        format!("{} {} {}", &d[0..3], &d[3..6], &d[6..9])
+    } else if raw.is_empty() {
+        "--- --- ---".to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+impl LanternDesktopApp {
+    fn new(cc: &eframe::CreationContext<'_>, state: AppState, rt: tokio::runtime::Handle, base_url: String) -> Self {
+        install_vietnamese_fonts(&cc.egui_ctx);
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let app = Self {
+            state,
+            rt,
+            base_url,
+            evt_tx,
+            evt_rx,
+            tab: NavTab::Connect,
+            dark_mode: true,
+            share_mode: ShareModeChoice::RemoteControl,
+            stage: ActiveStage::Console,
+            snapshot: None,
+            devices: Vec::new(),
+            tailscale: None,
+            accounts: None,
+            auto_rec: None,
+            discovered: Vec::new(),
+            apps: vec!["Desktop".to_string()],
+            last_poll: Instant::now() - Duration::from_secs(5),
+            quick_target: String::new(),
+            quick_pin: String::new(),
+            quick_status: String::new(),
+            host_status: "Sẵn sàng chia sẻ với độ trễ phần cứng.".to_string(),
+            room_create_title: String::new(),
+            room_create_mode: "meeting".to_string(),
+            room_create_pin: String::new(),
+            room_create_name: String::new(),
+            room_create_anyone: true,
+            room_create_wait: false,
+            room_create_status: String::new(),
+            room_join_code: String::new(),
+            room_join_pin: String::new(),
+            room_join_name: String::new(),
+            room_join_status: String::new(),
+            dev_add_name: String::new(),
+            dev_add_ip: String::new(),
+            dev_add_code: String::new(),
+            devices_status: String::new(),
+            ts_show_api_form: false,
+            ts_tailnet: String::new(),
+            ts_apikey: String::new(),
+            ts_prefer_route: false,
+            ts_status: String::new(),
+            play_host: String::new(),
+            play_app: "Desktop".to_string(),
+            play_res: "1920x1080".to_string(),
+            play_fps: 60,
+            play_bitrate: 25000,
+            play_codec: "auto".to_string(),
+            play_vsync: false,
+            play_fullscreen: false,
+            play_status: String::new(),
+            auto_preset: "auto".to_string(),
+            auto_status: String::new(),
+            guest_name_input: String::new(),
+            accounts_status: String::new(),
+            coord_url_input: crate::default_coord_url(),
+            update_url_input: updater::DEFAULT_UPDATE_MANIFEST_URL.to_string(),
+            policy_status: String::new(),
+            update_status: String::new(),
+            show_account_modal: false,
+            auth_username: String::new(),
+            auth_display: String::new(),
+            auth_password: String::new(),
+            auth_status: String::new(),
+            pending_consent: None,
+            feed: None,
+            video_tex: None,
+            last_tex_seq: 0,
+            room_chat_input: String::new(),
+            show_clip_modal: false,
+            clip_modal_text: String::new(),
+        };
+        app.refresh_state();
+        app
+    }
+
+    fn call_api(
+        &self,
+        method: &'static str,
+        path: String,
+        body: Option<Value>,
+        on_done: impl FnOnce(Result<Value, String>, &mpsc::Sender<UiEvent>) + Send + 'static,
+    ) {
+        let url = format!("{}{path}", self.base_url);
+        let tx = self.evt_tx.clone();
+        self.rt.spawn(async move {
+            let payload = body.map(|b| serde_json::to_vec(&b).unwrap_or_default());
+            let res = updater::http_fetch_raw(method, &url, payload.as_deref(), Duration::from_secs(20))
+                .await
+                .and_then(|(st, raw)| {
+                    let parsed: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+                    if (200..300).contains(&st) {
+                        Ok(parsed)
+                    } else {
+                        let msg = parsed
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("HTTP {st}"));
+                        Err(msg)
+                    }
+                });
+            on_done(res, &tx);
+        });
+    }
+
+    fn refresh_state(&self) {
+        self.call_api("GET", "/api/state".into(), None, |res, tx| {
+            if let Ok(v) = res {
+                let _ = tx.send(UiEvent::StateSnapshot(v));
+            }
+        });
+    }
+
+    fn refresh_devices(&self) {
+        self.call_api("GET", "/api/devices".into(), None, |res, tx| {
+            if let Ok(v) = res {
+                let _ = tx.send(UiEvent::DevicesSnapshot(v));
+            }
+        });
+    }
+
+    fn refresh_tailscale(&self) {
+        self.call_api("GET", "/api/tailscale/status".into(), None, |res, tx| {
+            if let Ok(v) = res {
+                let _ = tx.send(UiEvent::TailscaleSnapshot(v));
+            }
+        });
+    }
+
+    fn refresh_accounts(&self) {
+        self.call_api("GET", "/api/accounts".into(), None, |res, tx| {
+            if let Ok(v) = res {
+                let _ = tx.send(UiEvent::AccountsSnapshot(v));
+            }
+        });
+    }
+
+    fn refresh_auto_rec(&self, preset: &str) {
+        self.call_api(
+            "GET",
+            format!("/api/auto-settings/recommend?preset={preset}"),
+            None,
+            |res, tx| {
+                if let Ok(v) = res {
+                    let _ = tx.send(UiEvent::AutoRecommend(v));
+                }
+            },
+        );
+    }
+
+    fn start_wan_feed(&mut self, ctx: egui::Context, session_id: &str) {
+        self.stop_feed();
+        let sess = self.state.remote_sessions.lock().unwrap().get(session_id).cloned();
+        let Some(sess) = sess else { return; };
+        let feed = Arc::new(StreamFeedState::new());
+        self.feed = Some(Arc::clone(&feed));
+
+        let mut rx = sess.from_remote_tx.subscribe();
+        let to_tx = sess.to_remote_tx.clone();
+        let f_clone = Arc::clone(&feed);
+        self.rt.spawn(async move {
+            let _ = to_tx
+                .send(r#"{"t":"start","w":1280,"h":720,"fps":60,"bitrate":6000,"codec":0}"#.into())
+                .await;
+            let mut dec: Option<MemVideoDecoder> = None;
+            let mut opus = OpusAudioPlayer::new(48000, 2);
+            let mut awaiting_key = true;
+            let mut seq = 1u64;
+            let mut frames_sec = 0u32;
+            let mut bytes_sec = 0u64;
+            let mut last_tick = Instant::now();
+
+            while !f_clone.stop_flag.load(Ordering::Acquire) {
+                match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
+                    Ok(Ok(RemoteWsMsg::Binary(bin))) => {
+                        if bin.len() <= 12 {
+                            continue;
+                        }
+                        bytes_sec += bin.len() as u64;
+                        let kind = bin[0];
+                        let flags = bin[1];
+                        let codec = bin[2] as i32;
+                        let payload = &bin[12..];
+                        if kind == 1 {
+                            let is_key = (flags & 1) != 0;
+                            if awaiting_key && !is_key {
+                                continue;
+                            }
+                            if dec.as_ref().map(|d| d.codec_id() != codec).unwrap_or(true) {
+                                dec = MemVideoDecoder::new(codec);
+                            }
+                            if let Some(ref mut d) = dec {
+                                if let Some((w, h, rgba)) = d.decode_rgba(payload) {
+                                    awaiting_key = false;
+                                    *f_clone.latest_frame.lock().unwrap() = Some(DecodedRgbaFrame {
+                                        width: w,
+                                        height: h,
+                                        rgba,
+                                        seq,
+                                    });
+                                    seq += 1;
+                                    frames_sec += 1;
+                                    ctx.request_repaint();
+                                }
+                            }
+                        } else if kind == 2 && !f_clone.audio_muted.load(Ordering::Acquire) {
+                            if let Some(ref mut ap) = opus {
+                                ap.push_packet(payload);
+                            }
+                        }
+                    }
+                    Ok(Ok(RemoteWsMsg::Text(txt))) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                            if v.get("t").and_then(|x| x.as_str()) == Some("clip") {
+                                if let Some(t) = v.get("text").and_then(|x| x.as_str()) {
+                                    *f_clone.clip_text.lock().unwrap() = t.to_string();
+                                    *f_clone.toast.lock().unwrap() = Some("Đã nhận Clipboard từ Host".into());
+                                }
+                            }
+                        }
+                    }
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                        awaiting_key = true;
+                        let _ = to_tx.send(r#"{"t":"idr"}"#.into()).await;
+                    }
+                    Ok(Err(_)) => break,
+                    Err(_) => {}
+                }
+                if last_tick.elapsed() >= Duration::from_secs(1) {
+                    f_clone.fps.store(frames_sec, Ordering::Release);
+                    f_clone.kbps.store(((bytes_sec * 8) / 1000) as u32, Ordering::Release);
+                    frames_sec = 0;
+                    bytes_sec = 0;
+                    last_tick = Instant::now();
+                }
+            }
+        });
+    }
+
+    fn start_room_feed(&mut self, ctx: egui::Context, session_id: &str) {
+        self.stop_feed();
+        let sess = self.state.room_sessions.lock().unwrap().get(session_id).cloned();
+        let Some(sess) = sess else { return; };
+        let feed = Arc::new(StreamFeedState::new());
+        *feed.member_id.lock().unwrap() = sess.member_id.lock().unwrap().clone();
+        *feed.my_role.lock().unwrap() = sess.my_role.lock().unwrap().clone();
+        feed.approved.store(sess.approved.load(Ordering::Acquire), Ordering::Release);
+        feed.waiting_room.store(!sess.approved.load(Ordering::Acquire), Ordering::Release);
+        *feed.room_state.lock().unwrap() = sess.last_room_json.lock().unwrap().clone();
+        self.feed = Some(Arc::clone(&feed));
+
+        let mut rx = sess.from_room_tx.subscribe();
+        let to_tx = sess.to_room_tx.clone();
+        let f_clone = Arc::clone(&feed);
+        self.rt.spawn(async move {
+            let mut dec: Option<MemVideoDecoder> = None;
+            let mut opus = OpusAudioPlayer::new(48000, 2);
+            let mut awaiting_key = true;
+            let mut seq = 1u64;
+            let mut frames_sec = 0u32;
+            let mut bytes_sec = 0u64;
+            let mut last_tick = Instant::now();
+            let mut started_for_presenter: Option<String> = None;
+
+            while !f_clone.stop_flag.load(Ordering::Acquire) {
+                match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                    Ok(Ok(RemoteWsMsg::Binary(bin))) => {
+                        if bin.len() <= 12 {
+                            continue;
+                        }
+                        bytes_sec += bin.len() as u64;
+                        let kind = bin[0];
+                        let flags = bin[1];
+                        let codec = bin[2] as i32;
+                        let payload = &bin[12..];
+                        if kind == 1 {
+                            let is_key = (flags & 1) != 0;
+                            if awaiting_key && !is_key {
+                                continue;
+                            }
+                            if dec.as_ref().map(|d| d.codec_id() != codec).unwrap_or(true) {
+                                dec = MemVideoDecoder::new(codec);
+                            }
+                            if let Some(ref mut d) = dec {
+                                if let Some((w, h, rgba)) = d.decode_rgba(payload) {
+                                    awaiting_key = false;
+                                    *f_clone.latest_frame.lock().unwrap() = Some(DecodedRgbaFrame {
+                                        width: w,
+                                        height: h,
+                                        rgba,
+                                        seq,
+                                    });
+                                    seq += 1;
+                                    frames_sec += 1;
+                                    ctx.request_repaint();
+                                }
+                            }
+                        } else if kind == 2 && !f_clone.audio_muted.load(Ordering::Acquire) {
+                            if let Some(ref mut ap) = opus {
+                                ap.push_packet(payload);
+                            }
+                        }
+                    }
+                    Ok(Ok(RemoteWsMsg::Text(txt))) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                            let tp = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                            match tp {
+                                "room_welcome" | "room_state" | "room_approved" => {
+                                    let room_obj = v.get("room").unwrap_or(&v).clone();
+                                    if tp == "room_welcome" {
+                                        if let Some(mid) = v.get("member_id").and_then(|x| x.as_str()) {
+                                            *f_clone.member_id.lock().unwrap() = Some(mid.to_string());
+                                        }
+                                        if let Some(r) = v.get("role").and_then(|x| x.as_str()) {
+                                            *f_clone.my_role.lock().unwrap() = r.to_string();
+                                        }
+                                        let app_ok = v.get("approved").and_then(|x| x.as_bool()).unwrap_or(true);
+                                        f_clone.approved.store(app_ok, Ordering::Release);
+                                        f_clone.waiting_room.store(!app_ok, Ordering::Release);
+                                    } else if tp == "room_approved" {
+                                        f_clone.approved.store(true, Ordering::Release);
+                                        f_clone.waiting_room.store(false, Ordering::Release);
+                                    }
+                                    let presenter = room_obj
+                                        .get("active_presenter_id")
+                                        .and_then(|x| x.as_str())
+                                        .map(str::to_string);
+                                    let my_id = f_clone.member_id.lock().unwrap().clone();
+                                    if presenter != started_for_presenter {
+                                        started_for_presenter = presenter.clone();
+                                        awaiting_key = true;
+                                        if presenter.is_some() && presenter != my_id {
+                                            let _ = to_tx
+                                                .send(r#"{"t":"start","w":1280,"h":720,"fps":60,"bitrate":6000,"codec":0}"#.into())
+                                                .await;
+                                        }
+                                    }
+                                    *f_clone.room_state.lock().unwrap() = Some(room_obj);
+                                    ctx.request_repaint();
+                                }
+                                "room_waiting" => {
+                                    f_clone.waiting_room.store(true, Ordering::Release);
+                                    ctx.request_repaint();
+                                }
+                                "room_chat" => {
+                                    let who = v.get("from_name").and_then(|x| x.as_str()).unwrap_or("Thành viên").to_string();
+                                    let msg = v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                    f_clone.chat_log.lock().unwrap().push((who, msg));
+                                    ctx.request_repaint();
+                                }
+                                "share_request" => {
+                                    let who = v.get("name").and_then(|x| x.as_str()).unwrap_or("Thành viên");
+                                    *f_clone.toast.lock().unwrap() = Some(format!("{who} xin quyền chia sẻ màn hình"));
+                                    ctx.request_repaint();
+                                }
+                                "room_error" => {
+                                    let err = v.get("error").and_then(|x| x.as_str()).unwrap_or("Lỗi phòng");
+                                    *f_clone.toast.lock().unwrap() = Some(err.to_string());
+                                    ctx.request_repaint();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                        awaiting_key = true;
+                        let _ = to_tx.send(r#"{"t":"idr"}"#.into()).await;
+                    }
+                    Ok(Err(_)) => break,
+                    Err(_) => {}
+                }
+                if last_tick.elapsed() >= Duration::from_secs(1) {
+                    f_clone.fps.store(frames_sec, Ordering::Release);
+                    f_clone.kbps.store(((bytes_sec * 8) / 1000) as u32, Ordering::Release);
+                    frames_sec = 0;
+                    bytes_sec = 0;
+                    last_tick = Instant::now();
+                }
+            }
+        });
+    }
+
+    fn stop_feed(&mut self) {
+        if let Some(f) = self.feed.take() {
+            f.stop_flag.store(true, Ordering::Release);
+        }
+        self.video_tex = None;
+        self.last_tex_seq = 0;
+    }
+
+    fn send_room_json(&self, session_id: &str, obj: Value) {
+        if let Some(sess) = self.state.room_sessions.lock().unwrap().get(session_id).cloned() {
+            let txt = obj.to_string();
+            let _ = sess.to_room_tx.try_send(txt);
+        }
+    }
+
+    fn send_wan_json(&self, session_id: &str, obj: Value) {
+        if let Some(sess) = self.state.remote_sessions.lock().unwrap().get(session_id).cloned() {
+            let txt = obj.to_string();
+            let _ = sess.to_remote_tx.try_send(txt);
+        }
+    }
+
+    fn poll_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.evt_rx.try_recv() {
+            match ev {
+                UiEvent::StateSnapshot(v) => {
+                    if self.guest_name_input.is_empty() {
+                        if let Some(g) = v.get("guest_name").and_then(|x| x.as_str()) {
+                            self.guest_name_input = g.to_string();
+                        }
+                    }
+                    if self.play_host.is_empty() {
+                        if let Some(first) = v
+                            .get("paired_hosts")
+                            .and_then(|x| x.as_array())
+                            .and_then(|a| a.first())
+                            .and_then(|h| h.get("name"))
+                            .and_then(|n| n.as_str())
+                        {
+                            self.play_host = first.to_string();
+                        }
+                    }
+                    self.snapshot = Some(v);
+                }
+                UiEvent::DevicesSnapshot(v) => {
+                    self.devices = v
+                        .get("devices")
+                        .and_then(|x| x.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                }
+                UiEvent::TailscaleSnapshot(v) => {
+                    self.tailscale = Some(v);
+                }
+                UiEvent::AccountsSnapshot(v) => {
+                    self.accounts = Some(v);
+                }
+                UiEvent::AutoRecommend(v) => {
+                    self.auto_rec = Some(v);
+                }
+                UiEvent::DiscoveredHosts(list) => {
+                    self.discovered = list;
+                }
+                UiEvent::AppsLoaded(list) => {
+                    if !list.is_empty() {
+                        self.play_app = list[0].clone();
+                        self.apps = list;
+                    }
+                }
+                UiEvent::StatusMsg(slot, msg) => match slot.as_str() {
+                    "quick" => self.quick_status = msg,
+                    "host" => self.host_status = msg,
+                    "room_create" => self.room_create_status = msg,
+                    "room_join" => self.room_join_status = msg,
+                    "devices" => self.devices_status = msg,
+                    "ts" => self.ts_status = msg,
+                    "play" => self.play_status = msg,
+                    "auto" => self.auto_status = msg,
+                    "accounts" => self.accounts_status = msg,
+                    "policy" => self.policy_status = msg,
+                    "update" => self.update_status = msg,
+                    "auth" => self.auth_status = msg,
+                    _ => {}
+                },
+                UiEvent::OpenWanRemote {
+                    session_id,
+                    hostname,
+                    transport,
+                    rtt_ms,
+                } => {
+                    self.start_wan_feed(ctx.clone(), &session_id);
+                    self.stage = ActiveStage::WanRemote {
+                        session_id,
+                        hostname,
+                        transport,
+                        rtt_ms,
+                    };
+                }
+                UiEvent::OpenMeetingRoom {
+                    session_id,
+                    room_code,
+                } => {
+                    self.start_room_feed(ctx.clone(), &session_id);
+                    self.stage = ActiveStage::MeetingRoom {
+                        session_id,
+                        room_code,
+                    };
+                }
+            }
+        }
+    }
+
+    fn execute_consent_action(&mut self, action: ConsentAction) {
+        match action {
+            ConsentAction::ToggleConsentKey(key) => {
+                let mut cur = self.state.consent.lock().unwrap().clone();
+                match key.as_str() {
+                    "tailscale_local" => cur.tailscale_local = true,
+                    "tailscale_api" => cur.tailscale_api = true,
+                    "public_stun" => cur.public_stun = true,
+                    "router_portmap" => cur.router_portmap = true,
+                    "other_vpn_overlays" => cur.other_vpn_overlays = true,
+                    "github_updates" => cur.github_updates = true,
+                    _ => {}
+                }
+                if let Ok(v) = serde_json::to_value(&cur) {
+                    self.call_api("POST", "/api/consent".into(), Some(v), |_, _| {});
+                }
+                cur.save();
+                *self.state.consent.lock().unwrap() = cur;
+                self.refresh_state();
+                self.refresh_tailscale();
+            }
+            ConsentAction::TailscaleLocal => {
+                self.call_api(
+                    "POST",
+                    "/api/tailscale/link".into(),
+                    Some(serde_json::json!({
+                        "confirm_consent": true,
+                        "mode": "local",
+                        "prefer_tailscale_routing": true
+                    })),
+                    |res, tx| match res {
+                        Ok(v) => {
+                            let _ = tx.send(UiEvent::TailscaleSnapshot(v));
+                            let _ = tx.send(UiEvent::StatusMsg("ts".into(), "Đã liên kết Tailscale cục bộ.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::StatusMsg("ts".into(), e));
+                        }
+                    },
+                );
+                self.refresh_state();
+            }
+            ConsentAction::TailscaleApi => {
+                let local_ok = self.state.consent.lock().unwrap().tailscale_local;
+                self.call_api(
+                    "POST",
+                    "/api/tailscale/link".into(),
+                    Some(serde_json::json!({
+                        "confirm_consent": true,
+                        "mode": if local_ok { "both" } else { "api" },
+                        "tailnet": self.ts_tailnet.trim(),
+                        "api_key": self.ts_apikey.trim(),
+                        "prefer_tailscale_routing": self.ts_prefer_route,
+                    })),
+                    |res, tx| match res {
+                        Ok(v) => {
+                            let _ = tx.send(UiEvent::TailscaleSnapshot(v));
+                            let _ = tx.send(UiEvent::StatusMsg("ts".into(), "Đã liên kết Tailscale Cloud API.".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::StatusMsg("ts".into(), e));
+                        }
+                    },
+                );
+                self.refresh_state();
+            }
+            ConsentAction::GithubCheck => {
+                self.update_status = "Đang kiểm tra phiên bản mới từ GitHub Releases...".into();
+                self.call_api(
+                    "POST",
+                    "/api/update/check".into(),
+                    Some(serde_json::json!({
+                        "manifest_url": self.update_url_input.trim(),
+                        "confirm_consent": true
+                    })),
+                    |res, tx| {
+                        let msg = match res {
+                            Ok(v) => {
+                                if v["updateAvailable"].as_bool() == Some(true) {
+                                    format!(
+                                        "Có bản mới v{} (Ed25519={}): {}",
+                                        v["latestVersion"].as_str().unwrap_or("?"),
+                                        v["signatureVerified"].as_bool().unwrap_or(false),
+                                        v["asset"]["url"].as_str().unwrap_or("")
+                                    )
+                                } else {
+                                    format!("Bạn đang dùng bản mới nhất (v{}).", v["currentVersion"].as_str().unwrap_or("?"))
+                                }
+                            }
+                            Err(e) => e,
+                        };
+                        let _ = tx.send(UiEvent::StatusMsg("update".into(), msg));
+                    },
+                );
+                self.refresh_state();
+            }
+            ConsentAction::GithubInstall => {
+                self.update_status = "Đang tải gói cài đặt & xác minh chữ ký Ed25519 + SHA-256...".into();
+                self.call_api(
+                    "POST",
+                    "/api/update/install".into(),
+                    Some(serde_json::json!({
+                        "manifest_url": self.update_url_input.trim(),
+                        "launch_installer": true,
+                        "confirm_consent": true
+                    })),
+                    |res, tx| {
+                        let msg = match res {
+                            Ok(v) => {
+                                if v["launched"].as_bool() == Some(true) {
+                                    format!("Đã xác minh & mở bộ cài v{}", v["version"].as_str().unwrap_or("?"))
+                                } else {
+                                    format!("Đã tải & xác minh tại: {}", v["savedPath"].as_str().unwrap_or(""))
+                                }
+                            }
+                            Err(e) => e,
+                        };
+                        let _ = tx.send(UiEvent::StatusMsg("update".into(), msg));
+                    },
+                );
+                self.refresh_state();
+            }
+        }
+    }
+}
+
+impl eframe::App for LanternDesktopApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_events(ctx);
+        if self.last_poll.elapsed() >= Duration::from_millis(1200) {
+            self.last_poll = Instant::now();
+            self.refresh_state();
+        }
+
+        // Render stage or main console
+        match self.stage.clone() {
+            ActiveStage::WanRemote {
+                session_id,
+                hostname,
+                transport,
+                rtt_ms,
+            } => {
+                self.render_wan_stage(ctx, &session_id, &hostname, &transport, rtt_ms);
+            }
+            ActiveStage::MeetingRoom {
+                session_id,
+                room_code,
+            } => {
+                self.render_room_stage(ctx, &session_id, &room_code);
+            }
+            ActiveStage::Console => {
+                self.render_console(ctx);
+            }
+        }
+
+        self.render_modals(ctx);
+    }
+}
+
+impl Clone for ActiveStage {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Console => Self::Console,
+            Self::WanRemote {
+                session_id,
+                hostname,
+                transport,
+                rtt_ms,
+            } => Self::WanRemote {
+                session_id: session_id.clone(),
+                hostname: hostname.clone(),
+                transport: transport.clone(),
+                rtt_ms: *rtt_ms,
+            },
+            Self::MeetingRoom {
+                session_id,
+                room_code,
+            } => Self::MeetingRoom {
+                session_id: session_id.clone(),
+                room_code: room_code.clone(),
+            },
+        }
+    }
+}
+
+impl LanternDesktopApp {
+    fn update_video_texture(&mut self, ctx: &egui::Context) -> Option<egui::TextureId> {
+        let frame_opt = self
+            .feed
+            .as_ref()
+            .and_then(|f| f.latest_frame.lock().unwrap().take());
+        if let Some(fr) = frame_opt {
+            self.last_tex_seq = fr.seq;
+            let img = egui::ColorImage::from_rgba_unmultiplied(
+                [fr.width as usize, fr.height as usize],
+                &fr.rgba,
+            );
+            match &mut self.video_tex {
+                Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
+                None => {
+                    self.video_tex = Some(ctx.load_texture(
+                        "lantern_remote_screen",
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+        }
+        self.video_tex.as_ref().map(|t| t.id())
+    }
+
+    fn render_console(&mut self, ctx: &egui::Context) {
+        let snap = self.snapshot.clone().unwrap_or(Value::Null);
+        let active_acct = snap.get("active_account").and_then(|x| x.as_str()).map(str::to_string);
+        let guest_name = snap
+            .get("guest_name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("Khách")
+            .to_string();
+        let strict_mode = snap
+            .get("policy")
+            .and_then(|p| p.get("strict_mode"))
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+
+        egui::TopBottomPanel::top("topbar").show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.heading("Lantern Stream");
+                ui.label(format!("v{}", env!("CARGO_PKG_VERSION")));
+                ui.separator();
+                for (tab, lbl) in [
+                    (NavTab::Connect, "Kết nối nhanh"),
+                    (NavTab::Rooms, "Phòng họp"),
+                    (NavTab::Devices, "Thiết bị & Tailscale"),
+                    (NavTab::Dashboard, "Dashboard"),
+                    (NavTab::Settings, "Cài đặt & Tài khoản"),
+                ] {
+                    if ui.selectable_label(self.tab == tab, lbl).clicked() {
+                        self.tab = tab;
+                        match tab {
+                            NavTab::Devices => {
+                                self.refresh_devices();
+                                self.refresh_tailscale();
+                            }
+                            NavTab::Settings => {
+                                self.refresh_accounts();
+                                self.refresh_auto_rec(&self.auto_preset);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let theme_lbl = if self.dark_mode { "🌙 Dark" } else { "☀ Light" };
+                    if ui.button(theme_lbl).clicked() {
+                        self.dark_mode = !self.dark_mode;
+                        ctx.set_visuals(if self.dark_mode {
+                            egui::Visuals::dark()
+                        } else {
+                            egui::Visuals::light()
+                        });
+                    }
+                    let acct_lbl = match active_acct {
+                        Some(ref u) => format!("🟢 @{u}"),
+                        None => format!("👤 {guest_name}"),
+                    };
+                    if ui.button(acct_lbl).clicked() {
+                        self.refresh_accounts();
+                        self.show_account_modal = true;
+                    }
+                    let mode_lbl = if strict_mode { "🛡 Strict" } else { "⚡ Quick" };
+                    if ui.button(mode_lbl).clicked() {
+                        let mut pol = self.state.policy.lock().unwrap().clone();
+                        pol.strict_mode = !strict_mode;
+                        pol.host_accept_required = !strict_mode;
+                        pol.save();
+                        *self.state.policy.lock().unwrap() = pol;
+                        self.refresh_state();
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
+                NavTab::Connect => self.ui_tab_connect(ui, &snap),
+                NavTab::Rooms => self.ui_tab_rooms(ui, &snap),
+                NavTab::Devices => self.ui_tab_devices(ui),
+                NavTab::Dashboard => self.ui_tab_dashboard(ui, &snap),
+                NavTab::Settings => self.ui_tab_settings(ui, &snap),
+            });
+        });
+    }
+
+    fn ui_tab_connect(&mut self, ui: &mut egui::Ui, snap: &Value) {
+        let host_running = snap.get("host_running").and_then(|x| x.as_bool()).unwrap_or(false);
+        let host_code = snap.get("host_device_code").and_then(|x| x.as_str()).unwrap_or("");
+        let host_pin = snap.get("host_pin").and_then(|x| x.as_str()).unwrap_or("----");
+
+        ui.columns(2, |cols| {
+            // Left: Share / Host
+            cols[0].group(|ui| {
+                ui.heading("Chia sẻ & Phát màn hình (Host)");
+                ui.label("Chọn chế độ rồi bấm 1 chạm — không cần đăng nhập.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.share_mode, ShareModeChoice::RemoteControl, "🖱 Điều khiển từ xa");
+                    ui.selectable_value(&mut self.share_mode, ShareModeChoice::Present, "📽 Trình chiếu (Chỉ xem)");
+                    ui.selectable_value(&mut self.share_mode, ShareModeChoice::Meeting, "👥 Tạo Phòng họp");
+                });
+                ui.add_space(6.0);
+                if !host_running {
+                    if ui.button("▶ Bắt đầu chia sẻ").clicked() {
+                        if self.share_mode == ShareModeChoice::Meeting {
+                            self.host_status = "Đang tạo Phòng họp...".into();
+                            self.call_api(
+                                "POST",
+                                "/api/rooms/create".into(),
+                                Some(serde_json::json!({
+                                    "coord_url": self.coord_url_input.trim(),
+                                    "room_mode": "meeting",
+                                    "allow_anyone_share": true
+                                })),
+                                |res, tx| match res {
+                                    Ok(v) => {
+                                        let sid = v["sessionId"].as_str().unwrap_or("").to_string();
+                                        let code = v["roomCode"].as_str().unwrap_or("").to_string();
+                                        let _ = tx.send(UiEvent::OpenMeetingRoom { session_id: sid, room_code: code });
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(UiEvent::StatusMsg("host".into(), e));
+                                    }
+                                },
+                            );
+                        } else {
+                            let mode_str = if self.share_mode == ShareModeChoice::Present {
+                                "present"
+                            } else {
+                                "remote_control"
+                            };
+                            self.host_status = "Đang khởi động Host & đăng ký mã 9 số...".into();
+                            self.call_api(
+                                "POST",
+                                "/api/host/quick-share".into(),
+                                Some(serde_json::json!({ "synthetic": false, "room_mode": mode_str })),
+                                |res, tx| {
+                                    let msg = match res {
+                                        Ok(v) => format!(
+                                            "Sẵn sàng · Mã P2P: {} · PIN: {}",
+                                            v["deviceCode"].as_str().unwrap_or("---"),
+                                            v["accessPin"].as_str().unwrap_or("----")
+                                        ),
+                                        Err(e) => e,
+                                    };
+                                    let _ = tx.send(UiEvent::StatusMsg("host".into(), msg));
+                                },
+                            );
+                        }
+                    }
+                } else {
+                    if ui.button("⏹ Dừng chia sẻ").clicked() {
+                        self.call_api("POST", "/api/host/stop".into(), Some(serde_json::json!({})), |_, _| {});
+                    }
+                    ui.add_space(6.0);
+                    ui.group(|ui| {
+                        ui.label(format!("Mã phòng P2P:  {}", format_9_code(host_code)));
+                        ui.label(format!("PIN:  {host_pin}"));
+                        ui.horizontal(|ui| {
+                            if ui.button("Copy mã").clicked() && !host_code.is_empty() {
+                                ctx_copy(ui.ctx(), host_code);
+                                self.host_status = format!("Đã copy mã {}", format_9_code(host_code));
+                            }
+                            if ui.button("Copy Link Web (Phụ)").clicked() {
+                                if let Some(u) = snap.get("invite_url").and_then(|x| x.as_str()) {
+                                    ctx_copy(ui.ctx(), u);
+                                    self.host_status = format!("Đã copy link Web phụ: {u}");
+                                }
+                            }
+                        });
+                    });
+                }
+                ui.add_space(4.0);
+                ui.label(&self.host_status);
+
+                // Guest Accept Queue
+                if let Some(guests) = snap.get("pending_guests").and_then(|x| x.as_array()) {
+                    if !guests.is_empty() {
+                        ui.separator();
+                        ui.strong("🛡 Khách đang xin vào (Strict Accept)");
+                        for g in guests {
+                            let gid = g["id"].as_str().unwrap_or("").to_string();
+                            let gname = g["client_name"].as_str().unwrap_or("Khách");
+                            ui.horizontal(|ui| {
+                                ui.label(gname);
+                                if ui.button("Chỉ xem").clicked() {
+                                    self.call_api("POST", "/api/host/guest-decide".into(), Some(serde_json::json!({"request_id": gid, "approve": true, "view_only": true})), |_, _| {});
+                                }
+                                if ui.button("Cho phép").clicked() {
+                                    self.call_api("POST", "/api/host/guest-decide".into(), Some(serde_json::json!({"request_id": gid, "approve": true, "view_only": false})), |_, _| {});
+                                }
+                                if ui.button("Từ chối").clicked() {
+                                    self.call_api("POST", "/api/host/guest-decide".into(), Some(serde_json::json!({"request_id": gid, "approve": false})), |_, _| {});
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+
+            // Right: Smart Join
+            cols[1].group(|ui| {
+                ui.heading("Vào nhanh bằng Mã (Không cần đăng nhập)");
+                ui.label("Tự nhận diện Phòng họp, Trình chiếu hoặc Hỗ trợ từ xa.");
+                ui.add_space(6.0);
+                ui.label("Mã 9 số hoặc IP LAN / Tailscale:");
+                ui.text_edit_singleline(&mut self.quick_target);
+                ui.label("PIN (bỏ trống nếu phòng họp mở):");
+                ui.text_edit_singleline(&mut self.quick_pin);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("🔗 Kết nối ngay").clicked() {
+                        let target = self.quick_target.trim().to_string();
+                        let digits: String = target.chars().filter(|c| c.is_ascii_digit()).collect();
+                        let pin = self.quick_pin.trim().to_string();
+                        if digits.len() == 9 {
+                            self.quick_status = "Đang dò lộ trình & kết nối...".into();
+                            self.call_api(
+                                "POST",
+                                "/api/smart-join".into(),
+                                Some(serde_json::json!({
+                                    "coord_url": self.coord_url_input.trim(),
+                                    "device_code": digits,
+                                    "pin": pin,
+                                })),
+                                |res, tx| match res {
+                                    Ok(v) => {
+                                        if v["mode"] == "room" {
+                                            let _ = tx.send(UiEvent::OpenMeetingRoom {
+                                                session_id: v["sessionId"].as_str().unwrap_or("").into(),
+                                                room_code: v["roomCode"].as_str().unwrap_or("").into(),
+                                            });
+                                        } else if v["mode"] == "wan" {
+                                            let _ = tx.send(UiEvent::OpenWanRemote {
+                                                session_id: v["sessionId"].as_str().unwrap_or("").into(),
+                                                hostname: v["hostname"].as_str().unwrap_or("Remote Host").into(),
+                                                transport: v["transport"].as_str().unwrap_or("wan").into(),
+                                                rtt_ms: v["rttMs"].as_u64().unwrap_or(0) as u32,
+                                            });
+                                        } else {
+                                            let msg = format!(
+                                                "Đã ghép {} qua {} ({} ms) — vào Dashboard để mở.",
+                                                v["hostname"].as_str().unwrap_or(""),
+                                                v["address"].as_str().unwrap_or(""),
+                                                v["rttMs"].as_u64().unwrap_or(0)
+                                            );
+                                            let _ = tx.send(UiEvent::StatusMsg("quick".into(), msg));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(UiEvent::StatusMsg("quick".into(), e));
+                                    }
+                                },
+                            );
+                        } else if !target.is_empty() {
+                            self.quick_status = "Đang ghép PIN trực tiếp qua LAN/IP...".into();
+                            self.call_api(
+                                "POST",
+                                "/api/pair".into(),
+                                Some(serde_json::json!({ "host": target, "pin": pin })),
+                                |res, tx| {
+                                    let msg = match res {
+                                        Ok(v) => format!("Đã ghép với {} ({})", v["hostname"].as_str().unwrap_or(""), v["address"].as_str().unwrap_or("")),
+                                        Err(e) => e,
+                                    };
+                                    let _ = tx.send(UiEvent::StatusMsg("quick".into(), msg));
+                                },
+                            );
+                        }
+                    }
+                    if ui.button("Quét LAN").clicked() {
+                        self.quick_status = "Đang quét mạng LAN (mDNS)...".into();
+                        self.call_api("POST", "/api/discover".into(), Some(serde_json::json!({})), |res, tx| {
+                            if let Ok(Value::Array(arr)) = res {
+                                let n = arr.len();
+                                let _ = tx.send(UiEvent::DiscoveredHosts(arr));
+                                let _ = tx.send(UiEvent::StatusMsg("quick".into(), format!("Tìm thấy {n} máy trên LAN.")));
+                            }
+                        });
+                    }
+                });
+                ui.label(&self.quick_status);
+
+                ui.separator();
+                ui.strong("Máy gần đây & Cùng mạng LAN:");
+                for d in &self.discovered {
+                    let name = d["name"].as_str().unwrap_or("Host");
+                    let ip = d["addresses"].as_array().and_then(|a| a.first()).and_then(|x| x.as_str()).unwrap_or("");
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{name} ({ip})"));
+                        if ui.button("Chọn").clicked() {
+                            self.quick_target = ip.to_string();
+                        }
+                    });
+                }
+            });
+        });
+    }
+
+    fn ui_tab_rooms(&mut self, ui: &mut egui::Ui, snap: &Value) {
+        ui.columns(2, |cols| {
+            cols[0].group(|ui| {
+                ui.heading("Tạo Phòng họp / Trình chiếu mới");
+                ui.label("Tên phòng:");
+                ui.text_edit_singleline(&mut self.room_create_title);
+                ui.label("Chế độ phòng:");
+                egui::ComboBox::from_id_salt("room_mode_cb")
+                    .selected_text(match self.room_create_mode.as_str() {
+                        "present" => "Trình chiếu (Chỉ xem)",
+                        "remote_control" => "Hỗ trợ kỹ thuật (Cho điều khiển)",
+                        _ => "Phòng họp (ai cũng có thể chiếu · Chỉ xem)",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.room_create_mode, "meeting".into(), "Phòng họp (ai cũng có thể chiếu · Chỉ xem)");
+                        ui.selectable_value(&mut self.room_create_mode, "present".into(), "Trình chiếu (Chỉ xem)");
+                        ui.selectable_value(&mut self.room_create_mode, "remote_control".into(), "Hỗ trợ kỹ thuật (Cho điều khiển)");
+                    });
+                ui.label("PIN (bỏ trống = phòng mở):");
+                ui.text_edit_singleline(&mut self.room_create_pin);
+                ui.label("Tên hiển thị của bạn:");
+                ui.text_edit_singleline(&mut self.room_create_name);
+                ui.checkbox(&mut self.room_create_anyone, "Cho phép thành viên tự chia sẻ màn hình");
+                ui.checkbox(&mut self.room_create_wait, "Bật Phòng chờ (Chủ phòng duyệt)");
+                if ui.button("🚀 Tạo & Vào phòng ngay").clicked() {
+                    self.room_create_status = "Đang tạo phòng...".into();
+                    self.call_api(
+                        "POST",
+                        "/api/rooms/create".into(),
+                        Some(serde_json::json!({
+                            "coord_url": self.coord_url_input.trim(),
+                            "title": if self.room_create_title.trim().is_empty() { Value::Null } else { Value::String(self.room_create_title.trim().into()) },
+                            "room_mode": self.room_create_mode,
+                            "access_pin": self.room_create_pin.trim(),
+                            "allow_anyone_share": self.room_create_anyone,
+                            "waiting_room": self.room_create_wait,
+                            "display_name": if self.room_create_name.trim().is_empty() { Value::Null } else { Value::String(self.room_create_name.trim().into()) },
+                        })),
+                        |res, tx| match res {
+                            Ok(v) => {
+                                let _ = tx.send(UiEvent::OpenMeetingRoom {
+                                    session_id: v["sessionId"].as_str().unwrap_or("").into(),
+                                    room_code: v["roomCode"].as_str().unwrap_or("").into(),
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(UiEvent::StatusMsg("room_create".into(), e));
+                            }
+                        },
+                    );
+                }
+                ui.label(&self.room_create_status);
+            });
+
+            cols[1].group(|ui| {
+                ui.heading("Tham gia Phòng họp");
+                ui.label("Mã phòng 9 số:");
+                ui.text_edit_singleline(&mut self.room_join_code);
+                ui.label("PIN (nếu có):");
+                ui.text_edit_singleline(&mut self.room_join_pin);
+                ui.label("Tên hiển thị:");
+                ui.text_edit_singleline(&mut self.room_join_name);
+                if ui.button("Vào phòng").clicked() {
+                    self.room_join_status = "Đang vào phòng...".into();
+                    self.call_api(
+                        "POST",
+                        "/api/rooms/join".into(),
+                        Some(serde_json::json!({
+                            "coord_url": self.coord_url_input.trim(),
+                            "room_code": self.room_join_code.trim(),
+                            "pin": self.room_join_pin.trim(),
+                            "display_name": if self.room_join_name.trim().is_empty() { Value::Null } else { Value::String(self.room_join_name.trim().into()) },
+                        })),
+                        |res, tx| match res {
+                            Ok(v) => {
+                                let _ = tx.send(UiEvent::OpenMeetingRoom {
+                                    session_id: v["sessionId"].as_str().unwrap_or("").into(),
+                                    room_code: v["roomCode"].as_str().unwrap_or("").into(),
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(UiEvent::StatusMsg("room_join".into(), e));
+                            }
+                        },
+                    );
+                }
+                ui.label(&self.room_join_status);
+                ui.separator();
+                ui.strong("Phòng gần đây:");
+                if let Some(rooms) = snap.get("recent_rooms").and_then(|x| x.as_array()) {
+                    for r in rooms {
+                        let code = r["room_code"].as_str().unwrap_or("");
+                        let title = r["title"].as_str().unwrap_or(code);
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{title} ({})", format_9_code(code)));
+                            if ui.button("Chọn mã").clicked() {
+                                self.room_join_code = code.to_string();
+                            }
+                        });
+                    }
+                }
+            });
+        });
+    }
+
+    fn ui_tab_devices(&mut self, ui: &mut egui::Ui) {
+        ui.columns(2, |cols| {
+            cols[0].group(|ui| {
+                ui.heading("Thiết bị đã lưu (Sync Cloud)");
+                ui.horizontal(|ui| {
+                    if ui.button("+ Lưu máy này").clicked() {
+                        self.call_api("POST", "/api/devices/register-self".into(), Some(serde_json::json!({})), |res, tx| {
+                            if let Ok(v) = res {
+                                let _ = tx.send(UiEvent::DevicesSnapshot(v));
+                                let _ = tx.send(UiEvent::StatusMsg("devices".into(), "Đã lưu máy hiện tại.".into()));
+                            }
+                        });
+                    }
+                    if ui.button("↻ Đồng bộ Cloud").clicked() {
+                        self.call_api("POST", "/api/devices/sync".into(), Some(serde_json::json!({})), |res, tx| match res {
+                            Ok(v) => {
+                                let _ = tx.send(UiEvent::DevicesSnapshot(v));
+                                let _ = tx.send(UiEvent::StatusMsg("devices".into(), "Đã đồng bộ thiết bị từ tài khoản.".into()));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(UiEvent::StatusMsg("devices".into(), e));
+                            }
+                        });
+                    }
+                });
+                ui.separator();
+                for d in self.devices.clone() {
+                    let did = d["device_id"].as_str().unwrap_or("").to_string();
+                    let name = d["name"].as_str().unwrap_or("Device");
+                    let ts_ip = d["tailscale_ip"].as_str().unwrap_or("");
+                    let lan = d["lan_ips"].as_array().and_then(|a| a.first()).and_then(|x| x.as_str()).unwrap_or("");
+                    let code = d["active_code"].as_str().unwrap_or("");
+                    let target = if !ts_ip.is_empty() { ts_ip } else if !lan.is_empty() { lan } else { code };
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{name} · {target}"));
+                        if ui.button("Kết nối").clicked() {
+                            self.quick_target = target.to_string();
+                            self.tab = NavTab::Connect;
+                        }
+                        if ui.button("Xóa").clicked() {
+                            self.call_api("POST", "/api/devices/delete".into(), Some(serde_json::json!({"device_id": did})), |res, tx| {
+                                if let Ok(v) = res {
+                                    let _ = tx.send(UiEvent::DevicesSnapshot(v));
+                                }
+                            });
+                        }
+                    });
+                }
+                ui.separator();
+                ui.strong("Thêm thiết bị thủ công:");
+                ui.horizontal(|ui| {
+                    ui.label("Tên:");
+                    ui.text_edit_singleline(&mut self.dev_add_name);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("IP:");
+                    ui.text_edit_singleline(&mut self.dev_add_ip);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Mã 9 số:");
+                    ui.text_edit_singleline(&mut self.dev_add_code);
+                });
+                if ui.button("Lưu thiết bị").clicked() && !self.dev_add_name.trim().is_empty() {
+                    let ip = self.dev_add_ip.trim().to_string();
+                    let is_ts = ip.starts_with("100.");
+                    self.call_api(
+                        "POST",
+                        "/api/devices/upsert".into(),
+                        Some(serde_json::json!({
+                            "device_id": "",
+                            "name": self.dev_add_name.trim(),
+                            "os": "unknown",
+                            "lan_ips": if !is_ts && !ip.is_empty() { vec![ip.clone()] } else { Vec::<String>::new() },
+                            "tailscale_ip": if is_ts { Value::String(ip) } else { Value::Null },
+                            "active_code": if self.dev_add_code.trim().is_empty() { Value::Null } else { Value::String(self.dev_add_code.trim().into()) },
+                        })),
+                        |res, tx| {
+                            if let Ok(v) = res {
+                                let _ = tx.send(UiEvent::DevicesSnapshot(v));
+                            }
+                        },
+                    );
+                    self.dev_add_name.clear();
+                    self.dev_add_ip.clear();
+                    self.dev_add_code.clear();
+                }
+                ui.label(&self.devices_status);
+            });
+
+            cols[1].group(|ui| {
+                ui.heading("Liên kết Tailscale Mesh (Opt-In)");
+                let linked = self
+                    .tailscale
+                    .as_ref()
+                    .and_then(|t| t["linked"].as_bool())
+                    .unwrap_or(false);
+                if !linked {
+                    ui.label("🔒 Chưa cấp quyền đọc Tailscale. App không tự ý chạy lệnh hay đọc tài khoản Tailscale khi chưa được bạn đồng ý.");
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("🔗 Liên kết Tailscale trên máy này").clicked() {
+                            self.pending_consent = Some(PendingConsent {
+                                title: "Liên kết tài khoản Tailscale trên máy này?".into(),
+                                target: "Lệnh cục bộ: tailscale status --json".into(),
+                                detail: "Lantern Stream sẽ đọc trạng thái ứng dụng Tailscale đang đăng nhập (IP 100.x, tên Tailnet và danh sách thiết bị đồng cấp) để kết nối trực tiếp P2P.".into(),
+                                on_confirm: ConsentAction::TailscaleLocal,
+                            });
+                        }
+                        if ui.button("🔑 Dùng API Key").clicked() {
+                            self.ts_show_api_form = !self.ts_show_api_form;
+                        }
+                    });
+                } else {
+                    if let Some(ref ts) = self.tailscale {
+                        let self_ip = ts["self_ip"].as_str().unwrap_or("?");
+                        let tn = ts["tailnet"].as_str().unwrap_or("mặc định");
+                        ui.label(format!("Máy này: {self_ip} · Tailnet: {tn}"));
+                        ui.horizontal(|ui| {
+                            if ui.button("Quét lại").clicked() {
+                                self.refresh_tailscale();
+                            }
+                            if ui.button("Nhập Peer vào Thiết bị").clicked() {
+                                self.call_api("POST", "/api/tailscale/import".into(), Some(serde_json::json!({})), |res, tx| {
+                                    if let Ok(v) = res {
+                                        let n = v["imported"].as_u64().unwrap_or(0);
+                                        let _ = tx.send(UiEvent::DevicesSnapshot(v));
+                                        let _ = tx.send(UiEvent::StatusMsg("ts".into(), format!("Đã nhập {n} peer Tailscale.")));
+                                    }
+                                });
+                            }
+                            if ui.button("🔌 Ngắt liên kết").clicked() {
+                                self.call_api("POST", "/api/tailscale/unlink".into(), Some(serde_json::json!({})), |res, tx| {
+                                    if let Ok(v) = res {
+                                        let _ = tx.send(UiEvent::TailscaleSnapshot(v));
+                                        let _ = tx.send(UiEvent::StatusMsg("ts".into(), "Đã ngắt liên kết Tailscale.".into()));
+                                    }
+                                });
+                                self.refresh_state();
+                            }
+                        });
+                        if let Some(peers) = ts["peers"].as_array() {
+                            for p in peers {
+                                let name = p["hostname"].as_str().unwrap_or("peer");
+                                let ip = p["ips"].as_array().and_then(|a| a.first()).and_then(|x| x.as_str()).unwrap_or("");
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("{name} · {ip}"));
+                                    if ui.button("Kết nối IP").clicked() {
+                                        self.quick_target = ip.to_string();
+                                        self.tab = NavTab::Connect;
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+                if self.ts_show_api_form || self.tailscale.as_ref().and_then(|t| t["api_consented"].as_bool()).unwrap_or(false) {
+                    ui.separator();
+                    ui.label("Tailnet:");
+                    ui.text_edit_singleline(&mut self.ts_tailnet);
+                    ui.label("Tailscale API Key:");
+                    ui.add(egui::TextEdit::singleline(&mut self.ts_apikey).password(true));
+                    ui.checkbox(&mut self.ts_prefer_route, "Ưu tiên tuyến Tailscale");
+                    if ui.button("Xác nhận liên kết & Lưu API").clicked() {
+                        self.pending_consent = Some(PendingConsent {
+                            title: "Cho phép kết nối Tailscale Cloud API?".into(),
+                            target: "HTTPS: https://api.tailscale.com".into(),
+                            detail: "App sẽ gửi API Key lên api.tailscale.com để lấy danh sách thiết bị trong Tailnet.".into(),
+                            on_confirm: ConsentAction::TailscaleApi,
+                        });
+                    }
+                }
+                ui.label(&self.ts_status);
+            });
+        });
+    }
+
+    fn ui_tab_dashboard(&mut self, ui: &mut egui::Ui, snap: &Value) {
+        let tel = &snap["telemetry"];
+        let streaming = snap["streaming"].as_bool().unwrap_or(false);
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.strong(format!(
+                    "Render/Decode: {}/{} FPS · RTT: {} ms · Drop: {}",
+                    tel["render_fps"].as_u64().unwrap_or(0),
+                    tel["decode_fps"].as_u64().unwrap_or(0),
+                    tel["rtt_ms"].as_u64().unwrap_or(0),
+                    tel["dropped_frames"].as_u64().unwrap_or(0)
+                ));
+                if ui.button("⚡ Tối ưu tự động").clicked() {
+                    self.call_api("POST", "/api/auto-settings/apply".into(), Some(serde_json::json!({"preset": "auto"})), |res, tx| {
+                        if let Ok(v) = res {
+                            let r = &v["recommendation"];
+                            let _ = tx.send(UiEvent::StatusMsg(
+                                "play".into(),
+                                format!("Auto-Tune: {}x{} @ {} FPS ({})", r["width"], r["height"], r["fps"], r["network_class"].as_str().unwrap_or("")),
+                            ));
+                        }
+                    });
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.heading("Khởi chạy Native SDL2 Client (LAN / Tailscale)");
+            ui.horizontal(|ui| {
+                ui.label("Máy đích:");
+                ui.text_edit_singleline(&mut self.play_host);
+                if ui.button("Tải App").clicked() && !self.play_host.is_empty() {
+                    self.call_api("POST", "/api/apps".into(), Some(serde_json::json!({"host": self.play_host})), |res, tx| {
+                        if let Ok(Value::Array(arr)) = res {
+                            let titles: Vec<String> = arr.into_iter().filter_map(|x| x["title"].as_str().map(str::to_string)).collect();
+                            let _ = tx.send(UiEvent::AppsLoaded(titles));
+                        }
+                    });
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Bitrate (kbps):");
+                ui.add(egui::DragValue::new(&mut self.play_bitrate).range(2000..=150000));
+                ui.label("FPS:");
+                ui.add(egui::DragValue::new(&mut self.play_fps).range(30..=240));
+                ui.checkbox(&mut self.play_vsync, "VSync");
+                ui.checkbox(&mut self.play_fullscreen, "Toàn màn hình");
+            });
+            ui.horizontal(|ui| {
+                if !streaming && ui.button("▶ Bắt đầu Native Stream").clicked() && !self.play_host.is_empty() {
+                    let parts: Vec<u32> = self.play_res.split('x').filter_map(|s| s.parse().ok()).collect();
+                    let (w, h) = (parts.first().copied().unwrap_or(1920), parts.get(1).copied().unwrap_or(1080));
+                    self.call_api(
+                        "POST",
+                        "/api/play".into(),
+                        Some(serde_json::json!({
+                            "host": self.play_host,
+                            "app": self.play_app,
+                            "width": w,
+                            "height": h,
+                            "fps": self.play_fps,
+                            "bitrate_kbps": self.play_bitrate,
+                            "codec": self.play_codec,
+                            "vsync": self.play_vsync,
+                            "fullscreen": self.play_fullscreen,
+                        })),
+                        |res, tx| {
+                            let msg = match res {
+                                Ok(_) => "Đã mở cửa sổ Native SDL2 Stream.".into(),
+                                Err(e) => e,
+                            };
+                            let _ = tx.send(UiEvent::StatusMsg("play".into(), msg));
+                        },
+                    );
+                }
+                if streaming && ui.button("⏹ Dừng Stream").clicked() {
+                    self.call_api("POST", "/api/stop".into(), Some(serde_json::json!({})), |_, _| {});
+                }
+            });
+            ui.label(&self.play_status);
+        });
+    }
+
+    fn ui_tab_settings(&mut self, ui: &mut egui::Ui, snap: &Value) {
+        ui.group(|ui| {
+            ui.heading("Cài đặt tự động thông minh (Auto-Settings)");
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("auto_preset_cb")
+                    .selected_text(&self.auto_preset)
+                    .show_ui(ui, |ui| {
+                        for p in ["auto", "meeting", "present", "support", "gaming", "low_bandwidth"] {
+                            if ui.selectable_value(&mut self.auto_preset, p.into(), p).clicked() {
+                                self.refresh_auto_rec(p);
+                            }
+                        }
+                    });
+                if ui.button("Áp dụng tối ưu").clicked() {
+                    let preset = self.auto_preset.clone();
+                    self.call_api("POST", "/api/auto-settings/apply".into(), Some(serde_json::json!({"preset": preset})), |res, tx| {
+                        if let Ok(v) = res {
+                            let _ = tx.send(UiEvent::StatusMsg("auto".into(), format!("Đã áp dụng: {}", v["recommendation"]["reason"].as_str().unwrap_or(""))));
+                        }
+                    });
+                }
+            });
+            if let Some(ref rec) = self.auto_rec {
+                ui.label(format!(
+                    "{}×{} @ {} FPS · {} kbps · {} ({})",
+                    rec["width"], rec["height"], rec["fps"], rec["bitrate_kbps"],
+                    rec["codec"].as_str().unwrap_or("h264"),
+                    rec["network_class"].as_str().unwrap_or("auto"),
+                ));
+            }
+            ui.label(&self.auto_status);
+        });
+
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.heading("Quyền kết nối bên ngoài (External Consent — Mặc định TẮT)");
+            let c = &snap["consent"];
+            for (key, label, target, detail) in [
+                ("tailscale_local", "Đọc Tailscale cục bộ (tailscale status --json)", "Lệnh: tailscale status --json", "Đọc IP Tailnet và danh sách thiết bị đồng cấp trên máy."),
+                ("tailscale_api", "Gọi Tailscale Cloud API (api.tailscale.com)", "HTTPS: https://api.tailscale.com", "Gửi API Key lên Tailscale Cloud để đồng bộ peer."),
+                ("public_stun", "Hỏi STUN công cộng (Google/Cloudflare)", "UDP: stun.l.google.com, stun.cloudflare.com", "Dò IP:Port công cộng để đục lỗ UDP P2P."),
+                ("router_portmap", "Mở port Router cục bộ (UPnP IGD / NAT-PMP)", "LAN Gateway: UPnP / NAT-PMP", "Ánh xạ port UDP tạm thời trên Router."),
+                ("other_vpn_overlays", "Hiển thị/Quảng bá VPN ngoài (ZeroTier / WireGuard)", "Interface: zt*, wg*", "Cho phép sử dụng IP VPN ngoài."),
+                ("github_updates", "Kiểm tra & Tải cập nhật từ GitHub Releases", "HTTPS: https://github.com/khaihoang004/latern", "Tải manifest & bộ cài có chữ ký Ed25519."),
+            ] {
+                let mut cur_val = c[key].as_bool().unwrap_or(false);
+                if ui.checkbox(&mut cur_val, label).changed() {
+                    if cur_val {
+                        self.pending_consent = Some(PendingConsent {
+                            title: label.into(),
+                            target: target.into(),
+                            detail: detail.into(),
+                            on_confirm: ConsentAction::ToggleConsentKey(key.into()),
+                        });
+                    } else {
+                        let mut updated = self.state.consent.lock().unwrap().clone();
+                        match key {
+                            "tailscale_local" => updated.tailscale_local = false,
+                            "tailscale_api" => updated.tailscale_api = false,
+                            "public_stun" => updated.public_stun = false,
+                            "router_portmap" => updated.router_portmap = false,
+                            "other_vpn_overlays" => updated.other_vpn_overlays = false,
+                            "github_updates" => updated.github_updates = false,
+                            _ => {}
+                        }
+                        if let Ok(v) = serde_json::to_value(&updated) {
+                            self.call_api("POST", "/api/consent".into(), Some(v), |_, _| {});
+                        }
+                        updated.save();
+                        *self.state.consent.lock().unwrap() = updated;
+                        self.refresh_state();
+                    }
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.heading("Tài khoản & Chế độ Khách");
+            ui.horizontal(|ui| {
+                ui.label("Tên Khách:");
+                ui.text_edit_singleline(&mut self.guest_name_input);
+                if ui.button("Dùng Khách").clicked() {
+                    self.call_api("POST", "/api/accounts/guest".into(), Some(serde_json::json!({"guest_name": self.guest_name_input.trim()})), |_, _| {});
+                    self.refresh_state();
+                }
+                if ui.button("Quản lý / Đăng nhập").clicked() {
+                    self.refresh_accounts();
+                    self.show_account_modal = true;
+                }
+            });
+            ui.label(&self.accounts_status);
+        });
+
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.heading("Cập nhật ứng dụng (Ed25519 + SHA-256)");
+            ui.text_edit_singleline(&mut self.update_url_input);
+            ui.horizontal(|ui| {
+                if ui.button("Kiểm tra cập nhật").clicked() {
+                    if self.state.consent.lock().unwrap().github_updates {
+                        self.execute_consent_action(ConsentAction::GithubCheck);
+                    } else {
+                        self.pending_consent = Some(PendingConsent {
+                            title: "Cho phép kết nối GitHub Releases?".into(),
+                            target: "HTTPS: https://github.com/khaihoang004/latern/releases".into(),
+                            detail: "Kiểm tra phiên bản mới từ GitHub Releases (latest.json).".into(),
+                            on_confirm: ConsentAction::GithubCheck,
+                        });
+                    }
+                }
+                if ui.button("Tải & Cài bản mới").clicked() {
+                    if self.state.consent.lock().unwrap().github_updates {
+                        self.execute_consent_action(ConsentAction::GithubInstall);
+                    } else {
+                        self.pending_consent = Some(PendingConsent {
+                            title: "Cho phép tải bộ cài từ GitHub Releases?".into(),
+                            target: "HTTPS: https://github.com/khaihoang004/latern/releases".into(),
+                            detail: "Tải bản mới kèm xác minh Ed25519 + SHA-256.".into(),
+                            on_confirm: ConsentAction::GithubInstall,
+                        });
+                    }
+                }
+            });
+            ui.label(&self.update_status);
+        });
+    }
+
+    fn render_wan_stage(&mut self, ctx: &egui::Context, session_id: &str, hostname: &str, transport: &str, rtt_ms: u32) {
+        let tex_id = self.update_video_texture(ctx);
+        let (fps, kbps) = self
+            .feed
+            .as_ref()
+            .map(|f| (f.fps.load(Ordering::Acquire), f.kbps.load(Ordering::Acquire)))
+            .unwrap_or((0, 0));
+
+        egui::TopBottomPanel::top("wan_hud").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("← Trang chính").clicked() {
+                    self.stop_feed();
+                    self.stage = ActiveStage::Console;
+                    return;
+                }
+                ui.strong(hostname);
+                let badge = if transport == "p2p-udp" { "P2P Direct (UDP)" } else { "Cloudflare Relay (WSS)" };
+                ui.label(format!("[{badge}] · {fps} FPS · {:.1} Mbps · {rtt_ms} ms", kbps as f32 / 1000.0));
+                if ui.button("Sync IDR").clicked() {
+                    self.send_wan_json(session_id, serde_json::json!({"t":"idr"}));
+                }
+                if ui.button("📋 Clipboard").clicked() {
+                    self.show_clip_modal = true;
+                }
+            });
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if let Some(tid) = tex_id {
+                let avail = ui.available_size();
+                let resp = ui.add(egui::Image::new((tid, avail)).sense(egui::Sense::click_and_drag()));
+                if let Some(pos) = resp.hover_pos() {
+                    let rect = resp.rect;
+                    let x = (((pos.x - rect.left()) / rect.width().max(1.0)) * 65535.0).clamp(0.0, 65535.0) as i32;
+                    let y = (((pos.y - rect.top()) / rect.height().max(1.0)) * 65535.0).clamp(0.0, 65535.0) as i32;
+                    self.send_wan_json(session_id, serde_json::json!({"t":"abs","x":x,"y":y}));
+                }
+                if resp.clicked() {
+                    self.send_wan_json(session_id, serde_json::json!({"t":"btn","b":1,"d":true}));
+                    self.send_wan_json(session_id, serde_json::json!({"t":"btn","b":1,"d":false}));
+                }
+            } else {
+                ui.centered_and_justified(|ui| {
+                    ui.label("Đang chờ khung hình đầu tiên từ máy phát...");
+                });
+            }
+        });
+    }
+
+    fn render_room_stage(&mut self, ctx: &egui::Context, session_id: &str, room_code: &str) {
+        let tex_id = self.update_video_texture(ctx);
+        let (room_obj, my_id, my_role, waiting, chat, toast, fps, kbps) = {
+            if let Some(ref f) = self.feed {
+                (
+                    f.room_state.lock().unwrap().clone(),
+                    f.member_id.lock().unwrap().clone(),
+                    f.my_role.lock().unwrap().clone(),
+                    f.waiting_room.load(Ordering::Acquire),
+                    f.chat_log.lock().unwrap().clone(),
+                    f.toast.lock().unwrap().clone(),
+                    f.fps.load(Ordering::Acquire),
+                    f.kbps.load(Ordering::Acquire),
+                )
+            } else {
+                (None, None, "viewer".into(), false, Vec::new(), None, 0, 0)
+            }
+        };
+
+        let rm = room_obj.unwrap_or(Value::Null);
+        let title = rm["title"].as_str().unwrap_or("Phòng họp Lantern");
+        let mode = rm["room_mode"].as_str().unwrap_or("meeting");
+        let presenter_id = rm["active_presenter_id"].as_str();
+        let assist_id = rm["remote_assist_member_id"].as_str();
+        let allow_anyone = rm["allow_anyone_share"].as_bool().unwrap_or(true);
+        let is_presenting = my_id.as_deref().is_some() && presenter_id == my_id.as_deref();
+        let is_owner = my_role == "owner";
+        let can_share = is_owner || my_role == "presenter" || allow_anyone;
+        let can_control = !is_presenting
+            && presenter_id.is_some()
+            && (mode == "remote_control" || (my_id.as_deref().is_some() && assist_id == my_id.as_deref()));
+
+        egui::TopBottomPanel::top("room_hud").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("← Rời phòng").clicked() {
+                    self.stop_feed();
+                    self.call_api("POST", "/api/rooms/leave".into(), Some(serde_json::json!({"session_id": session_id})), |_, _| {});
+                    self.stage = ActiveStage::Console;
+                    return;
+                }
+                ui.strong(title);
+                if ui.button(format!("Mã: {}", format_9_code(room_code))).clicked() {
+                    ctx_copy(ctx, room_code);
+                }
+                let mode_lbl = match mode {
+                    "remote_control" => "Hỗ trợ điều khiển",
+                    "present" => "Trình chiếu · Chỉ xem",
+                    _ if can_control => "Bạn được cấp quyền ĐK",
+                    _ => "Phòng họp · Chỉ xem",
+                };
+                ui.label(format!("[{mode_lbl}] · {fps} FPS · {:.1} Mbps", kbps as f32 / 1000.0));
+                if !is_presenting && can_share && ui.button("🖥 Chia sẻ màn hình").clicked() {
+                    self.send_room_json(session_id, serde_json::json!({"type": "start_share"}));
+                }
+                if is_presenting && ui.button("⏹ Dừng chia sẻ").clicked() {
+                    self.send_room_json(session_id, serde_json::json!({"type": "stop_share"}));
+                }
+                if !is_presenting && !can_share && ui.button("✋ Xin chia sẻ").clicked() {
+                    self.send_room_json(session_id, serde_json::json!({"type": "request_share"}));
+                }
+                if let Some(ref f) = self.feed {
+                    let muted = f.audio_muted.load(Ordering::Acquire);
+                    if ui.button(if muted { "🔇 Bật tiếng" } else { "🔊 Tắt tiếng" }).clicked() {
+                        f.audio_muted.store(!muted, Ordering::Release);
+                    }
+                }
+                if let Some(t) = toast {
+                    ui.colored_label(egui::Color32::from_rgb(250, 204, 21), t);
+                }
+            });
+        });
+
+        egui::SidePanel::right("room_sidebar").default_width(300.0).show(ctx, |ui| {
+            if is_owner {
+                ui.strong("Quản trị Chủ phòng");
+                let mut any = allow_anyone;
+                if ui.checkbox(&mut any, "Ai cũng có thể tự chiếu").changed() {
+                    self.send_room_json(session_id, serde_json::json!({"type": "update_room", "allow_anyone_share": any}));
+                }
+                let mut wr = rm["waiting_room"].as_bool().unwrap_or(false);
+                if ui.checkbox(&mut wr, "Phòng chờ").changed() {
+                    self.send_room_json(session_id, serde_json::json!({"type": "update_room", "waiting_room": wr}));
+                }
+                let mut lk = rm["locked"].as_bool().unwrap_or(false);
+                if ui.checkbox(&mut lk, "Khóa phòng").changed() {
+                    self.send_room_json(session_id, serde_json::json!({"type": "update_room", "locked": lk}));
+                }
+                ui.separator();
+            }
+
+            if let Some(members) = rm["members"].as_array() {
+                ui.strong(format!("Thành viên ({})", members.len()));
+                egui::ScrollArea::vertical().max_height(210.0).id_salt("rm_mem_scroll").show(ui, |ui| {
+                    for m in members {
+                        let mid = m["id"].as_str().unwrap_or("").to_string();
+                        let mname = m["name"].as_str().unwrap_or("Khách");
+                        let mrole = m["role"].as_str().unwrap_or("viewer");
+                        let mappr = m["approved"].as_bool().unwrap_or(true);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(if Some(mid.as_str()) == my_id.as_deref() {
+                                format!("{mname} (Bạn · {mrole})")
+                            } else {
+                                format!("{mname} ({mrole})")
+                            });
+                            if is_owner && !mappr {
+                                if ui.button("Duyệt").clicked() {
+                                    self.send_room_json(session_id, serde_json::json!({"type": "approve_member", "member_id": mid}));
+                                }
+                                if ui.button("Từ chối").clicked() {
+                                    self.send_room_json(session_id, serde_json::json!({"type": "deny_member", "member_id": mid}));
+                                }
+                            } else if mappr {
+                                if (is_owner || is_presenting) && presenter_id.is_some() && presenter_id != Some(mid.as_str()) {
+                                    let granted = assist_id == Some(mid.as_str());
+                                    if ui.button(if granted { "Tắt ĐK" } else { "Cấp ĐK" }).clicked() {
+                                        self.send_room_json(session_id, serde_json::json!({
+                                            "type": if granted { "revoke_control" } else { "grant_control" },
+                                            "member_id": mid
+                                        }));
+                                    }
+                                }
+                                if is_owner && Some(mid.as_str()) != my_id.as_deref() && mrole != "owner" {
+                                    if ui.button("Cho chiếu").clicked() {
+                                        self.send_room_json(session_id, serde_json::json!({"type": "grant_presenter", "member_id": mid}));
+                                    }
+                                    if ui.button("Đuổi").clicked() {
+                                        self.send_room_json(session_id, serde_json::json!({"type": "kick_member", "member_id": mid}));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+
+            ui.separator();
+            ui.strong("Chat phòng họp");
+            egui::ScrollArea::vertical().max_height(240.0).id_salt("rm_chat_scroll").show(ui, |ui| {
+                for (who, msg) in &chat {
+                    ui.label(format!("{who}: {msg}"));
+                }
+            });
+            ui.horizontal(|ui| {
+                let enter = ui.text_edit_singleline(&mut self.room_chat_input).lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.button("Gửi").clicked() || enter) && !self.room_chat_input.trim().is_empty() {
+                    let txt = self.room_chat_input.trim().to_string();
+                    self.room_chat_input.clear();
+                    self.send_room_json(session_id, serde_json::json!({"type": "room_chat", "text": txt}));
+                }
+            });
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if waiting {
+                ui.centered_and_justified(|ui| {
+                    ui.heading("🛡 Đang chờ Chủ phòng duyệt bạn vào phòng...");
+                });
+            } else if is_presenting {
+                ui.centered_and_justified(|ui| {
+                    ui.heading("🖥 Bạn đang chia sẻ màn hình cho cả phòng");
+                });
+            } else if let Some(tid) = tex_id {
+                let avail = ui.available_size();
+                let resp = ui.add(egui::Image::new((tid, avail)).sense(egui::Sense::click_and_drag()));
+                if can_control {
+                    if let Some(pos) = resp.hover_pos() {
+                        let rect = resp.rect;
+                        let x = (((pos.x - rect.left()) / rect.width().max(1.0)) * 65535.0).clamp(0.0, 65535.0) as i32;
+                        let y = (((pos.y - rect.top()) / rect.height().max(1.0)) * 65535.0).clamp(0.0, 65535.0) as i32;
+                        self.send_room_json(session_id, serde_json::json!({"t": "abs", "x": x, "y": y}));
+                    }
+                    if resp.clicked() {
+                        self.send_room_json(session_id, serde_json::json!({"t": "btn", "b": 1, "d": true}));
+                        self.send_room_json(session_id, serde_json::json!({"t": "btn", "b": 1, "d": false}));
+                    }
+                }
+            } else {
+                ui.centered_and_justified(|ui| {
+                    ui.label("Chưa có ai chia sẻ màn hình. Bấm \"🖥 Chia sẻ màn hình\" ở thanh trên để trình chiếu.");
+                });
+            }
+        });
+    }
+
+    fn render_modals(&mut self, ctx: &egui::Context) {
+        if let Some(pc) = self.pending_consent.as_ref() {
+            let mut close_it = false;
+            let mut confirmed = false;
+            egui::Window::new(&pc.title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.strong(&pc.target);
+                    ui.add_space(4.0);
+                    ui.label(&pc.detail);
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Không đồng ý").clicked() {
+                            close_it = true;
+                        }
+                        if ui.button("✅ Đồng ý cấp quyền").clicked() {
+                            close_it = true;
+                            confirmed = true;
+                        }
+                    });
+                });
+            if close_it {
+                if let Some(taken) = self.pending_consent.take() {
+                    if confirmed {
+                        self.execute_consent_action(taken.on_confirm);
+                    }
+                }
+            }
+        }
+
+        if self.show_account_modal {
+            let mut open = true;
+            egui::Window::new("Tài khoản Lantern Stream")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label("Chế độ Khách luôn sẵn sàng không cần đăng nhập.");
+                    if let Some(ref accs) = self.accounts {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("👤 Khách ({})", accs["guest_name"].as_str().unwrap_or("Khách")));
+                            if ui.button("Chuyển sang Khách").clicked() {
+                                self.call_api("POST", "/api/accounts/switch".into(), Some(serde_json::json!({"username": null})), |res, tx| {
+                                    if let Ok(v) = res { let _ = tx.send(UiEvent::AccountsSnapshot(v)); }
+                                });
+                                self.refresh_state();
+                            }
+                        });
+                        if let Some(list) = accs["accounts"].as_array() {
+                            for a in list {
+                                let uname = a["username"].as_str().unwrap_or("").to_string();
+                                let dname = a["display_name"].as_str().unwrap_or(&uname);
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("{dname} (@{uname})"));
+                                    if ui.button("Chuyển").clicked() {
+                                        self.call_api("POST", "/api/accounts/switch".into(), Some(serde_json::json!({"username": uname})), |res, tx| {
+                                            if let Ok(v) = res { let _ = tx.send(UiEvent::AccountsSnapshot(v)); }
+                                        });
+                                        self.refresh_state();
+                                    }
+                                    if ui.button("Thoát").clicked() {
+                                        self.call_api("POST", "/api/accounts/logout".into(), Some(serde_json::json!({"username": uname})), |res, tx| {
+                                            if let Ok(v) = res { let _ = tx.send(UiEvent::AccountsSnapshot(v)); }
+                                        });
+                                        self.refresh_state();
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    ui.separator();
+                    ui.label("Tên đăng nhập:");
+                    ui.text_edit_singleline(&mut self.auth_username);
+                    ui.label("Tên hiển thị (khi đăng ký):");
+                    ui.text_edit_singleline(&mut self.auth_display);
+                    ui.label("Mật khẩu (>= 6 ký tự):");
+                    ui.add(egui::TextEdit::singleline(&mut self.auth_password).password(true));
+                    ui.horizontal(|ui| {
+                        if ui.button("Đăng nhập").clicked() {
+                            self.call_api("POST", "/api/accounts/login".into(), Some(serde_json::json!({
+                                "coord_url": self.coord_url_input.trim(),
+                                "username": self.auth_username.trim(),
+                                "password": self.auth_password,
+                            })), |res, tx| match res {
+                                Ok(v) => {
+                                    let _ = tx.send(UiEvent::AccountsSnapshot(v));
+                                    let _ = tx.send(UiEvent::StatusMsg("auth".into(), "Đăng nhập thành công!".into()));
+                                }
+                                Err(e) => { let _ = tx.send(UiEvent::StatusMsg("auth".into(), e)); }
+                            });
+                            self.refresh_state();
+                        }
+                        if ui.button("Tạo tài khoản mới").clicked() {
+                            self.call_api("POST", "/api/accounts/register".into(), Some(serde_json::json!({
+                                "coord_url": self.coord_url_input.trim(),
+                                "username": self.auth_username.trim(),
+                                "display_name": self.auth_display.trim(),
+                                "password": self.auth_password,
+                            })), |res, tx| match res {
+                                Ok(v) => {
+                                    let _ = tx.send(UiEvent::AccountsSnapshot(v));
+                                    let _ = tx.send(UiEvent::StatusMsg("auth".into(), "Đã tạo tài khoản!".into()));
+                                }
+                                Err(e) => { let _ = tx.send(UiEvent::StatusMsg("auth".into(), e)); }
+                            });
+                            self.refresh_state();
+                        }
+                    });
+                    ui.label(&self.auth_status);
+                });
+            self.show_account_modal = open;
+        }
+
+        if self.show_clip_modal {
+            let mut open = true;
+            egui::Window::new("Clipboard 2 chiều")
+                .open(&mut open)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.text_edit_multiline(&mut self.clip_modal_text);
+                    if let ActiveStage::WanRemote { ref session_id, .. } = self.stage {
+                        let sid = session_id.clone();
+                        ui.horizontal(|ui| {
+                            if ui.button("Gửi sang Host").clicked() {
+                                self.send_wan_json(&sid, serde_json::json!({"t": "clip", "text": self.clip_modal_text}));
+                            }
+                            if ui.button("Lấy từ Host").clicked() {
+                                self.send_wan_json(&sid, serde_json::json!({"t": "get_clip"}));
+                            }
+                        });
+                    }
+                });
+            self.show_clip_modal = open;
+        }
+    }
+}
+
+fn ctx_copy(ctx: &egui::Context, text: &str) {
+    ctx.copy_text(text.to_string());
+}
+
+pub fn run_native_app(state: AppState, rt: tokio::runtime::Handle, base_url: String) -> anyhow::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Lantern Stream")
+            .with_inner_size([1120.0, 740.0])
+            .with_min_inner_size([820.0, 560.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Lantern Stream",
+        options,
+        Box::new(move |cc| Ok(Box::new(LanternDesktopApp::new(cc, state, rt, base_url)))),
+    )
+    .map_err(|e| anyhow::anyhow!("Native UI error: {e}"))
+}

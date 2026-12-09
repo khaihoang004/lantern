@@ -4,25 +4,28 @@ use std::io::ErrorKind;
 use std::net::SocketAddr;
 
 use clap::Parser;
-use lantern_app::{build_app_router, build_viewer_router, tls::TlsListener, AppState};
+use lantern_app::{build_app_router, build_viewer_router, native_ui, tls::TlsListener, AppState};
 use tracing::{info, warn};
 
 #[derive(Parser)]
-#[command(name = "lantern-app", about = "Lantern Stream unified desktop app console")]
+#[command(name = "lantern-app", about = "Lantern Stream unified native desktop app")]
 struct Args {
     #[arg(long, default_value = "127.0.0.1:4174")]
     listen: SocketAddr,
     #[arg(long, default_value = "0.0.0.0:4175")]
     tls_listen: SocketAddr,
-    /// Automatically open the Lantern Stream desktop window (--app mode if available).
+    /// Run without opening the native desktop window (server/CLI mode).
+    #[arg(long)]
+    headless: bool,
+    /// Open the legacy browser console (--app mode) when running headless.
     #[arg(long)]
     open: bool,
-    /// Disable automatically opening the desktop window on Windows.
+    /// Compatibility flag (no-op for native window).
     #[arg(long)]
     no_open: bool,
 }
 
-fn spawn_desktop_window(url: &str) {
+fn spawn_legacy_browser_window(url: &str) {
     let url = url.to_string();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(250));
@@ -31,19 +34,7 @@ fn spawn_desktop_window(url: &str) {
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-            let mut candidates: Vec<String> = vec![
-                "msedge".into(),
-                "chrome".into(),
-                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".into(),
-                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe".into(),
-                r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
-                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe".into(),
-            ];
-            if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-                candidates.push(format!(r"{local_app_data}\Google\Chrome\Application\chrome.exe"));
-            }
-            for browser in &candidates {
+            for browser in ["msedge", "chrome"] {
                 if std::process::Command::new(browser).arg(&app_arg).spawn().is_ok() {
                     return;
                 }
@@ -66,55 +57,67 @@ fn spawn_desktop_window(url: &str) {
     });
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
         .init();
 
     let args = Args::parse();
-    let should_open = args.open || (cfg!(target_os = "windows") && !args.no_open);
-
-    let http_listener = match tokio::net::TcpListener::bind(args.listen).await {
-        Ok(l) => l,
-        Err(e) if e.kind() == ErrorKind::AddrInUse && should_open => {
-            info!(
-                "Lantern App is already running on http://{}; opening window",
-                args.listen
-            );
-            spawn_desktop_window(&format!("http://{}", args.listen));
-            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-            return Ok(());
-        }
-        Err(e) => return Err(e.into()),
-    };
-
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
     let state = AppState::default();
-    let app = build_app_router(state.clone());
-    let viewer = build_viewer_router(state.clone());
 
-    info!("Lantern App console: http://{}", args.listen);
-    if should_open {
-        spawn_desktop_window(&format!("http://{}", args.listen));
-    }
-
-    match tokio::net::TcpListener::bind(args.tls_listen).await {
-        Ok(tls_tcp) => match TlsListener::new(tls_tcp) {
-            Ok(tls_listener) => {
-                info!(
-                    "Lantern Web Viewer HTTPS (Mobile/Tablet): https://{}/watch?token={}",
-                    args.tls_listen, state.viewer_token
-                );
-                let http_fut = axum::serve(http_listener, app.clone());
-                let https_fut = axum::serve(tls_listener, viewer);
-                tokio::try_join!(http_fut, https_fut)?;
-                return Ok(());
+    let (bound_addr, http_listener) = rt.block_on(async {
+        match tokio::net::TcpListener::bind(args.listen).await {
+            Ok(l) => Ok((l.local_addr()?, l)),
+            Err(e) if e.kind() == ErrorKind::AddrInUse && !args.headless => {
+                let fallback = SocketAddr::new(args.listen.ip(), 0);
+                let l = tokio::net::TcpListener::bind(fallback).await?;
+                Ok((l.local_addr()?, l))
             }
-            Err(e) => warn!("HTTPS TLS setup failed ({e}); falling back to HTTP only"),
-        },
-        Err(e) => warn!("Could not bind HTTPS {} ({e}); falling back to HTTP only", args.tls_listen),
+            Err(e) => Err(anyhow::Error::from(e)),
+        }
+    })?;
+
+    info!("Lantern App local API: http://{}", bound_addr);
+    let app_router = build_app_router(state.clone());
+    let viewer_router = build_viewer_router(state.clone());
+    let tls_listen = args.tls_listen;
+    let viewer_token = state.viewer_token.clone();
+
+    let server_handle = rt.spawn(async move {
+        match tokio::net::TcpListener::bind(tls_listen).await {
+            Ok(tls_tcp) => match TlsListener::new(tls_tcp) {
+                Ok(tls_listener) => {
+                    info!(
+                        "Lantern Web Viewer HTTPS (phụ - Mobile/Browser): https://{}/watch?token={}",
+                        tls_listen, viewer_token
+                    );
+                    let http_fut = axum::serve(http_listener, app_router);
+                    let https_fut = axum::serve(tls_listener, viewer_router);
+                    let _ = tokio::try_join!(http_fut, https_fut);
+                    return;
+                }
+                Err(e) => warn!("HTTPS TLS setup failed ({e}); running HTTP only"),
+            },
+            Err(e) => warn!("Could not bind secondary Web Viewer HTTPS {} ({e})", tls_listen),
+        }
+        let _ = axum::serve(http_listener, app_router).await;
+    });
+
+    if args.headless {
+        if args.open && !args.no_open {
+            spawn_legacy_browser_window(&format!("http://{bound_addr}"));
+        }
+        rt.block_on(async move {
+            let _ = server_handle.await;
+        });
+        return Ok(());
     }
 
-    axum::serve(http_listener, app).await?;
-    Ok(())
+    // Main desktop flow: 100% self-contained Native Desktop Window (zero browser / Chromium)
+    let _ = args.no_open;
+    let base_url = format!("http://{bound_addr}");
+    native_ui::run_native_app(state, rt.handle().clone(), base_url)
 }

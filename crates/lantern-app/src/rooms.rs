@@ -133,15 +133,36 @@ fn spawn_ws_reader(mut reader: WsClientReader) -> mpsc::Receiver<WsMsg> {
 fn ensure_host_started_for_room(state: &AppState, synthetic: bool) {
     let mut guard = state.host.lock().unwrap();
     if guard.is_none() {
-        let mut opts = HostOptions::default();
-        opts.synthetic = synthetic;
-        opts.advertise_mdns = false;
-        if let Ok(service) = LanternHostService::start(opts) {
-            service.set_frame_callback(
-                Some(crate::ws::host_web_frame_trampoline),
-                Arc::as_ptr(&state.web_tx) as *mut std::ffi::c_void,
-            );
-            *guard = Some(service);
+        let make_opts = |base_port: Option<u16>| {
+            let mut opts = HostOptions::default();
+            opts.synthetic = synthetic;
+            opts.advertise_mdns = false;
+            if let Some(p) = base_port {
+                opts.base_port = p;
+            }
+            opts
+        };
+        let mut started = LanternHostService::start(make_opts(None));
+        if started.is_err() {
+            for _ in 0..5 {
+                let port = 48200 + (rand::thread_rng().next_u32() % 8000) as u16;
+                started = LanternHostService::start(make_opts(Some(port)));
+                if started.is_ok() {
+                    break;
+                }
+            }
+        }
+        match started {
+            Ok(service) => {
+                service.set_frame_callback(
+                    Some(crate::ws::host_web_frame_trampoline),
+                    Arc::as_ptr(&state.web_tx) as *mut std::ffi::c_void,
+                );
+                *guard = Some(service);
+            }
+            Err(e) => {
+                tracing::warn!("ensure_host_started_for_room failed: {e}");
+            }
         }
     }
     if let Some(host) = guard.as_ref() {
