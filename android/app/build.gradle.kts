@@ -12,8 +12,8 @@ android {
         applicationId = "com.lanternstream.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.7.2"
+        versionCode = 5
+        versionName = "0.7.3"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
