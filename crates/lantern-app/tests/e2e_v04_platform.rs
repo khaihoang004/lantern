@@ -445,7 +445,7 @@ async fn v04_guest_meeting_room_accounts_tailscale_and_verified_updater_e2e() {
     assert_eq!(st_c0, 200);
     assert_eq!(c0["tailscale_local"], false);
     assert_eq!(c0["tailscale_api"], false);
-    assert_eq!(c0["public_stun"], false);
+    assert_eq!(c0["public_stun"], true);
     assert_eq!(c0["router_portmap"], false);
     assert_eq!(c0["other_vpn_overlays"], false);
     assert_eq!(c0["github_updates"], false);
@@ -507,7 +507,7 @@ async fn v04_guest_meeting_room_accounts_tailscale_and_verified_updater_e2e() {
         Some(serde_json::json!({
             "tailscale_local": false,
             "tailscale_api": false,
-            "public_stun": true,
+            "public_stun": false,
             "router_portmap": true,
             "other_vpn_overlays": false,
             "github_updates": false
@@ -515,7 +515,7 @@ async fn v04_guest_meeting_room_accounts_tailscale_and_verified_updater_e2e() {
     )
     .await;
     assert_eq!(st_c2, 200);
-    assert_eq!(c2["public_stun"], true);
+    assert_eq!(c2["public_stun"], false);
     assert_eq!(c2["router_portmap"], true);
     assert_eq!(c2["tailscale_local"], false);
 

@@ -1,9 +1,14 @@
 use lantern_protocol::identity::lantern_state_dir;
 use serde::{Deserialize, Serialize};
 
-/// Opt-in consent registry for external services, third-party overlays, and non-Lantern hosts.
-/// All flags default to `false` until explicitly granted by the user.
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+fn default_true() -> bool {
+    true
+}
+
+/// Consent registry for external services, third-party overlays, and non-Lantern hosts.
+/// `public_stun` defaults to `true` for instant zero-config P2P UDP discovery (20-byte IP:Port probe, zero media),
+/// while all other third-party integrations default to `false` until explicitly granted by the user.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ExternalConsent {
     /// Permission to run local `tailscale status --json` and expose/advertise local Tailscale IPs.
@@ -11,6 +16,7 @@ pub struct ExternalConsent {
     /// Permission to query `https://api.tailscale.com` with user-provided API credentials.
     pub tailscale_api: bool,
     /// Permission to query public third-party STUN servers (Google/Cloudflare) for UDP hole punching.
+    #[serde(default = "default_true")]
     pub public_stun: bool,
     /// Permission to send UPnP IGD / NAT-PMP requests to modify local router port mappings.
     pub router_portmap: bool,
@@ -18,6 +24,19 @@ pub struct ExternalConsent {
     pub other_vpn_overlays: bool,
     /// Permission to connect to GitHub Releases (`github.com`) for checking/downloading updates.
     pub github_updates: bool,
+}
+
+impl Default for ExternalConsent {
+    fn default() -> Self {
+        Self {
+            tailscale_local: false,
+            tailscale_api: false,
+            public_stun: true,
+            router_portmap: false,
+            other_vpn_overlays: false,
+            github_updates: false,
+        }
+    }
 }
 
 impl ExternalConsent {
@@ -74,7 +93,7 @@ mod tests {
         let c = ExternalConsent::default();
         assert!(!c.tailscale_local);
         assert!(!c.tailscale_api);
-        assert!(!c.public_stun);
+        assert!(c.public_stun);
         assert!(!c.router_portmap);
         assert!(!c.other_vpn_overlays);
         assert!(!c.github_updates);

@@ -1674,12 +1674,12 @@ impl LanternDesktopApp {
 
         ui.add_space(6.0);
         ui.group(|ui| {
-            ui.heading("Quyền kết nối bên ngoài (External Consent — Mặc định TẮT)");
+            ui.heading("Quyền kết nối bên ngoài (STUN P2P mặc định BẬT; dịch vụ khác mặc định TẮT)");
             let c = &snap["consent"];
             for (key, label, target, detail) in [
                 ("tailscale_local", "Đọc Tailscale cục bộ (tailscale status --json)", "Lệnh: tailscale status --json", "Đọc IP Tailnet và danh sách thiết bị đồng cấp trên máy."),
                 ("tailscale_api", "Gọi Tailscale Cloud API (api.tailscale.com)", "HTTPS: https://api.tailscale.com", "Gửi API Key lên Tailscale Cloud để đồng bộ peer."),
-                ("public_stun", "Hỏi STUN công cộng (Google/Cloudflare)", "UDP: stun.l.google.com, stun.cloudflare.com", "Dò IP:Port công cộng để đục lỗ UDP P2P."),
+                ("public_stun", "Hỏi STUN công cộng (Google/Cloudflare — Mặc định BẬT, 0 media)", "UDP: stun.l.google.com, stun.cloudflare.com", "Dò IP:Port công cộng để đục lỗ UDP P2P."),
                 ("router_portmap", "Mở port Router cục bộ (UPnP IGD / NAT-PMP)", "LAN Gateway: UPnP / NAT-PMP", "Ánh xạ port UDP tạm thời trên Router."),
                 ("other_vpn_overlays", "Hiển thị/Quảng bá VPN ngoài (ZeroTier / WireGuard)", "Interface: zt*, wg*", "Cho phép sử dụng IP VPN ngoài."),
                 ("github_updates", "Kiểm tra & Tải cập nhật từ GitHub Releases", "HTTPS: https://github.com/khaihoang004/latern", "Tải manifest & bộ cài có chữ ký Ed25519."),
