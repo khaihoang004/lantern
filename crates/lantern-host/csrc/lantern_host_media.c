@@ -972,6 +972,26 @@ static void portal_emit_keyboard_keycode(int32_t keycode, uint32_t pressed) {
     dbus_message_unref(msg);
 }
 
+static void portal_emit_keyboard_keysym(int32_t keysym, uint32_t pressed) {
+    if (!g_host.portal_rd_ready || !g_host.portal_rd_conn) return;
+    DBusMessage* msg = dbus_message_new_method_call(
+        "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.RemoteDesktop", "NotifyKeyboardKeysym"
+    );
+    if (!msg) return;
+    const char* sh = g_host.portal_rd_session;
+    DBusMessageIter it, opt;
+    dbus_message_iter_init_append(msg, &it);
+    dbus_message_iter_append_basic(&it, DBUS_TYPE_OBJECT_PATH, &sh);
+    dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &opt);
+    dbus_message_iter_close_container(&it, &opt);
+    dbus_message_iter_append_basic(&it, DBUS_TYPE_INT32, &keysym);
+    dbus_message_iter_append_basic(&it, DBUS_TYPE_UINT32, &pressed);
+    dbus_connection_send(g_host.portal_rd_conn, msg, NULL);
+    dbus_connection_flush(g_host.portal_rd_conn);
+    dbus_message_unref(msg);
+}
+
 static void handle_input_packet(const uint8_t* data, int len) {
     if (len < (int)sizeof(NV_INPUT_HEADER)) return;
     const NV_INPUT_HEADER* hdr = (const NV_INPUT_HEADER*)data;
@@ -5495,14 +5515,21 @@ static void* audio_worker_fn(void* arg) {
 
     pa_simple* pa = NULL;
     int active_ch = req_ch;
+    pa_sample_spec ss = {
+        .format = PA_SAMPLE_S16LE,
+        .rate = 48000,
+        .channels = (uint8_t)active_ch,
+    };
+    pa_channel_map cmap;
+    pa_channel_map_init(&cmap);
+    pa_buffer_attr attr = {
+        .maxlength = (uint32_t)-1,
+        .tlength = (uint32_t)-1,
+        .prebuf = (uint32_t)-1,
+        .minreq = (uint32_t)-1,
+        .fragsize = 240U * (uint32_t)active_ch * sizeof(int16_t),
+    };
     if (!g_host.cfg.synthetic) {
-        pa_sample_spec ss = {
-            .format = PA_SAMPLE_S16LE,
-            .rate = 48000,
-            .channels = (uint8_t)active_ch,
-        };
-        pa_channel_map cmap;
-        pa_channel_map_init(&cmap);
         cmap.channels = (uint8_t)active_ch;
         if (active_ch == 2) {
             cmap.map[0] = PA_CHANNEL_POSITION_FRONT_LEFT;
@@ -5519,13 +5546,6 @@ static void* audio_worker_fn(void* arg) {
                 cmap.map[7] = PA_CHANNEL_POSITION_SIDE_RIGHT;
             }
         }
-        pa_buffer_attr attr = {
-            .maxlength = (uint32_t)-1,
-            .tlength = (uint32_t)-1,
-            .prebuf = (uint32_t)-1,
-            .minreq = (uint32_t)-1,
-            .fragsize = 240U * (uint32_t)active_ch * sizeof(int16_t),
-        };
         int pa_err = 0;
         pa = pa_simple_new(
             NULL, "LanternHost", PA_STREAM_RECORD, "@DEFAULT_MONITOR@", "System Audio", &ss, &cmap, &attr, &pa_err
@@ -5575,13 +5595,30 @@ static void* audio_worker_fn(void* arg) {
     fec_pkt.rtp.packetType = 127;
     fec_pkt.fecHeader.payloadType = 97;
 
+    uint64_t last_pa_retry_us = mono_us();
     while (atomic_load(&g_host.session_active)) {
         uint64_t t0 = mono_us();
+        if (!g_host.cfg.synthetic && !pa && t0 - last_pa_retry_us >= 2000000ULL) {
+            last_pa_retry_us = t0;
+            int pa_err = 0;
+            pa = pa_simple_new(
+                NULL,
+                "LanternHost",
+                PA_STREAM_RECORD,
+                "@DEFAULT_MONITOR@",
+                "System Audio",
+                &ss,
+                active_ch == 2 ? NULL : &cmap,
+                &attr,
+                &pa_err
+            );
+        }
         if (pa) {
             int pa_err = 0;
             if (pa_simple_read(pa, pcm, pcm_bytes, &pa_err) < 0) {
                 pa_simple_free(pa);
                 pa = NULL;
+                last_pa_retry_us = t0;
                 memset(pcm, 0, pcm_bytes);
             }
         } else {
@@ -6540,35 +6577,99 @@ void lantern_host_set_capture_source(int source_mode) {
 void lantern_host_inject_web_input(int kind, int a, int b) {
     if (g_host.cfg.synthetic) return;
     pthread_mutex_lock(&g_host.uinput_lock);
-    if (kind == 1 && g_host.uinput_abs_fd >= 0) {
+    if (kind == 1) {
         int ax = a < 0 ? 0 : (a > 65535 ? 65535 : a);
         int ay = b < 0 ? 0 : (b > 65535 ? 65535 : b);
-        uinput_emit(g_host.uinput_abs_fd, EV_ABS, ABS_X, ax);
-        uinput_emit(g_host.uinput_abs_fd, EV_ABS, ABS_Y, ay);
-        uinput_sync(g_host.uinput_abs_fd);
-    } else if (kind == 2 && g_host.uinput_fd >= 0) {
+        if (g_host.uinput_abs_fd >= 0) {
+            uinput_emit(g_host.uinput_abs_fd, EV_ABS, ABS_X, ax);
+            uinput_emit(g_host.uinput_abs_fd, EV_ABS, ABS_Y, ay);
+            uinput_sync(g_host.uinput_abs_fd);
+        } else if (g_host.portal_rd_ready) {
+            int mw = g_host.stream_src_w > 0 ? g_host.stream_src_w : (int)g_host.width;
+            int mh = g_host.stream_src_h > 0 ? g_host.stream_src_h : (int)g_host.height;
+            portal_emit_pointer_abs(((double)ax * mw) / 65535.0, ((double)ay * mh) / 65535.0);
+        }
+    } else if (kind == 2) {
         int dx = a < -32767 ? -32767 : (a > 32767 ? 32767 : a);
         int dy = b < -32767 ? -32767 : (b > 32767 ? 32767 : b);
-        uinput_emit(g_host.uinput_fd, EV_REL, REL_X, dx);
-        uinput_emit(g_host.uinput_fd, EV_REL, REL_Y, dy);
-        uinput_sync(g_host.uinput_fd);
-    } else if (kind == 3 && g_host.uinput_fd >= 0) {
+        if (g_host.uinput_fd >= 0) {
+            uinput_emit(g_host.uinput_fd, EV_REL, REL_X, dx);
+            uinput_emit(g_host.uinput_fd, EV_REL, REL_Y, dy);
+            uinput_sync(g_host.uinput_fd);
+        } else if (g_host.portal_rd_ready) {
+            portal_emit_pointer_motion((double)dx, (double)dy);
+        }
+    } else if (kind == 3) {
         int btn = a == 1 ? BTN_LEFT : (a == 2 ? BTN_MIDDLE : (a == 3 ? BTN_RIGHT : 0));
         if (btn != 0) {
-            uinput_emit(g_host.uinput_fd, EV_KEY, (uint16_t)btn, b ? 1 : 0);
-            uinput_sync(g_host.uinput_fd);
+            uint32_t pressed = b ? 1U : 0U;
+            if (g_host.uinput_fd >= 0) {
+                uinput_emit(g_host.uinput_fd, EV_KEY, (uint16_t)btn, (int32_t)pressed);
+                uinput_sync(g_host.uinput_fd);
+            } else if (g_host.portal_rd_ready) {
+                portal_emit_pointer_button(btn, pressed);
+            }
         }
-    } else if (kind == 4 && g_host.uinput_fd >= 0) {
+    } else if (kind == 4) {
         int w = a < -32767 ? -32767 : (a > 32767 ? 32767 : a);
         if (w != 0) {
-            uinput_emit(g_host.uinput_fd, EV_REL, REL_WHEEL, w);
-            uinput_sync(g_host.uinput_fd);
+            if (g_host.uinput_fd >= 0) {
+                uinput_emit(g_host.uinput_fd, EV_REL, REL_WHEEL, w);
+                uinput_sync(g_host.uinput_fd);
+            } else if (g_host.portal_rd_ready) {
+                portal_emit_pointer_axis(w);
+            }
         }
-    } else if (kind == 5 && g_host.uinput_fd >= 0) {
+    } else if (kind == 5) {
         int lk = vk_to_linux_key((short)(a & 0xFF));
         if (lk != 0) {
-            uinput_emit(g_host.uinput_fd, EV_KEY, (uint16_t)lk, b ? 1 : 0);
-            uinput_sync(g_host.uinput_fd);
+            uint32_t pressed = b ? 1U : 0U;
+            if (g_host.uinput_fd >= 0) {
+                uinput_emit(g_host.uinput_fd, EV_KEY, (uint16_t)lk, (int32_t)pressed);
+                uinput_sync(g_host.uinput_fd);
+            } else if (g_host.portal_rd_ready) {
+                portal_emit_keyboard_keycode(lk, pressed);
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_host.uinput_lock);
+}
+
+void lantern_host_inject_text(const char* utf8, int len) {
+    if (!utf8 || len <= 0 || g_host.cfg.synthetic) return;
+    pthread_mutex_lock(&g_host.uinput_lock);
+    if (g_host.uinput_fd < 0 && g_host.portal_rd_ready) {
+        const uint8_t* p = (const uint8_t*)utf8;
+        int i = 0;
+        while (i < len) {
+            uint32_t cp = 0;
+            uint8_t b0 = p[i];
+            if ((b0 & 0x80) == 0) {
+                cp = b0;
+                i += 1;
+            } else if ((b0 & 0xE0) == 0xC0 && i + 1 < len && (p[i + 1] & 0xC0) == 0x80) {
+                cp = ((uint32_t)(b0 & 0x1F) << 6) | (uint32_t)(p[i + 1] & 0x3F);
+                i += 2;
+            } else if ((b0 & 0xF0) == 0xE0 && i + 2 < len && (p[i + 1] & 0xC0) == 0x80 && (p[i + 2] & 0xC0) == 0x80) {
+                cp = ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(p[i + 1] & 0x3F) << 6) | (uint32_t)(p[i + 2] & 0x3F);
+                i += 3;
+            } else if ((b0 & 0xF8) == 0xF0 && i + 3 < len && (p[i + 1] & 0xC0) == 0x80 && (p[i + 2] & 0xC0) == 0x80 && (p[i + 3] & 0xC0) == 0x80) {
+                cp = ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(p[i + 1] & 0x3F) << 12) | ((uint32_t)(p[i + 2] & 0x3F) << 6) | (uint32_t)(p[i + 3] & 0x3F);
+                i += 4;
+            } else {
+                i += 1;
+                continue;
+            }
+            if (cp == '\r') continue;
+            int32_t keysym = 0;
+            if (cp == '\n') keysym = 0xFF0D;
+            else if (cp == '\t') keysym = 0xFF09;
+            else if (cp >= 0x20 && cp <= 0xFF) keysym = (int32_t)cp;
+            else if (cp >= 0x100) keysym = (int32_t)(0x01000000U | cp);
+            if (keysym != 0) {
+                portal_emit_keyboard_keysym(keysym, 1U);
+                portal_emit_keyboard_keysym(keysym, 0U);
+            }
         }
     }
     pthread_mutex_unlock(&g_host.uinput_lock);

@@ -187,15 +187,33 @@ fn parse_url(url: &str) -> Result<ParsedUrl, String> {
     })
 }
 
+async fn connect_tcp_prefer_ipv4_async(addr: &str) -> Result<TcpStream, String> {
+    let resolved = tokio::net::lookup_host(addr)
+        .await
+        .map_err(|e| format!("DNS lookup ({addr}): {e}"))?;
+    let mut addrs: Vec<std::net::SocketAddr> = resolved.collect();
+    addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+    let mut last_err: Option<String> = None;
+    for candidate in addrs {
+        match tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(candidate)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(e)) => last_err = Some(e.to_string()),
+            Err(_) => last_err = Some("connect timeout".to_string()),
+        }
+    }
+    Err(format!(
+        "TCP connect ({addr}): {}",
+        last_err.unwrap_or_else(|| "no resolved addresses".to_string())
+    ))
+}
+
 async fn open_stream(parsed: &ParsedUrl) -> Result<NetStream, String> {
     let addr = if parsed.host.contains(':') && !parsed.host.starts_with('[') {
         format!("[{}]:{}", parsed.host, parsed.port)
     } else {
         format!("{}:{}", parsed.host, parsed.port)
     };
-    let tcp = TcpStream::connect(&addr)
-        .await
-        .map_err(|e| format!("TCP connect ({addr}): {e}"))?;
+    let tcp = connect_tcp_prefer_ipv4_async(&addr).await?;
     let _ = tcp.set_nodelay(true);
     if !parsed.tls {
         return Ok(NetStream::Plain(tcp));

@@ -1935,6 +1935,39 @@ void lantern_host_inject_web_input(int kind, int a, int b) {
     pthread_mutex_unlock(&g_host.input_lock);
 }
 
+void lantern_host_inject_text(const char* utf8, int len) {
+    if (!utf8 || len <= 0 || g_host.cfg.synthetic) return;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, len, NULL, 0);
+    if (wlen <= 0) return;
+    WCHAR* wbuf = (WCHAR*)malloc((size_t)wlen * sizeof(WCHAR));
+    if (!wbuf) return;
+    if (MultiByteToWideChar(CP_UTF8, 0, utf8, len, wbuf, wlen) > 0) {
+        pthread_mutex_lock(&g_host.input_lock);
+        for (int i = 0; i < wlen; i++) {
+            WCHAR ch = wbuf[i];
+            if (ch == L'\r') continue;
+            if (ch == L'\n') {
+                win_emit_key(VK_RETURN, true);
+                win_emit_key(VK_RETURN, false);
+            } else if (ch == L'\t') {
+                win_emit_key(VK_TAB, true);
+                win_emit_key(VK_TAB, false);
+            } else {
+                INPUT in[2] = {0};
+                in[0].type = INPUT_KEYBOARD;
+                in[0].ki.wScan = ch;
+                in[0].ki.dwFlags = KEYEVENTF_UNICODE;
+                in[1].type = INPUT_KEYBOARD;
+                in[1].ki.wScan = ch;
+                in[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+                SendInput(2, in, sizeof(INPUT));
+            }
+        }
+        pthread_mutex_unlock(&g_host.input_lock);
+    }
+    free(wbuf);
+}
+
 void lantern_host_inject_web_gamepad(
     int idx, uint16_t btns, uint8_t lt, uint8_t rt, int16_t lx, int16_t ly, int16_t rx, int16_t ry
 ) {

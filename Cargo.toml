@@ -12,7 +12,7 @@ members = [
 exclude = ["crates/lantern-mobile"]
 
 [workspace.package]
-version = "0.6.3"
+version = "0.7.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 

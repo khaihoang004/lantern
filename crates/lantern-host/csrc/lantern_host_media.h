@@ -64,6 +64,7 @@ void lantern_host_set_capture_source(int source_mode);
 void lantern_host_set_clipboard(const char* utf8, int len);
 int lantern_host_get_clipboard(char* out_buf, int out_cap, uint32_t* out_seq);
 void lantern_host_inject_web_input(int kind, int a, int b);
+void lantern_host_inject_text(const char* utf8, int len);
 void lantern_host_inject_web_gamepad(
     int idx, uint16_t btns, uint8_t lt, uint8_t rt, int16_t lx, int16_t ly, int16_t rx, int16_t ry
 );

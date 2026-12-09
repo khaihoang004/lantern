@@ -39,7 +39,7 @@ def sign_message_ed25519(priv_pem: str, msg: bytes) -> str:
 
 
 def infer_platform_key(filename: str) -> str | None:
-    for key in ("linux-x86_64", "linux-aarch64", "windows-x86_64", "darwin-aarch64", "darwin-x86_64"):
+    for key in ("linux-x86_64", "linux-aarch64", "windows-x86_64", "darwin-aarch64", "darwin-x86_64", "android-arm64"):
         if key in filename:
             return key
     return None
@@ -49,7 +49,7 @@ def asset_priority(filename: str) -> int:
     lower = filename.lower()
     if lower.endswith(("-setup.exe", ".exe", ".msi")):
         return 3
-    if lower.endswith((".appimage", ".dmg", ".deb")):
+    if lower.endswith((".appimage", ".dmg", ".deb", ".apk")):
         return 2
     if lower.endswith((".tar.gz", ".zip")):
         return 1
@@ -92,7 +92,7 @@ def main() -> None:
 
     manifest = {
         "version": args.version,
-        "notes": f"Lantern Stream v{args.version} (Windows 1-Click Installer, Dual-Mode LAN/WAN, P2P + Relay)",
+        "notes": f"Lantern Stream v{args.version} (Windows, Linux, Android · P2P UDP + QR)",
         "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "platforms": platforms,
     }

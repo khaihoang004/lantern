@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -33,6 +34,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -65,13 +67,15 @@ class MainActivity : ComponentActivity() {
     private val roomModeState = mutableStateOf("meeting")
     private val waitingRoomState = mutableStateOf(false)
     private val viewOnlyState = mutableStateOf(true)
+    private val myMemberIdState = mutableStateOf<String?>(null)
+    private val activePresenterIdState = mutableStateOf<String?>(null)
+    private val activePresenterNameState = mutableStateOf<String?>(null)
     private val audioMutedState = mutableStateOf(false)
     private val fpsState = mutableIntStateOf(0)
     private val kbpsState = mutableIntStateOf(0)
     private val videoWidthState = mutableIntStateOf(1280)
     private val videoHeightState = mutableIntStateOf(720)
     private val videoResState = mutableStateOf("1280x720")
-    private val isLandscapeState = mutableStateOf(false)
     private val showQrScannerState = mutableStateOf(false)
     private val chatMessages = mutableStateListOf<Pair<String, String>>()
 
@@ -198,18 +202,27 @@ class MainActivity : ComponentActivity() {
                 roomCodeState.value = v.optString("room_code")
             }
             "room_welcome", "room_state", "room_approved" -> {
+                if (v.optString("type") == "room_welcome") {
+                    val mid = v.optString("member_id")
+                    if (mid.isNotEmpty()) myMemberIdState.value = mid
+                }
                 val roomObj = if (v.has("room")) v.getJSONObject("room") else v
                 val rCode = roomObj.optString("room_code")
                 if (rCode.isNotEmpty()) roomCodeState.value = rCode
                 roomTitleState.value = roomObj.optString("title", "Phòng họp")
                 val mode = roomObj.optString("room_mode", "meeting")
                 roomModeState.value = mode
+                val presenterId = roomObj.optString("active_presenter_id").takeIf { it.isNotEmpty() && it != "null" }
+                activePresenterIdState.value = presenterId
+                activePresenterNameState.value = roomObj.optString("active_presenter_name").takeIf { it.isNotEmpty() && it != "null" }
+                val assistId = roomObj.optString("remote_assist_member_id").takeIf { it.isNotEmpty() && it != "null" }
                 if (v.optString("type") == "room_welcome") {
                     waitingRoomState.value = !v.optBoolean("approved", true)
                 } else if (v.optString("type") == "room_approved") {
                     waitingRoomState.value = false
                 }
-                viewOnlyState.value = (mode != "remote_control")
+                val myId = myMemberIdState.value
+                viewOnlyState.value = !(mode == "remote_control" || (!myId.isNullOrEmpty() && myId == assistId))
             }
             "room_waiting" -> {
                 waitingRoomState.value = true
@@ -322,8 +335,10 @@ class MainActivity : ComponentActivity() {
         audioPlayer.stop()
         isStreamingState.value = false
         roomCodeState.value = null
+        myMemberIdState.value = null
+        activePresenterIdState.value = null
+        activePresenterNameState.value = null
         waitingRoomState.value = false
-        isLandscapeState.value = false
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     }
 
@@ -549,6 +564,7 @@ class MainActivity : ComponentActivity() {
         var typedText by remember { mutableStateOf("") }
         var chatDraft by remember { mutableStateOf("") }
         val context = LocalContext.current
+        val isCurrentlyLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
         BoxWithConstraints(modifier = Modifier.fillMaxSize().background(Color.Black)) {
             val aspect = (videoWidthState.intValue.coerceAtLeast(1).toFloat() / videoHeightState.intValue.coerceAtLeast(1).toFloat()).coerceIn(0.4f, 3.5f)
@@ -653,6 +669,29 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+            } else if (roomCodeState.value != null && activePresenterIdState.value.isNullOrEmpty()) {
+                val rc = roomCodeState.value ?: ""
+                Box(Modifier.fillMaxSize().background(Color(0xCC0D1117)), contentAlignment = Alignment.Center) {
+                    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22))) {
+                        Column(
+                            Modifier.padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text("Phòng họp đã sẵn sàng", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                            Text("Mã phòng: $rc", color = Color(0xFF58A6FF), fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                            Text(
+                                "Đang chờ người trình bày chia sẻ màn hình...",
+                                color = Color(0xFF8B949E),
+                                fontSize = 13.sp,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(onClick = { copyText(rc, "Đã copy mã phòng") }) { Text("Copy mã") }
+                                OutlinedButton(onClick = { stopSession() }) { Text("Rời phòng") }
+                            }
+                        }
+                    }
+                }
             }
 
             if (showHud) {
@@ -699,15 +738,13 @@ class MainActivity : ComponentActivity() {
                     ) {
                         AssistChip(
                             onClick = {
-                                val next = !isLandscapeState.value
-                                isLandscapeState.value = next
-                                requestedOrientation = if (next) {
-                                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                requestedOrientation = if (isCurrentlyLandscape) {
+                                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                                 } else {
-                                    ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                                 }
                             },
-                            label = { Text(if (isLandscapeState.value) "🔄 Dọc" else "🔄 Ngang", fontSize = 11.sp) },
+                            label = { Text(if (isCurrentlyLandscape) "🔄 Dọc" else "🔄 Ngang", fontSize = 11.sp) },
                         )
                         AssistChip(
                             onClick = {
@@ -768,8 +805,8 @@ class MainActivity : ComponentActivity() {
                         OutlinedTextField(
                             value = typedText,
                             onValueChange = { typedText = it },
-                            label = { Text("Nhập chuỗi ký tự ASCII") },
-                            singleLine = true,
+                            label = { Text("Nhập văn bản (hỗ trợ Tiếng Việt)") },
+                            maxLines = 3,
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf("Enter" to 13, "Esc" to 27, "Bksp" to 8, "Tab" to 9).forEach { (lbl, vk) ->
@@ -786,8 +823,11 @@ class MainActivity : ComponentActivity() {
                 },
                 confirmButton = {
                     Button(onClick = {
-                        sendAsciiString(typedText)
-                        typedText = ""
+                        if (typedText.isNotEmpty()) {
+                            val obj = JSONObject().put("t", "text").put("text", typedText)
+                            LanternNative.sendJson(obj.toString())
+                            typedText = ""
+                        }
                         showKeyboardDialog = false
                     }) { Text("Gửi chữ") }
                 },
@@ -834,22 +874,4 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun hypotDist(dx: Float, dy: Float): Float = kotlin.math.sqrt(dx * dx + dy * dy)
-
-    private fun sendAsciiString(s: String) {
-        for (ch in s) {
-            val vk = when {
-                ch in 'a'..'z' -> ch.uppercaseChar().code
-                ch in 'A'..'Z' || ch in '0'..'9' -> ch.code
-                ch == ' ' -> 0x20
-                ch == '.' -> 0xBE
-                ch == ',' -> 0xBC
-                ch == '-' -> 0xBD
-                ch == '/' -> 0xBF
-                ch == '\n' -> 0x0D
-                else -> continue
-            }
-            LanternNative.sendJson("{\"t\":\"key\",\"vk\":$vk,\"d\":true}")
-            LanternNative.sendJson("{\"t\":\"key\",\"vk\":$vk,\"d\":false}")
-        }
-    }
 }

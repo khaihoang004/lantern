@@ -171,7 +171,7 @@ pub struct AppState {
 
 impl Default for AppState {
     fn default() -> Self {
-        let (tx, _) = tokio::sync::broadcast::channel(256);
+        let (tx, _) = tokio::sync::broadcast::channel(512);
         let mut tok = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut tok);
         Self {
