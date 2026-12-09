@@ -126,6 +126,7 @@ fn main() {
             .includes(&d.include_paths);
     }
     media_build.file(manifest_dir.join("csrc").join("lantern_media.c"));
+    media_build.file(manifest_dir.join("csrc").join("lantern_meeting_media.c"));
     media_build.compile("lantern_media");
     ml_build.compile("moonlight_common_c");
 
@@ -153,6 +154,11 @@ fn main() {
         println!("cargo:rustc-link-lib=winmm");
         println!("cargo:rustc-link-lib=gdi32");
         println!("cargo:rustc-link-lib=user32");
+        println!("cargo:rustc-link-lib=ole32");
+        println!("cargo:rustc-link-lib=mfplat");
+        println!("cargo:rustc-link-lib=mf");
+        println!("cargo:rustc-link-lib=mfreadwrite");
+        println!("cargo:rustc-link-lib=mfuuid");
         if target_env == "gnu" {
             println!("cargo:rustc-link-lib=pthread");
         }
@@ -165,4 +171,6 @@ fn main() {
     println!("cargo:rerun-if-changed=../../csrc/lantern_cuda_dl.h");
     println!("cargo:rerun-if-changed=csrc/lantern_media.h");
     println!("cargo:rerun-if-changed=csrc/lantern_media.c");
+    println!("cargo:rerun-if-changed=csrc/lantern_meeting_media.h");
+    println!("cargo:rerun-if-changed=csrc/lantern_meeting_media.c");
 }
