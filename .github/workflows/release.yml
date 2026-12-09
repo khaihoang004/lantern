@@ -80,13 +80,36 @@ jobs:
 
       - name: Package portable Windows zip with runtime DLLs
         run: |
+          shopt -s nullglob
           mkdir -p dist
           VERSION="${GITHUB_REF_NAME#v}"
           ARCHIVE="lantern-stream-${VERSION}-windows-x86_64.zip"
           for b in lantern-app.exe lantern-host.exe lantern.exe lantern-coord.exe; do
             cp "target/release/${b}" dist/
           done
-          ldd dist/*.exe | awk '/\/mingw64\/bin\// {print $3}' | sort -u | xargs -r -I{} cp -u "{}" dist/
+          # sdl2-compat's SDL2.dll calls LoadLibrary("SDL3.dll") in DllMain rather than static import,
+          # so copy SDL3.dll + core MinGW runtimes explicitly, then resolve all transitive DLL deps.
+          for extra_dll in /mingw64/bin/SDL3.dll /mingw64/bin/libwinpthread-1.dll /mingw64/bin/libgcc_s_seh-1.dll /mingw64/bin/libstdc++-6.dll; do
+            if [ -f "$extra_dll" ]; then
+              cp -u "$extra_dll" dist/
+            fi
+          done
+          for pass in 1 2 3 4; do
+            before_cnt="$(ls -1 dist/*.dll 2>/dev/null | wc -l)"
+            ldd dist/*.exe dist/*.dll | awk '/\/mingw64\/bin\// {print $3}' | sort -u | xargs -r -I{} cp -u "{}" dist/
+            after_cnt="$(ls -1 dist/*.dll 2>/dev/null | wc -l)"
+            [ "$before_cnt" -eq "$after_cnt" ] && break
+          done
+          echo "Bundled Windows DLLs:"
+          ls -1 dist/*.dll
+          if [ -f dist/SDL2.dll ] && grep -aqi "SDL3\.dll" dist/SDL2.dll && [ ! -f dist/SDL3.dll ]; then
+            echo "::error::SDL2.dll is sdl2-compat and requires SDL3.dll, but dist/SDL3.dll is missing!"
+            exit 1
+          fi
+          # Smoke-test under minimal PATH so missing static or DllMain-loaded DLLs fail CI immediately.
+          timeout 15 env PATH="/c/Windows/System32:/c/Windows" ./dist/lantern-app.exe --help >/dev/null
+          timeout 15 env PATH="/c/Windows/System32:/c/Windows" ./dist/lantern-host.exe --help >/dev/null
+          timeout 15 env PATH="/c/Windows/System32:/c/Windows" ./dist/lantern.exe --help >/dev/null
           cat > dist/Start-Lantern.bat <<'EOF'
           @echo off
           start "" "%~dp0lantern-app.exe"
