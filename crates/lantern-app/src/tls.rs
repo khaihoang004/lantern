@@ -104,10 +104,8 @@ pub struct AsyncTlsStream {
 impl AsyncTlsStream {
     pub fn connect_client(tcp: TcpStream, sni_host: &str) -> io::Result<Self> {
         let _ = tcp.set_nodelay(true);
-        let mut builder = SslConnector::builder(SslMethod::tls())
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-        builder.set_options(SslOptions::IGNORE_UNEXPECTED_EOF);
-        let connector = builder.build();
+        let connector = build_client_tls_connector()
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
         let mut conf = connector
             .configure()
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
@@ -359,5 +357,113 @@ impl Listener for TlsListener {
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
         self.inner.local_addr()
+    }
+}
+
+pub(crate) fn build_client_tls_connector() -> Result<SslConnector, String> {
+    let mut builder = SslConnector::builder(SslMethod::tls())
+        .map_err(|e| format!("TLS builder error: {e}"))?;
+    builder.set_options(SslOptions::IGNORE_UNEXPECTED_EOF);
+    configure_system_ca_roots(&mut builder);
+    Ok(builder.build())
+}
+
+fn configure_system_ca_roots(builder: &mut openssl::ssl::SslConnectorBuilder) {
+    if let Ok(path) = std::env::var("SSL_CERT_FILE") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() && std::path::Path::new(trimmed).is_file() {
+            let _ = builder.set_ca_file(trimmed);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for candidate in ["cacert.pem", "cert.pem"] {
+                let p = dir.join(candidate);
+                if p.is_file() {
+                    let _ = builder.set_ca_file(&p);
+                    break;
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = load_windows_root_certs(builder);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn load_windows_root_certs(builder: &mut openssl::ssl::SslConnectorBuilder) -> usize {
+    use core::ffi::c_void;
+
+    #[repr(C)]
+    struct CertContext {
+        dw_cert_encoding_type: u32,
+        pb_cert_encoded: *const u8,
+        cb_cert_encoded: u32,
+        _p_cert_info: *const c_void,
+        _h_cert_store: *mut c_void,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CertOpenSystemStoreA(h_prov: usize, sz_subsystem_protocol: *const u8) -> *mut c_void;
+        fn CertEnumCertificatesInStore(
+            h_cert_store: *mut c_void,
+            p_prev_cert_context: *const CertContext,
+        ) -> *const CertContext;
+        fn CertCloseStore(h_cert_store: *mut c_void, dw_flags: u32) -> i32;
+    }
+
+    let mut loaded = 0usize;
+    unsafe {
+        let store = CertOpenSystemStoreA(0, b"ROOT\0".as_ptr());
+        if store.is_null() {
+            return 0;
+        }
+        let mut prev: *const CertContext = core::ptr::null();
+        loop {
+            let ctx = CertEnumCertificatesInStore(store, prev);
+            if ctx.is_null() {
+                break;
+            }
+            prev = ctx;
+            let rec = &*ctx;
+            if (rec.dw_cert_encoding_type & 1) != 0
+                && !rec.pb_cert_encoded.is_null()
+                && rec.cb_cert_encoded > 0
+            {
+                let der = core::slice::from_raw_parts(
+                    rec.pb_cert_encoded,
+                    rec.cb_cert_encoded as usize,
+                );
+                if let Ok(x509) = openssl::x509::X509::from_der(der) {
+                    if builder.cert_store_mut().add_cert(x509).is_ok() {
+                        loaded += 1;
+                    }
+                }
+            }
+        }
+        let _ = CertCloseStore(store, 0);
+    }
+    loaded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_client_tls_connector_succeeds() {
+        let connector = build_client_tls_connector();
+        assert!(connector.is_ok());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn loads_windows_root_ca_certs() {
+        let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+        let loaded = load_windows_root_certs(&mut builder);
+        assert!(loaded > 0, "expected Windows ROOT store to contain CA certificates");
     }
 }
