@@ -17,18 +17,18 @@ use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc};
 
 use crate::consent::ExternalConsent;
-use crate::ws::{self, WebMediaFrame};
+use crate::ws;
 use crate::ws_client::{connect_ws, WsClientReader, WsClientWriter, WsMsg};
 use crate::AppState;
 
-const LP_MAGIC: &[u8; 2] = b"LP";
-const PKT_MEDIA: u8 = 1;
-const PKT_CTRL: u8 = 2;
-const PKT_KEEPALIVE: u8 = 3;
-const LP_HEADER_LEN: usize = 22;
-const MAX_UDP_CHUNK_PAYLOAD: usize = 1160;
-const DIR_HOST_TO_CLIENT: u32 = 1;
-const DIR_CLIENT_TO_HOST: u32 = 2;
+pub(crate) const LP_MAGIC: &[u8; 2] = b"LP";
+pub(crate) const PKT_MEDIA: u8 = 1;
+pub(crate) const PKT_CTRL: u8 = 2;
+pub(crate) const PKT_KEEPALIVE: u8 = 3;
+pub(crate) const LP_HEADER_LEN: usize = 22;
+pub(crate) const MAX_UDP_CHUNK_PAYLOAD: usize = 1160;
+pub(crate) const DIR_HOST_TO_CLIENT: u32 = 1;
+pub(crate) const DIR_CLIENT_TO_HOST: u32 = 2;
 
 #[derive(Clone, Debug)]
 pub enum RemoteWsMsg {
@@ -75,7 +75,7 @@ struct WanReadyMsg {
     rtt_ms: u32,
 }
 
-fn is_local_coord(coord_url: &str) -> bool {
+pub(crate) fn is_local_coord(coord_url: &str) -> bool {
     let lower = coord_url.to_ascii_lowercase();
     lower.contains("://127.0.0.1") || lower.contains("://localhost") || lower.contains("://[::1]")
 }
@@ -101,7 +101,14 @@ fn derive_wan_key(code: &str, pin: &str, token_hex: &str) -> [u8; 16] {
     key
 }
 
-fn encrypt_udp_packet(key: &[u8; 16], dir: u32, seq: u64, plaintext: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn derive_room_p2p_key(room_code: &str, token_hex: &str) -> [u8; 16] {
+    let digest = sha256(format!("lantern-room-p2p-v1:{room_code}:{token_hex}").as_bytes());
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&digest[..16]);
+    key
+}
+
+pub(crate) fn encrypt_udp_packet(key: &[u8; 16], dir: u32, seq: u64, plaintext: &[u8]) -> Option<Vec<u8>> {
     let mut nonce = [0u8; 12];
     nonce[..4].copy_from_slice(&dir.to_be_bytes());
     nonce[4..12].copy_from_slice(&seq.to_be_bytes());
@@ -114,7 +121,7 @@ fn encrypt_udp_packet(key: &[u8; 16], dir: u32, seq: u64, plaintext: &[u8]) -> O
     Some(out)
 }
 
-fn decrypt_udp_packet(key: &[u8; 16], expected_dir: u32, raw: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decrypt_udp_packet(key: &[u8; 16], expected_dir: u32, raw: &[u8]) -> Option<Vec<u8>> {
     if raw.len() < 28 {
         return None;
     }
@@ -128,7 +135,7 @@ fn decrypt_udp_packet(key: &[u8; 16], expected_dir: u32, raw: &[u8]) -> Option<V
     decrypt_aead(Cipher::aes_128_gcm(), key, Some(nonce), &[], ct, tag).ok()
 }
 
-fn build_lp_packet(
+pub(crate) fn build_lp_packet(
     pkt_type: u8,
     flags: u8,
     frame_id: u32,
@@ -163,20 +170,20 @@ struct PartialFrame {
     chunks: Vec<Option<Vec<u8>>>,
 }
 
-struct UdpFrameReassembler {
+pub(crate) struct UdpFrameReassembler {
     frames: BTreeMap<u32, PartialFrame>,
     newest_id: u32,
 }
 
 impl UdpFrameReassembler {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             frames: BTreeMap::new(),
             newest_id: 0,
         }
     }
 
-    fn push_media_chunk(&mut self, pt: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn push_media_chunk(&mut self, pt: &[u8]) -> Option<Vec<u8>> {
         if pt.len() < LP_HEADER_LEN || &pt[..2] != LP_MAGIC || pt[2] != PKT_MEDIA {
             return None;
         }
@@ -249,7 +256,7 @@ impl UdpFrameReassembler {
     }
 }
 
-async fn gather_udp_candidates(
+pub(crate) async fn gather_udp_candidates(
     sock: &UdpSocket,
     local_only: bool,
     consent: &ExternalConsent,
@@ -311,7 +318,6 @@ fn spawn_ws_reader_chan(mut reader: WsClientReader) -> mpsc::Receiver<WsMsg> {
 
 enum WsOut {
     Text(String),
-    Binary(Vec<u8>),
     Pong(Vec<u8>),
 }
 
@@ -319,104 +325,12 @@ async fn run_ws_writer_task(mut writer: WsClientWriter, mut rx: mpsc::Receiver<W
     while let Some(msg) = rx.recv().await {
         let res = match msg {
             WsOut::Text(s) => tokio::time::timeout(Duration::from_millis(450), writer.send_text(&s)).await,
-            WsOut::Binary(b) => tokio::time::timeout(Duration::from_millis(450), writer.send_binary(&b)).await,
             WsOut::Pong(p) => tokio::time::timeout(Duration::from_millis(450), writer.send_pong(&p)).await,
         };
         if !matches!(res, Ok(Ok(()))) {
             break;
         }
     }
-}
-
-fn encode_web_frame(packet_buf: &mut Vec<u8>, frame: &WebMediaFrame) {
-    packet_buf.clear();
-    packet_buf.push(frame.kind);
-    packet_buf.push(frame.flags);
-    packet_buf.push(frame.codec);
-    packet_buf.push(0);
-    packet_buf.extend_from_slice(&frame.ts_us.to_le_bytes());
-    packet_buf.extend_from_slice(&frame.data);
-}
-
-fn spawn_host_media_wss_pump(
-    state: AppState,
-    ws_tx: mpsc::Sender<WsOut>,
-    session_cancel: Arc<AtomicBool>,
-) {
-    if let Some(host) = state.host.lock().unwrap().as_ref() {
-        if host.telemetry().session_active {
-            host.request_idr();
-        }
-    }
-    tokio::spawn(async move {
-        let mut rx = state.web_tx.subscribe();
-        let mut packet_buf = Vec::with_capacity(65536);
-        let mut pending_video: Vec<WebMediaFrame> = Vec::with_capacity(16);
-        let mut pending_audio: Vec<WebMediaFrame> = Vec::with_capacity(8);
-        let mut last_idr_req = tokio::time::Instant::now() - Duration::from_secs(5);
-        let mut awaiting_idr = true;
-        while !session_cancel.load(Ordering::Acquire) {
-            tokio::select! {
-                res = rx.recv() => match res {
-                    Ok(frame) => {
-                        if frame.kind == 1 {
-                            pending_video.clear();
-                            pending_audio.clear();
-                            pending_video.push(frame);
-                            let audio_ok = state.policy.lock().unwrap().allow_audio;
-                            while let Ok(newer) = rx.try_recv() {
-                                if newer.kind == 2 && audio_ok {
-                                    pending_audio.push(newer);
-                                } else if newer.kind == 1 {
-                                    pending_video.push(newer);
-                                }
-                            }
-                            for af in pending_audio.drain(..) {
-                                encode_web_frame(&mut packet_buf, &af);
-                                if ws_tx.send(WsOut::Binary(packet_buf.clone())).await.is_err() {
-                                    return;
-                                }
-                            }
-                            let latest_idr_pos = pending_video.iter().rposition(|vf| (vf.flags & 1) != 0);
-                            let start_idx = if let Some(pos) = latest_idr_pos {
-                                awaiting_idr = false;
-                                pos
-                            } else if awaiting_idr {
-                                pending_video.len()
-                            } else {
-                                0
-                            };
-                            for vf in pending_video.drain(start_idx..) {
-                                encode_web_frame(&mut packet_buf, &vf);
-                                if ws_tx.send(WsOut::Binary(packet_buf.clone())).await.is_err() {
-                                    return;
-                                }
-                            }
-                        } else {
-                            if frame.kind == 2 && !state.policy.lock().unwrap().allow_audio {
-                                continue;
-                            }
-                            encode_web_frame(&mut packet_buf, &frame);
-                            if ws_tx.send(WsOut::Binary(packet_buf.clone())).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        awaiting_idr = true;
-                        if last_idr_req.elapsed() >= Duration::from_millis(400) {
-                            last_idr_req = tokio::time::Instant::now();
-                            if let Some(host) = state.host.lock().unwrap().as_ref() {
-                                host.request_idr();
-                            }
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                },
-                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
-            }
-        }
-    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -488,6 +402,7 @@ fn spawn_host_p2p_udp_pump(
     tokio::spawn(async move {
         let mut rx = state.web_tx.subscribe();
         let mut frame_id = 1u32;
+        let mut awaiting_idr = true;
         let mut last_idr_req = tokio::time::Instant::now() - Duration::from_secs(5);
         while !session_cancel.load(Ordering::Acquire) {
             tokio::select! {
@@ -495,6 +410,13 @@ fn spawn_host_p2p_udp_pump(
                     Ok(frame) => {
                         if frame.kind == 2 && !state.policy.lock().unwrap().allow_audio {
                             continue;
+                        }
+                        if frame.kind == 1 {
+                            if (frame.flags & 1) != 0 {
+                                awaiting_idr = false;
+                            } else if awaiting_idr {
+                                continue;
+                            }
                         }
                         let fid = frame_id;
                         frame_id = frame_id.wrapping_add(1);
@@ -519,6 +441,7 @@ fn spawn_host_p2p_udp_pump(
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
+                        awaiting_idr = true;
                         if last_idr_req.elapsed() >= Duration::from_millis(400) {
                             last_idr_req = tokio::time::Instant::now();
                             if let Some(host) = state.host.lock().unwrap().as_ref() {
@@ -542,7 +465,6 @@ async fn handle_host_wan_hello(
     hello: WanHelloMsg,
     ws_tx: mpsc::Sender<WsOut>,
     session_cancel: Arc<AtomicBool>,
-    use_wss_relay: Arc<AtomicBool>,
 ) {
     let token_bytes = match hex::decode(&hello.session_token_hex) {
         Ok(b) if b.len() == 16 => b,
@@ -574,7 +496,7 @@ async fn handle_host_wan_hello(
     }
 
     let punch_res = if !hello.udp_candidates.is_empty() && !session_cancel.load(Ordering::Acquire) {
-        punch_udp_candidates(&sock, &hello.udp_candidates, &token, Duration::from_millis(2200))
+        punch_udp_candidates(&sock, &hello.udp_candidates, &token, Duration::from_millis(3000))
             .await
             .ok()
     } else {
@@ -586,7 +508,6 @@ async fn handle_host_wan_hello(
     }
 
     if let Some(punch) = punch_res {
-        use_wss_relay.store(false, Ordering::Release);
         let ready = WanReadyMsg {
             kind: "wan_ready".to_string(),
             transport: "p2p-udp".to_string(),
@@ -597,16 +518,12 @@ async fn handle_host_wan_hello(
         }
         spawn_host_p2p_udp_pump(state, sock, punch.peer_addr, key, session_cancel);
     } else {
-        use_wss_relay.store(true, Ordering::Release);
-        let ready = WanReadyMsg {
-            kind: "wan_ready".to_string(),
-            transport: "wss-relay".to_string(),
-            rtt_ms: 0,
-        };
-        if let Ok(txt) = serde_json::to_string(&ready) {
-            let _ = ws_tx.send(WsOut::Text(txt)).await;
-        }
-        spawn_host_media_wss_pump(state, ws_tx, session_cancel);
+        let fail = serde_json::json!({
+            "type": "wan_p2p_failed",
+            "error": "Không đục lỗ P2P UDP trực tiếp được (NAT chặn). Video/Audio không đi qua Coordinator."
+        })
+        .to_string();
+        let _ = ws_tx.send(WsOut::Text(fail)).await;
     }
 }
 
@@ -635,7 +552,6 @@ pub fn spawn_host_wan_agent(
             let mut ws_in_rx = spawn_ws_reader_chan(reader);
             let (ws_tx, ws_rx) = mpsc::channel::<WsOut>(128);
             let writer_task = tokio::spawn(run_ws_writer_task(writer, ws_rx));
-            let use_wss_relay = Arc::new(AtomicBool::new(false));
             let (ctrl_reply_tx, mut ctrl_reply_rx) = mpsc::channel::<String>(32);
 
             let ws_tx_ctrl = ws_tx.clone();
@@ -671,25 +587,12 @@ pub fn spawn_host_wan_agent(
                                                 hello,
                                                 ws_tx.clone(),
                                                 sc,
-                                                Arc::clone(&use_wss_relay),
                                             ));
                                         }
                                         continue;
                                     } else if kind == "client_disconnected" {
                                         if let Some(prev) = active_session.take() {
                                             prev.store(true, Ordering::Release);
-                                        }
-                                        continue;
-                                    } else if kind == "wan_ready" {
-                                        if val.get("transport").and_then(|v| v.as_str()) == Some("wss-relay")
-                                            && !use_wss_relay.swap(true, Ordering::AcqRel)
-                                        {
-                                            if let Some(prev) = active_session.take() {
-                                                prev.store(true, Ordering::Release);
-                                            }
-                                            let sc = Arc::new(AtomicBool::new(false));
-                                            active_session = Some(Arc::clone(&sc));
-                                            spawn_host_media_wss_pump(state.clone(), ws_tx.clone(), sc);
                                         }
                                         continue;
                                     }
@@ -812,11 +715,24 @@ pub async fn connect_wan_hybrid(
     };
 
     let punch_res = if allow_udp_punch && !offer.udp_candidates.is_empty() {
-        punch_udp_candidates(&sock, &offer.udp_candidates, &token, Duration::from_millis(2200))
+        punch_udp_candidates(&sock, &offer.udp_candidates, &token, Duration::from_millis(3000))
             .await
             .ok()
     } else {
         None
+    };
+
+    let Some(punch) = punch_res else {
+        let _ = writer
+            .send_text(
+                r#"{"type":"wan_p2p_failed","error":"Không đục lỗ P2P UDP trực tiếp được (NAT chặn). Video/Audio không đi qua Coordinator."}"#,
+            )
+            .await;
+        let _ = writer.close().await;
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            "Không thể thiết lập kết nối P2P UDP trực tiếp (NAT/Tường lửa chặn). Đường truyền Video/Audio không đi qua Coordinator — hãy bật STUN công cộng / UPnP trong Cài đặt hoặc dùng cùng mạng LAN / Tailscale.".to_string(),
+        ));
     };
 
     let mut sid_raw = [0u8; 8];
@@ -827,154 +743,107 @@ pub async fn connect_wan_hybrid(
     let (to_remote_tx, mut to_remote_rx) = mpsc::channel::<String>(64);
     let cancel = Arc::new(AtomicBool::new(false));
 
-    let (transport, rtt_ms) = if let Some(punch) = punch_res {
-        let ready = WanReadyMsg {
-            kind: "wan_ready".to_string(),
-            transport: "p2p-udp".to_string(),
-            rtt_ms: punch.rtt_ms,
-        };
-        if let Ok(txt) = serde_json::to_string(&ready) {
-            let _ = writer.send_text(&txt).await;
-        }
-        // Wait briefly for host's wan_ready so host has exited punch_udp_candidates before first UDP media/ctrl packet
-        let ready_deadline = Instant::now() + Duration::from_millis(1200);
-        while Instant::now() < ready_deadline {
-            let rem = ready_deadline.saturating_duration_since(Instant::now());
-            match tokio::time::timeout(rem, ws_in_rx.recv()).await {
-                Ok(Some(WsMsg::Ping(p))) => {
-                    let _ = writer.send_pong(&p).await;
-                }
-                Ok(Some(WsMsg::Text(txt))) => {
-                    if let Ok(r) = serde_json::from_str::<WanReadyMsg>(&txt) {
-                        if r.kind == "wan_ready" {
-                            break;
-                        }
-                    }
-                }
-                Ok(Some(_)) => {}
-                _ => break,
-            }
-        }
-
-        let from_tx = from_remote_tx.clone();
-        let cancel_bg = Arc::clone(&cancel);
-        let peer_addr = punch.peer_addr;
-        tokio::spawn(async move {
-            let mut reasm = UdpFrameReassembler::new();
-            let mut seq = 1u64;
-            let mut buf = [0u8; 4096];
-            let mut keepalive = tokio::time::interval(Duration::from_secs(2));
-            let mut last_ws_ping = Instant::now();
-            while !cancel_bg.load(Ordering::Acquire) {
-                tokio::select! {
-                    res = sock.recv_from(&mut buf) => {
-                        let Ok((n, from)) = res else { break; };
-                        let pkt = &buf[..n];
-                        if n >= 25 && &pkt[..8] == b"LNTPUNCH" {
-                            if pkt[8] == 0x01 {
-                                let mut ack = pkt[..n.min(29)].to_vec();
-                                ack[8] = 0x02;
-                                let _ = sock.send_to(&ack, from).await;
-                            }
-                            continue;
-                        }
-                        if let Some(pt) = decrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, pkt) {
-                            if pt.len() >= LP_HEADER_LEN && &pt[..2] == LP_MAGIC {
-                                match pt[2] {
-                                    PKT_MEDIA => {
-                                        if let Some(frame_bytes) = reasm.push_media_chunk(&pt) {
-                                            let _ = from_tx.send(RemoteWsMsg::Binary(frame_bytes));
-                                        }
-                                    }
-                                    PKT_CTRL => {
-                                        if let Ok(txt) = std::str::from_utf8(&pt[LP_HEADER_LEN..]) {
-                                            let _ = from_tx.send(RemoteWsMsg::Text(txt.to_string()));
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                    maybe_cmd = to_remote_rx.recv() => {
-                        let Some(txt) = maybe_cmd else { break; };
-                        let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, txt.as_bytes());
-                        if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
-                            seq += 1;
-                            let _ = sock.send_to(&enc, peer_addr).await;
-                        }
-                    }
-                    ws_evt = ws_in_rx.recv() => match ws_evt {
-                        Some(WsMsg::Ping(p)) => {
-                            let _ = writer.send_pong(&p).await;
-                        }
-                        None => break,
-                        _ => {}
-                    },
-                    _ = keepalive.tick() => {
-                        let lp = build_lp_packet(PKT_KEEPALIVE, 0, 0, 0, 1, 0, 0, 0, &[]);
-                        if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
-                            seq += 1;
-                            let _ = sock.send_to(&enc, peer_addr).await;
-                        }
-                        if last_ws_ping.elapsed() >= Duration::from_secs(20) {
-                            last_ws_ping = Instant::now();
-                            let _ = writer.send_text(r#"{"type":"keepalive"}"#).await;
-                        }
-                    }
-                }
-            }
-            cancel_bg.store(true, Ordering::Release);
-            let _ = writer.close().await;
-        });
-
-        ("p2p-udp".to_string(), punch.rtt_ms)
-    } else {
-        let ready = WanReadyMsg {
-            kind: "wan_ready".to_string(),
-            transport: "wss-relay".to_string(),
-            rtt_ms: 0,
-        };
-        if let Ok(txt) = serde_json::to_string(&ready) {
-            let _ = writer.send_text(&txt).await;
-        }
-
-        let from_tx = from_remote_tx.clone();
-        let cancel_bg = Arc::clone(&cancel);
-        tokio::spawn(async move {
-            while !cancel_bg.load(Ordering::Acquire) {
-                tokio::select! {
-                    msg = ws_in_rx.recv() => match msg {
-                        Some(WsMsg::Binary(b)) => {
-                            let _ = from_tx.send(RemoteWsMsg::Binary(b));
-                        }
-                        Some(WsMsg::Text(t)) => {
-                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
-                                if v.get("t").is_some() {
-                                    let _ = from_tx.send(RemoteWsMsg::Text(t));
-                                }
-                            }
-                        }
-                        Some(WsMsg::Ping(p)) => {
-                            let _ = writer.send_pong(&p).await;
-                        }
-                        None => break,
-                        _ => {}
-                    },
-                    maybe_cmd = to_remote_rx.recv() => {
-                        let Some(txt) = maybe_cmd else { break; };
-                        if writer.send_text(&txt).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-            cancel_bg.store(true, Ordering::Release);
-            let _ = writer.close().await;
-        });
-
-        ("wss-relay".to_string(), 0)
+    let ready = WanReadyMsg {
+        kind: "wan_ready".to_string(),
+        transport: "p2p-udp".to_string(),
+        rtt_ms: punch.rtt_ms,
     };
+    if let Ok(txt) = serde_json::to_string(&ready) {
+        let _ = writer.send_text(&txt).await;
+    }
+    // Wait briefly for host's wan_ready so host has exited punch_udp_candidates before first UDP media/ctrl packet
+    let ready_deadline = Instant::now() + Duration::from_millis(1200);
+    while Instant::now() < ready_deadline {
+        let rem = ready_deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(rem, ws_in_rx.recv()).await {
+            Ok(Some(WsMsg::Ping(p))) => {
+                let _ = writer.send_pong(&p).await;
+            }
+            Ok(Some(WsMsg::Text(txt))) => {
+                if let Ok(r) = serde_json::from_str::<WanReadyMsg>(&txt) {
+                    if r.kind == "wan_ready" {
+                        break;
+                    }
+                }
+            }
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+
+    let from_tx = from_remote_tx.clone();
+    let cancel_bg = Arc::clone(&cancel);
+    let peer_addr = punch.peer_addr;
+    tokio::spawn(async move {
+        let mut reasm = UdpFrameReassembler::new();
+        let mut seq = 1u64;
+        let mut buf = [0u8; 4096];
+        let mut keepalive = tokio::time::interval(Duration::from_secs(2));
+        let mut last_ws_ping = Instant::now();
+        while !cancel_bg.load(Ordering::Acquire) {
+            tokio::select! {
+                res = sock.recv_from(&mut buf) => {
+                    let Ok((n, from)) = res else { break; };
+                    let pkt = &buf[..n];
+                    if n >= 25 && &pkt[..8] == b"LNTPUNCH" {
+                        if pkt[8] == 0x01 {
+                            let mut ack = pkt[..n.min(29)].to_vec();
+                            ack[8] = 0x02;
+                            let _ = sock.send_to(&ack, from).await;
+                        }
+                        continue;
+                    }
+                    if let Some(pt) = decrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, pkt) {
+                        if pt.len() >= LP_HEADER_LEN && &pt[..2] == LP_MAGIC {
+                            match pt[2] {
+                                PKT_MEDIA => {
+                                    if let Some(frame_bytes) = reasm.push_media_chunk(&pt) {
+                                        let _ = from_tx.send(RemoteWsMsg::Binary(frame_bytes));
+                                    }
+                                }
+                                PKT_CTRL => {
+                                    if let Ok(txt) = std::str::from_utf8(&pt[LP_HEADER_LEN..]) {
+                                        let _ = from_tx.send(RemoteWsMsg::Text(txt.to_string()));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                maybe_cmd = to_remote_rx.recv() => {
+                    let Some(txt) = maybe_cmd else { break; };
+                    let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, txt.as_bytes());
+                    if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
+                        seq += 1;
+                        let _ = sock.send_to(&enc, peer_addr).await;
+                    }
+                }
+                ws_evt = ws_in_rx.recv() => match ws_evt {
+                    Some(WsMsg::Ping(p)) => {
+                        let _ = writer.send_pong(&p).await;
+                    }
+                    None => break,
+                    _ => {}
+                },
+                _ = keepalive.tick() => {
+                    let lp = build_lp_packet(PKT_KEEPALIVE, 0, 0, 0, 1, 0, 0, 0, &[]);
+                    if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
+                        seq += 1;
+                        let _ = sock.send_to(&enc, peer_addr).await;
+                    }
+                    if last_ws_ping.elapsed() >= Duration::from_secs(20) {
+                        last_ws_ping = Instant::now();
+                        let _ = writer.send_text(r#"{"type":"keepalive"}"#).await;
+                    }
+                }
+            }
+        }
+        cancel_bg.store(true, Ordering::Release);
+        let _ = writer.close().await;
+    });
+
+    let (transport, rtt_ms) = ("p2p-udp".to_string(), punch.rtt_ms);
 
     state.remote_sessions.lock().unwrap().insert(
         session_id.clone(),

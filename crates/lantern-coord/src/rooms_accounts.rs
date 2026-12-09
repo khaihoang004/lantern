@@ -135,7 +135,6 @@ pub struct PublicRoomMember {
 #[derive(Clone)]
 pub enum RoomWsMsg {
     Text(String),
-    Binary(Vec<u8>),
     Close(u16, String),
 }
 
@@ -896,11 +895,6 @@ async fn handle_room_ws_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
                             break;
                         }
                     }
-                    Some(RoomWsMsg::Binary(b)) => {
-                        if write_ws_frame(&mut writer, 0x02, &b).await.is_err() {
-                            break;
-                        }
-                    }
                     Some(RoomWsMsg::Close(_, _)) | None => {
                         let _ = write_ws_frame(&mut writer, 0x08, &[]).await;
                         break;
@@ -916,20 +910,7 @@ async fn handle_room_ws_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
             0x09 => {
                 let _ = pong_tx.try_send(payload);
             }
-            0x02 => {
-                let guard = state.read().await;
-                if let Some(room) = guard.rooms.get(&room_code) {
-                    if room.active_presenter_id.as_deref() == Some(member_id.as_str())
-                        && room.members.get(&member_id).map(|m| m.member.approved).unwrap_or(false)
-                    {
-                        for (pid, entry) in &room.members {
-                            if pid != &member_id && entry.member.approved {
-                                let _ = entry.tx.try_send(RoomWsMsg::Binary(payload.clone()));
-                            }
-                        }
-                    }
-                }
-            }
+            0x02 => {}
             0x01 => {
                 let Ok(text) = std::str::from_utf8(&payload) else { continue; };
                 let Ok(cmd) = serde_json::from_str::<serde_json::Value>(text) else { continue; };
@@ -1120,6 +1101,34 @@ async fn process_room_text_cmd(
                     room.remote_assist_member_id = None;
                     room.updated_at_ms = now_ms();
                     broadcast_room_state(room);
+                }
+            }
+            "room_p2p_hello" | "room_p2p_offer" | "room_p2p_ready" | "room_p2p_failed" => {
+                if let Some(target_id) = cmd.get("target_id").and_then(|v| v.as_str()) {
+                    if target_id != member_id {
+                        let role_ok = match ctype {
+                            "room_p2p_hello" => room.active_presenter_id.as_deref() == Some(target_id),
+                            "room_p2p_offer" => room.active_presenter_id.as_deref() == Some(member_id),
+                            _ => {
+                                room.active_presenter_id.as_deref() == Some(member_id)
+                                    || room.active_presenter_id.as_deref() == Some(target_id)
+                            }
+                        };
+                        if role_ok {
+                            if let Some(target_entry) = room.members.get(target_id) {
+                                if target_entry.member.approved {
+                                    let mut fwd = cmd.clone();
+                                    if let Some(obj) = fwd.as_object_mut() {
+                                        obj.insert(
+                                            "from_id".to_string(),
+                                            serde_json::Value::String(member_id.to_string()),
+                                        );
+                                    }
+                                    let _ = target_entry.tx.try_send(RoomWsMsg::Text(fwd.to_string()));
+                                }
+                            }
+                        }
+                    }
                 }
             }
             _ => {}

@@ -665,15 +665,7 @@ export class RoomCoordinator extends DurableObject {
     if (!room || !me || !me.approved) return;
 
     if (typeof message !== "string") {
-      // Binary media fanout: strictly only accept from the active presenter!
-      if (room.activePresenterId !== memberId) return;
-      for (const peer of this.ctx.getWebSockets("rm")) {
-        const pid = this.ctx.getTags(peer)[1];
-        if (pid === memberId || !members[pid]?.approved) continue;
-        try {
-          peer.send(message);
-        } catch {}
-      }
+      // Zero-Media Coordinator: never relay binary media frames through Worker.
       return;
     }
 
@@ -820,6 +812,30 @@ export class RoomCoordinator extends DurableObject {
       return;
     }
 
+    if (
+      cmd.type === "room_p2p_hello" ||
+      cmd.type === "room_p2p_offer" ||
+      cmd.type === "room_p2p_ready" ||
+      cmd.type === "room_p2p_failed"
+    ) {
+      const targetId = typeof cmd.target_id === "string" ? cmd.target_id : "";
+      if (!targetId || targetId === memberId || !members[targetId]?.approved) return;
+      const roleOk =
+        cmd.type === "room_p2p_hello"
+          ? room.activePresenterId === targetId
+          : cmd.type === "room_p2p_offer"
+            ? room.activePresenterId === memberId
+            : room.activePresenterId === memberId || room.activePresenterId === targetId;
+      if (!roleOk) return;
+      const tws = this.findRoomSocket(targetId);
+      if (tws) {
+        try {
+          tws.send(JSON.stringify({ ...cmd, from_id: memberId }));
+        } catch {}
+      }
+      return;
+    }
+
     // Viewer <-> Active Presenter media & control commands ({"t": ...})
     if (cmd.t) {
       if (room.activePresenterId === memberId) {
@@ -855,6 +871,10 @@ export class RoomCoordinator extends DurableObject {
     const tags = this.ctx.getTags(ws);
     if (tags.includes("rm")) {
       await this.handleRoomWebSocketMessage(ws, tags[1], message);
+      return;
+    }
+    if (typeof message !== "string") {
+      // Zero-Media Coordinator: never relay binary video/audio frames over 1-1 signaling WS.
       return;
     }
     const targets = tags.includes("host")
@@ -919,7 +939,7 @@ export default {
     }
     const url = new URL(request.url);
     if (url.pathname === "/healthz") {
-      return json({ ok: true, service: "lantern-coord-edge", version: "0.4.0" });
+      return json({ ok: true, service: "lantern-coord-edge", version: "0.6.0", zero_media: true });
     }
 
     if (url.pathname === "/v1/auth/register" || url.pathname === "/v1/auth/login") {

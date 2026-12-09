@@ -179,7 +179,7 @@ async fn v04_guest_meeting_room_accounts_tailscale_and_verified_updater_e2e() {
         .unwrap();
 
     let mut got_video = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(7);
     while tokio::time::Instant::now() < deadline {
         if let Ok(Ok(Some(msg))) = tokio::time::timeout(Duration::from_millis(400), b_ws_r.recv()).await {
             if let WsMsg::Binary(bin) = msg {

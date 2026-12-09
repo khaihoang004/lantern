@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -33,6 +34,7 @@ struct MockCoordState {
     tickets: Arc<Mutex<HashMap<String, MockTicket>>>,
     host_ws: Arc<Mutex<HashMap<String, mpsc::Sender<(u8, Vec<u8>)>>>>,
     client_ws: Arc<Mutex<HashMap<String, Vec<mpsc::Sender<(u8, Vec<u8>)>>>>>,
+    coord_binary_frames: Arc<AtomicUsize>,
 }
 
 #[derive(Deserialize)]
@@ -220,6 +222,11 @@ async fn mock_coord_ws(
             }
             if op == 0x09 {
                 let _ = write_ws_unmasked_pong(&st, &code, &role, data).await;
+                continue;
+            }
+            if op == 0x02 {
+                // Zero-Media Coordinator: record and drop any binary frames if sent.
+                st.coord_binary_frames.fetch_add(1, Ordering::SeqCst);
                 continue;
             }
             if role == "host" {
@@ -419,10 +426,12 @@ async fn wan_hybrid_p2p_udp_and_wss_relay_fallback_e2e() {
     std::fs::create_dir_all(&tmp).unwrap();
     set_state_dir_override(tmp);
 
+    let mock_state = MockCoordState::default();
+    let mock_state_router = mock_state.clone();
     let coord_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let coord_addr = coord_listener.local_addr().unwrap();
     let coord_task = tokio::spawn(async move {
-        let _ = axum::serve(coord_listener, build_mock_coord_router(MockCoordState::default())).await;
+        let _ = axum::serve(coord_listener, build_mock_coord_router(mock_state_router)).await;
     });
 
     let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -488,10 +497,15 @@ async fn wan_hybrid_p2p_udp_and_wss_relay_fallback_e2e() {
     let mut ws_p2p = open_local_remote_ws(app_addr, sid_p2p).await;
     verify_stream_and_ctrl(&mut ws_p2p).await;
     drop(ws_p2p);
+    assert_eq!(
+        mock_state.coord_binary_frames.load(Ordering::SeqCst),
+        0,
+        "Zero binary media frames must ever traverse coordinator"
+    );
     tokio::time::sleep(Duration::from_millis(80)).await;
 
-    // 3. Fallback to Authenticated WSS Relay when UDP punch fails/disabled
-    let (st, wss_json) = post_json(
+    // 3. Strictly refuse media relay through coordinator when P2P UDP punch is disabled/blocked
+    let (st, blocked_json) = post_json(
         app_addr,
         "/api/connect-code",
         serde_json::json!({
@@ -503,14 +517,15 @@ async fn wan_hybrid_p2p_udp_and_wss_relay_fallback_e2e() {
         }),
     )
     .await;
-    assert_eq!(st, 200, "WSS Relay fallback failed: {wss_json}");
-    assert_eq!(wss_json["mode"], "wan");
-    assert_eq!(wss_json["transport"], "wss-relay");
-    let sid_wss = wss_json["sessionId"].as_str().unwrap();
-
-    let mut ws_wss = open_local_remote_ws(app_addr, sid_wss).await;
-    verify_stream_and_ctrl(&mut ws_wss).await;
-    drop(ws_wss);
+    assert_eq!(
+        st, 502,
+        "Must fail with 502 instead of relaying video/audio via coordinator: {blocked_json}"
+    );
+    assert_eq!(
+        mock_state.coord_binary_frames.load(Ordering::SeqCst),
+        0,
+        "Zero binary media frames must traverse coordinator even on blocked fallback"
+    );
 
     let _ = post_json(app_addr, "/api/host/stop", serde_json::json!({})).await;
     app_task.abort();

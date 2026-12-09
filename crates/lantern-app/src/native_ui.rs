@@ -615,6 +615,22 @@ impl LanternDesktopApp {
                                     *f_clone.toast.lock().unwrap() = Some(err.to_string());
                                     ctx.request_repaint();
                                 }
+                                "room_media_transport" => {
+                                    let transport = v.get("transport").and_then(|x| x.as_str()).unwrap_or("");
+                                    if transport == "p2p-udp" {
+                                        let rtt = v.get("rtt_ms").and_then(|x| x.as_u64()).unwrap_or(0);
+                                        *f_clone.toast.lock().unwrap() = Some(format!(
+                                            "P2P UDP trực tiếp ({rtt} ms) — 0 media qua Coordinator"
+                                        ));
+                                    } else {
+                                        let err = v
+                                            .get("error")
+                                            .and_then(|x| x.as_str())
+                                            .unwrap_or("Không kết nối được P2P UDP trực tiếp");
+                                        *f_clone.toast.lock().unwrap() = Some(err.to_string());
+                                    }
+                                    ctx.request_repaint();
+                                }
                                 _ => {}
                             }
                         }
