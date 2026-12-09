@@ -10,7 +10,7 @@ use serde::Deserialize;
 use crate::accounts::{self, AccountVault, SavedDevice};
 use crate::auto_settings::{self, AutoSettingsConfig};
 use crate::consent::{self, ExternalConsent};
-use crate::rooms::{self, CreateRoomReq, JoinRoomReq};
+use crate::rooms::{self, CreateRoomReq, JoinRoomReq, RoomMediaReq};
 use crate::tailscale::{self, TailscaleConfig};
 use crate::{post_connect_code, unix_ms_now, updater, AppState, ConnectCodeReq};
 
@@ -161,9 +161,71 @@ pub async fn post_rooms_leave(
             let _ = s.to_room_tx.try_send(r#"{"type":"end_room"}"#.to_string());
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         }
+        s.mesh.shutdown();
         s.cancel.store(true, Ordering::Release);
     }
     Json(serde_json::json!({ "ok": true }))
+}
+
+pub async fn get_rooms_devices() -> Json<serde_json::Value> {
+    let (mics, cams) = tokio::task::spawn_blocking(|| {
+        (lantern_client::list_mic_devices(), lantern_client::list_cam_devices())
+    })
+    .await
+    .unwrap_or_default();
+    Json(serde_json::json!({
+        "mics": mics,
+        "cams": cams,
+    }))
+}
+
+pub async fn post_rooms_media(
+    State(state): State<AppState>,
+    Json(req): Json<RoomMediaReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let sess = state
+        .room_sessions
+        .lock()
+        .unwrap()
+        .get(&req.session_id)
+        .cloned()
+        .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "Phòng họp không còn hoạt động"))?;
+    let res = tokio::task::spawn_blocking(move || {
+        sess.mesh.apply_media_req(&req, Some(&sess.to_room_tx))
+    })
+    .await
+    .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| json_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+pub struct RoomPeerAudioReq {
+    pub session_id: String,
+    pub member_id: String,
+    #[serde(default = "default_one_f32")]
+    pub gain: f32,
+    #[serde(default)]
+    pub muted: bool,
+}
+
+fn default_one_f32() -> f32 {
+    1.0
+}
+
+pub async fn post_rooms_peer_audio(
+    State(state): State<AppState>,
+    Json(req): Json<RoomPeerAudioReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let sess = state
+        .room_sessions
+        .lock()
+        .unwrap()
+        .get(&req.session_id)
+        .cloned()
+        .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "Phòng họp không còn hoạt động"))?;
+    sess.mesh.set_peer_audio(&req.member_id, req.gain, req.muted);
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 // ---------- Accounts (Guest zero-login + Multi-Account switcher) ----------
