@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -192,6 +193,11 @@ enum UiEvent {
         for_room: bool,
         text: Option<String>,
     },
+    RoomDevicesLoaded {
+        mics: Vec<String>,
+        cams: Vec<(String, String)>,
+    },
+    RoomMediaError(String),
 }
 
 struct LanternDesktopApp {
@@ -285,6 +291,22 @@ struct LanternDesktopApp {
     room_chat_input: String,
     show_clip_modal: bool,
     clip_modal_text: String,
+
+    // Meeting Room A/V (VDO.Ninja-inspired)
+    room_mics: Vec<String>,
+    room_cams: Vec<(String, String)>,
+    room_devices_loaded: bool,
+    room_selected_mic: String,
+    room_selected_cam: String,
+    room_init_mic: bool,
+    room_init_cam: bool,
+    room_noise_filter: bool,
+    room_agc: bool,
+    room_cam_preset: u8,
+    room_layout_grid: bool,
+    room_peer_audio: HashMap<String, (f32, bool)>,
+    local_cam_tex: Option<(u64, egui::TextureHandle)>,
+    peer_cam_textures: HashMap<String, (u64, egui::TextureHandle)>,
 }
 
 fn install_vietnamese_fonts(ctx: &egui::Context) {
@@ -411,6 +433,20 @@ impl LanternDesktopApp {
             room_chat_input: String::new(),
             show_clip_modal: false,
             clip_modal_text: String::new(),
+            room_mics: Vec::new(),
+            room_cams: Vec::new(),
+            room_devices_loaded: false,
+            room_selected_mic: String::new(),
+            room_selected_cam: String::new(),
+            room_init_mic: true,
+            room_init_cam: false,
+            room_noise_filter: false,
+            room_agc: true,
+            room_cam_preset: 0,
+            room_layout_grid: false,
+            room_peer_audio: HashMap::new(),
+            local_cam_tex: None,
+            peer_cam_textures: HashMap::new(),
         };
         app.refresh_state();
         app
@@ -728,6 +764,16 @@ impl LanternDesktopApp {
                                     *f_clone.toast.lock().unwrap() = Some(err.to_string());
                                     ctx.request_repaint();
                                 }
+                                "director_cmd" => {
+                                    let by = v.get("by").and_then(|x| x.as_str()).unwrap_or("Chủ phòng");
+                                    let msg = match v.get("action").and_then(|x| x.as_str()) {
+                                        Some("mute_mic") => format!("{by} đã tắt micro của bạn"),
+                                        Some("stop_cam") => format!("{by} đã tắt camera của bạn"),
+                                        _ => format!("{by} đã cập nhật trạng thái thiết bị"),
+                                    };
+                                    *f_clone.toast.lock().unwrap() = Some(msg);
+                                    ctx.request_repaint();
+                                }
                                 "room_closed" => {
                                     let reason = v
                                         .get("reason")
@@ -791,6 +837,143 @@ impl LanternDesktopApp {
         }
         self.video_tex = None;
         self.last_tex_seq = 0;
+        self.local_cam_tex = None;
+        self.peer_cam_textures.clear();
+        self.room_peer_audio.clear();
+    }
+
+    fn refresh_room_devices(&self) {
+        self.call_api("GET", "/api/rooms/devices".into(), None, |res, tx| {
+            if let Ok(v) = res {
+                let mics = v["mics"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let cams = v["cams"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| {
+                                let id = x["id"].as_str()?;
+                                let label = x["label"].as_str().unwrap_or(id);
+                                Some((id.to_string(), label.to_string()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let _ = tx.send(UiEvent::RoomDevicesLoaded { mics, cams });
+            }
+        });
+    }
+
+    fn cam_preset_params(preset: u8) -> (i32, i32, i32, i32) {
+        match preset {
+            1 => (854, 480, 30, 1500),
+            2 => (1280, 720, 30, 2500),
+            _ => (640, 360, 24, 900),
+        }
+    }
+
+    fn apply_room_media(
+        &self,
+        session_id: &str,
+        mic_on: Option<bool>,
+        cam_on: Option<bool>,
+        noise_filter: Option<bool>,
+        hand_raised: Option<bool>,
+    ) {
+        let (cw, ch, cfps, cbr) = Self::cam_preset_params(self.room_cam_preset);
+        let mut body = serde_json::json!({
+            "session_id": session_id,
+            "mic_device": self.room_selected_mic,
+            "cam_device": self.room_selected_cam,
+            "noise_filter": noise_filter.unwrap_or(self.room_noise_filter),
+            "agc": self.room_agc,
+            "cam_width": cw,
+            "cam_height": ch,
+            "cam_fps": cfps,
+            "cam_bitrate": cbr,
+        });
+        if let Some(m) = mic_on {
+            body["mic_on"] = serde_json::json!(m);
+        }
+        if let Some(c) = cam_on {
+            body["cam_on"] = serde_json::json!(c);
+        }
+        if let Some(h) = hand_raised {
+            body["hand_raised"] = serde_json::json!(h);
+        }
+        self.call_api("POST", "/api/rooms/media".into(), Some(body), |res, tx| {
+            if let Err(e) = res {
+                let _ = tx.send(UiEvent::RoomMediaError(e));
+            }
+        });
+    }
+
+    fn sync_room_cam_textures(&mut self, ctx: &egui::Context, mesh: &crate::rooms::RoomMeshContext) {
+        let local_shot = mesh.local_cam_rgba.lock().unwrap().clone();
+        if let Some((w, h, seq, rgba)) = local_shot {
+            let need_upload = self.local_cam_tex.as_ref().map(|(s, _)| *s != seq).unwrap_or(true);
+            if need_upload && rgba.len() == (w as usize) * (h as usize) * 4 {
+                let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                match &mut self.local_cam_tex {
+                    Some((s, tex)) => {
+                        tex.set(img, egui::TextureOptions::LINEAR);
+                        *s = seq;
+                    }
+                    None => {
+                        let tex = ctx.load_texture("room_local_cam", img, egui::TextureOptions::LINEAR);
+                        self.local_cam_tex = Some((seq, tex));
+                    }
+                }
+            }
+        } else {
+            self.local_cam_tex = None;
+        }
+
+        let peer_shots: Vec<(String, (u32, u32, u64, Vec<u8>))> = mesh
+            .peer_cam_frames
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let active_peer_ids: std::collections::HashSet<&str> =
+            peer_shots.iter().map(|(k, _)| k.as_str()).collect();
+        self.peer_cam_textures
+            .retain(|k, _| active_peer_ids.contains(k.as_str()));
+
+        for (pid, (w, h, seq, rgba)) in peer_shots {
+            if rgba.len() != (w as usize) * (h as usize) * 4 {
+                continue;
+            }
+            let need_upload = self
+                .peer_cam_textures
+                .get(&pid)
+                .map(|(s, _)| *s != seq)
+                .unwrap_or(true);
+            if need_upload {
+                let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                match self.peer_cam_textures.get_mut(&pid) {
+                    Some((s, tex)) => {
+                        tex.set(img, egui::TextureOptions::LINEAR);
+                        *s = seq;
+                    }
+                    None => {
+                        let tex = ctx.load_texture(
+                            format!("room_peer_cam_{pid}"),
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        self.peer_cam_textures.insert(pid, (seq, tex));
+                    }
+                }
+            }
+        }
     }
 
     fn send_room_json(&self, session_id: &str, obj: Value) {
@@ -1064,6 +1247,18 @@ impl LanternDesktopApp {
                 } => {
                     self.active_room_pin = room_pin;
                     self.start_room_feed(ctx.clone(), &session_id);
+                    if !self.room_devices_loaded {
+                        self.refresh_room_devices();
+                    }
+                    if self.room_init_mic || self.room_init_cam || self.room_noise_filter {
+                        self.apply_room_media(
+                            &session_id,
+                            Some(self.room_init_mic),
+                            Some(self.room_init_cam),
+                            Some(self.room_noise_filter),
+                            Some(false),
+                        );
+                    }
                     if auto_share {
                         self.send_room_json(&session_id, serde_json::json!({"type": "start_share"}));
                     }
@@ -1071,6 +1266,16 @@ impl LanternDesktopApp {
                         session_id,
                         room_code,
                     };
+                }
+                UiEvent::RoomDevicesLoaded { mics, cams } => {
+                    self.room_mics = mics;
+                    self.room_cams = cams;
+                    self.room_devices_loaded = true;
+                }
+                UiEvent::RoomMediaError(err) => {
+                    if let Some(ref f) = self.feed {
+                        *f.toast.lock().unwrap() = Some(err);
+                    }
                 }
                 UiEvent::StageClosed { is_room, reason } => {
                     self.stop_feed();
@@ -1336,6 +1541,11 @@ impl LanternDesktopApp {
                     if ui.selectable_label(self.tab == tab, lbl).clicked() {
                         self.tab = tab;
                         match tab {
+                            NavTab::Rooms => {
+                                if !self.room_devices_loaded {
+                                    self.refresh_room_devices();
+                                }
+                            }
                             NavTab::Devices => {
                                 self.refresh_devices();
                                 self.refresh_tailscale();
@@ -1681,6 +1891,49 @@ impl LanternDesktopApp {
     }
 
     fn ui_tab_rooms(&mut self, ui: &mut egui::Ui, snap: &Value) {
+        ui.group(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("🎙 Thiết bị Phòng họp (Mic & Camera):");
+                if ui.button("🔄 Làm mới").clicked() {
+                    self.refresh_room_devices();
+                }
+                ui.checkbox(&mut self.room_init_mic, "🎤 Bật Mic khi vào");
+                ui.checkbox(&mut self.room_init_cam, "📷 Bật Camera khi vào");
+                ui.checkbox(&mut self.room_noise_filter, "✨ Lọc tiếng ồn (tuỳ chọn)");
+                ui.label("Mic:");
+                let mic_lbl = if self.room_selected_mic.is_empty() {
+                    "Mặc định hệ thống".to_string()
+                } else {
+                    self.room_selected_mic.clone()
+                };
+                egui::ComboBox::from_id_salt("pre_room_mic_cb")
+                    .selected_text(mic_lbl)
+                    .width(170.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.room_selected_mic, String::new(), "Mặc định hệ thống");
+                        for m in &self.room_mics {
+                            ui.selectable_value(&mut self.room_selected_mic, m.clone(), m);
+                        }
+                    });
+                ui.label("Cam:");
+                let cam_lbl = self
+                    .room_cams
+                    .iter()
+                    .find(|(id, _)| id == &self.room_selected_cam)
+                    .map(|(_, l)| l.clone())
+                    .unwrap_or_else(|| "Tự động".to_string());
+                egui::ComboBox::from_id_salt("pre_room_cam_cb")
+                    .selected_text(cam_lbl)
+                    .width(170.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.room_selected_cam, String::new(), "Tự động");
+                        for (id, label) in &self.room_cams {
+                            ui.selectable_value(&mut self.room_selected_cam, id.clone(), label);
+                        }
+                    });
+            });
+        });
+        ui.add_space(6.0);
         ui.columns(2, |cols| {
             cols[0].group(|ui| {
                 ui.heading("Tạo Phòng họp / Trình chiếu mới");
@@ -2251,6 +2504,18 @@ impl LanternDesktopApp {
     }
 
     fn render_room_stage(&mut self, ctx: &egui::Context, session_id: &str, room_code: &str) {
+        ctx.request_repaint_after(Duration::from_millis(40));
+        let sess_opt = self
+            .state
+            .room_sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned();
+        if let Some(ref sess) = sess_opt {
+            self.sync_room_cam_textures(ctx, &sess.mesh);
+        }
+
         let tex_id = self.update_video_texture(ctx);
         let (room_obj, my_id, my_role, waiting, chat, toast, fps, kbps) = {
             if let Some(ref f) = self.feed {
@@ -2269,11 +2534,24 @@ impl LanternDesktopApp {
             }
         };
 
+        let (local_mic_on, local_cam_on, local_hand, local_noise, local_vu, local_spk) =
+            if let Some(ref s) = sess_opt {
+                let (mic_on, cam_on, hand, noise) = {
+                    let l = s.mesh.local.lock().unwrap();
+                    (l.mic_on, l.cam_on, l.hand_raised, l.noise_filter)
+                };
+                let (vu, spk) = s.mesh.local_mic_level();
+                (mic_on, cam_on, hand, noise, vu, spk)
+            } else {
+                (false, false, false, self.room_noise_filter, 0, false)
+            };
+
         let rm = room_obj.unwrap_or(Value::Null);
         let title = rm["title"].as_str().unwrap_or("Phòng họp Lantern");
         let mode = rm["room_mode"].as_str().unwrap_or("meeting");
         let presenter_id = rm["active_presenter_id"].as_str();
         let assist_id = rm["remote_assist_member_id"].as_str();
+        let spotlight_id = rm["spotlight_member_id"].as_str();
         let allow_anyone = rm["allow_anyone_share"].as_bool().unwrap_or(true);
         let is_presenting = my_id.as_deref().is_some() && presenter_id == my_id.as_deref();
         let is_owner = my_role == "owner";
@@ -2326,19 +2604,14 @@ impl LanternDesktopApp {
                     _ => "Phòng họp · Chỉ xem",
                 };
                 ui.label(format!("[{mode_lbl}] · {fps} FPS · {:.1} Mbps", kbps as f32 / 1000.0));
-                if !is_presenting && can_share && ui.button("🖥 Chia sẻ màn hình").clicked() {
-                    self.send_room_json(session_id, serde_json::json!({"type": "start_share"}));
-                }
-                if is_presenting && ui.button("⏹ Dừng chia sẻ").clicked() {
-                    self.send_room_json(session_id, serde_json::json!({"type": "stop_share"}));
-                }
-                if !is_presenting && !can_share && ui.button("✋ Xin chia sẻ").clicked() {
-                    self.send_room_json(session_id, serde_json::json!({"type": "request_share"}));
-                }
                 if let Some(ref f) = self.feed {
                     let muted = f.audio_muted.load(Ordering::Acquire);
-                    if ui.button(if muted { "🔇 Bật tiếng" } else { "🔊 Tắt tiếng" }).clicked() {
-                        f.audio_muted.store(!muted, Ordering::Release);
+                    if ui.button(if muted { "🔇 Bật loa" } else { "🔊 Loa" }).clicked() {
+                        let next_muted = !muted;
+                        f.audio_muted.store(next_muted, Ordering::Release);
+                        if let Some(ref s) = sess_opt {
+                            s.mesh.set_master_mute(next_muted);
+                        }
                     }
                 }
                 if let Some(t) = toast {
@@ -2347,11 +2620,146 @@ impl LanternDesktopApp {
             });
         });
 
-        egui::SidePanel::right("room_sidebar").default_width(300.0).show(ctx, |ui| {
+        egui::TopBottomPanel::bottom("room_controls").show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let mic_btn = if local_mic_on {
+                    egui::Button::new("🎤 Mic BẬT").fill(egui::Color32::from_rgb(22, 101, 52))
+                } else {
+                    egui::Button::new("🔇 Mic TẮT").fill(egui::Color32::from_rgb(127, 29, 29))
+                };
+                if ui.add(mic_btn).clicked() {
+                    self.apply_room_media(session_id, Some(!local_mic_on), None, None, None);
+                }
+
+                // Live microphone VU meter
+                let (vu_rect, _) = ui.allocate_exact_size(egui::vec2(52.0, 14.0), egui::Sense::hover());
+                let vp = ui.painter_at(vu_rect);
+                vp.rect_filled(vu_rect, 4.0, egui::Color32::from_rgb(31, 41, 55));
+                let frac = (local_vu as f32 / 600.0).clamp(0.0, 1.0);
+                if frac > 0.01 {
+                    let fill_w = vu_rect.width() * frac;
+                    let bar = egui::Rect::from_min_size(vu_rect.min, egui::vec2(fill_w, vu_rect.height()));
+                    let col = if local_spk {
+                        egui::Color32::from_rgb(34, 197, 94)
+                    } else {
+                        egui::Color32::from_rgb(100, 116, 139)
+                    };
+                    vp.rect_filled(bar, 4.0, col);
+                }
+
+                let cam_btn = if local_cam_on {
+                    egui::Button::new("📷 Cam BẬT").fill(egui::Color32::from_rgb(22, 101, 52))
+                } else {
+                    egui::Button::new("📷 Cam TẮT")
+                };
+                if ui.add(cam_btn).clicked() {
+                    self.apply_room_media(session_id, None, Some(!local_cam_on), None, None);
+                }
+
+                let ns_btn = if local_noise {
+                    egui::Button::new("✨ Lọc ồn BẬT").fill(egui::Color32::from_rgb(30, 64, 175))
+                } else {
+                    egui::Button::new("✨ Lọc ồn (tuỳ chọn)")
+                };
+                if ui.add(ns_btn).clicked() {
+                    let next_ns = !local_noise;
+                    self.room_noise_filter = next_ns;
+                    self.apply_room_media(session_id, None, None, Some(next_ns), None);
+                }
+
+                if !is_presenting && can_share && ui.button("🖥 Chia sẻ màn hình").clicked() {
+                    self.send_room_json(session_id, serde_json::json!({"type": "start_share"}));
+                }
+                if is_presenting && ui.button("⏹ Dừng chiếu").clicked() {
+                    self.send_room_json(session_id, serde_json::json!({"type": "stop_share"}));
+                }
+                if !is_presenting && !can_share && ui.button("✋ Xin chia sẻ").clicked() {
+                    self.send_room_json(session_id, serde_json::json!({"type": "request_share"}));
+                }
+
+                let hand_btn = if local_hand {
+                    egui::Button::new("✋ Hạ tay").fill(egui::Color32::from_rgb(161, 98, 7))
+                } else {
+                    egui::Button::new("✋ Giơ tay")
+                };
+                if ui.add(hand_btn).clicked() {
+                    self.apply_room_media(session_id, None, None, None, Some(!local_hand));
+                }
+
+                let layout_lbl = if self.room_layout_grid { "⊞ Lưới" } else { "▣ Sân khấu" };
+                if ui.button(layout_lbl).clicked() {
+                    self.room_layout_grid = !self.room_layout_grid;
+                }
+
+                ui.separator();
+                let prev_mic = self.room_selected_mic.clone();
+                let mic_lbl = if self.room_selected_mic.is_empty() {
+                    "Mic mặc định".to_string()
+                } else {
+                    self.room_selected_mic.clone()
+                };
+                egui::ComboBox::from_id_salt("in_room_mic_cb")
+                    .selected_text(mic_lbl)
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.room_selected_mic, String::new(), "Mic mặc định");
+                        for m in &self.room_mics {
+                            ui.selectable_value(&mut self.room_selected_mic, m.clone(), m);
+                        }
+                    });
+                if self.room_selected_mic != prev_mic && local_mic_on {
+                    self.apply_room_media(session_id, Some(true), None, None, None);
+                }
+
+                let prev_cam = self.room_selected_cam.clone();
+                let cam_lbl = self
+                    .room_cams
+                    .iter()
+                    .find(|(id, _)| id == &self.room_selected_cam)
+                    .map(|(_, l)| l.clone())
+                    .unwrap_or_else(|| "Cam tự động".to_string());
+                egui::ComboBox::from_id_salt("in_room_cam_cb")
+                    .selected_text(cam_lbl)
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.room_selected_cam, String::new(), "Cam tự động");
+                        for (id, label) in &self.room_cams {
+                            ui.selectable_value(&mut self.room_selected_cam, id.clone(), label);
+                        }
+                    });
+                if self.room_selected_cam != prev_cam && local_cam_on {
+                    self.apply_room_media(session_id, None, Some(true), None, None);
+                }
+
+                let prev_preset = self.room_cam_preset;
+                let preset_lbl = match self.room_cam_preset {
+                    1 => "480p",
+                    2 => "720p",
+                    _ => "360p",
+                };
+                egui::ComboBox::from_id_salt("in_room_cam_q_cb")
+                    .selected_text(preset_lbl)
+                    .width(64.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.room_cam_preset, 0, "360p · 24fps");
+                        ui.selectable_value(&mut self.room_cam_preset, 1, "480p · 30fps");
+                        ui.selectable_value(&mut self.room_cam_preset, 2, "720p · 30fps");
+                    });
+                if self.room_cam_preset != prev_preset && local_cam_on {
+                    self.apply_room_media(session_id, None, Some(true), None, None);
+                }
+
+                ui.weak("📝 Transcript (Sắp ra mắt)");
+            });
+            ui.add_space(4.0);
+        });
+
+        egui::SidePanel::right("room_sidebar").default_width(310.0).show(ctx, |ui| {
             egui::CollapsingHeader::new("📱 Mã QR & Dòng mời vào phòng")
-                .default_open(true)
+                .default_open(false)
                 .show(ui, |ui| {
-                    draw_qr_box(ui, &invite_payload, 132.0);
+                    draw_qr_box(ui, &invite_payload, 124.0);
                     if ui.button("📋 Copy dòng mời (cho PC)").clicked() {
                         ctx_copy(ctx, &invite_payload);
                         if let Some(ref f) = self.feed {
@@ -2381,7 +2789,15 @@ impl LanternDesktopApp {
                 });
             ui.separator();
             if is_owner {
-                ui.strong("Quản trị Chủ phòng");
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong("Director / Chủ phòng");
+                    if ui.button("🔇 Tắt mic tất cả").clicked() {
+                        self.send_room_json(
+                            session_id,
+                            serde_json::json!({"type": "director_mute_mic", "member_id": "all"}),
+                        );
+                    }
+                });
                 let mut any = allow_anyone;
                 if ui.checkbox(&mut any, "Ai cũng có thể tự chiếu").changed() {
                     self.send_room_json(session_id, serde_json::json!({"type": "update_room", "allow_anyone_share": any}));
@@ -2399,42 +2815,118 @@ impl LanternDesktopApp {
 
             if let Some(members) = rm["members"].as_array() {
                 ui.strong(format!("Thành viên ({})", members.len()));
-                egui::ScrollArea::vertical().max_height(210.0).id_salt("rm_mem_scroll").show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(220.0).id_salt("rm_mem_scroll").show(ui, |ui| {
                     for m in members {
                         let mid = m["id"].as_str().unwrap_or("").to_string();
                         let mname = m["name"].as_str().unwrap_or("Khách");
                         let mrole = m["role"].as_str().unwrap_or("viewer");
                         let mappr = m["approved"].as_bool().unwrap_or(true);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(if Some(mid.as_str()) == my_id.as_deref() {
-                                format!("{mname} (Bạn · {mrole})")
-                            } else {
-                                format!("{mname} ({mrole})")
+                        let is_self = Some(mid.as_str()) == my_id.as_deref();
+                        let mmic = if is_self {
+                            local_mic_on
+                        } else {
+                            m["mic_on"].as_bool().unwrap_or(false)
+                        };
+                        let mcam = if is_self {
+                            local_cam_on
+                        } else {
+                            m["cam_on"].as_bool().unwrap_or(false)
+                        };
+                        let mhand = if is_self {
+                            local_hand
+                        } else {
+                            m["hand_raised"].as_bool().unwrap_or(false)
+                        };
+                        let rtt_txt = if !is_self {
+                            sess_opt
+                                .as_ref()
+                                .and_then(|s| s.mesh.peer_rtts.lock().unwrap().get(&mid).copied())
+                                .map(|r| format!(" · {r}ms"))
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+
+                        ui.group(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let mic_ico = if mmic { "🎤" } else { "🔇" };
+                                let cam_ico = if mcam { "📷" } else { "" };
+                                let hand_ico = if mhand { "✋" } else { "" };
+                                ui.label(if is_self {
+                                    format!("{mic_ico}{cam_ico}{hand_ico} {mname} (Bạn · {mrole})")
+                                } else {
+                                    format!("{mic_ico}{cam_ico}{hand_ico} {mname} ({mrole}){rtt_txt}")
+                                });
                             });
                             if is_owner && !mappr {
-                                if ui.button("Duyệt").clicked() {
-                                    self.send_room_json(session_id, serde_json::json!({"type": "approve_member", "member_id": mid}));
-                                }
-                                if ui.button("Từ chối").clicked() {
-                                    self.send_room_json(session_id, serde_json::json!({"type": "deny_member", "member_id": mid}));
-                                }
-                            } else if mappr {
-                                if (is_owner || is_presenting) && presenter_id.is_some() && presenter_id != Some(mid.as_str()) {
-                                    let granted = assist_id == Some(mid.as_str());
-                                    if ui.button(if granted { "Tắt ĐK" } else { "Cấp ĐK" }).clicked() {
-                                        self.send_room_json(session_id, serde_json::json!({
-                                            "type": if granted { "revoke_control" } else { "grant_control" },
-                                            "member_id": mid
-                                        }));
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("Duyệt").clicked() {
+                                        self.send_room_json(session_id, serde_json::json!({"type": "approve_member", "member_id": mid}));
                                     }
-                                }
-                                if is_owner && Some(mid.as_str()) != my_id.as_deref() && mrole != "owner" {
-                                    if ui.button("Cho chiếu").clicked() {
-                                        self.send_room_json(session_id, serde_json::json!({"type": "grant_presenter", "member_id": mid}));
+                                    if ui.button("Từ chối").clicked() {
+                                        self.send_room_json(session_id, serde_json::json!({"type": "deny_member", "member_id": mid}));
                                     }
-                                    if ui.button("Đuổi").clicked() {
-                                        self.send_room_json(session_id, serde_json::json!({"type": "kick_member", "member_id": mid}));
+                                });
+                            } else if mappr && !is_self {
+                                let (mut gain, mut p_muted) = *self
+                                    .room_peer_audio
+                                    .entry(mid.clone())
+                                    .or_insert((1.0, false));
+                                let mut audio_changed = false;
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button(if p_muted { "🔇" } else { "🔊" }).clicked() {
+                                        p_muted = !p_muted;
+                                        audio_changed = true;
                                     }
+                                    if ui.add(egui::Slider::new(&mut gain, 0.0..=2.0).show_value(false)).changed() {
+                                        audio_changed = true;
+                                    }
+                                    if (is_owner || is_presenting) && presenter_id.is_some() && presenter_id != Some(mid.as_str()) {
+                                        let granted = assist_id == Some(mid.as_str());
+                                        if ui.button(if granted { "Tắt ĐK" } else { "Cấp ĐK" }).clicked() {
+                                            self.send_room_json(session_id, serde_json::json!({
+                                                "type": if granted { "revoke_control" } else { "grant_control" },
+                                                "member_id": mid
+                                            }));
+                                        }
+                                    }
+                                    if is_owner && mrole != "owner" {
+                                        if mmic && ui.button("Tắt mic").clicked() {
+                                            self.send_room_json(session_id, serde_json::json!({"type": "director_mute_mic", "member_id": mid}));
+                                        }
+                                        if mcam && ui.button("Tắt cam").clicked() {
+                                            self.send_room_json(session_id, serde_json::json!({"type": "director_stop_cam", "member_id": mid}));
+                                        }
+                                        let is_spot = spotlight_id == Some(mid.as_str());
+                                        if ui.button(if is_spot { "Bỏ ghim" } else { "⭐ Ghim" }).clicked() {
+                                            self.send_room_json(session_id, serde_json::json!({"type": "director_spotlight", "member_id": mid}));
+                                        }
+                                        if ui.button("Cho chiếu").clicked() {
+                                            self.send_room_json(session_id, serde_json::json!({"type": "grant_presenter", "member_id": mid}));
+                                        }
+                                        if ui.button("Đuổi").clicked() {
+                                            self.send_room_json(session_id, serde_json::json!({"type": "kick_member", "member_id": mid}));
+                                        }
+                                    } else if is_owner {
+                                        let is_spot = spotlight_id == Some(mid.as_str());
+                                        if ui.button(if is_spot { "Bỏ ghim" } else { "⭐ Ghim" }).clicked() {
+                                            self.send_room_json(session_id, serde_json::json!({"type": "director_spotlight", "member_id": mid}));
+                                        }
+                                    }
+                                });
+                                if audio_changed {
+                                    self.room_peer_audio.insert(mid.clone(), (gain, p_muted));
+                                    self.call_api(
+                                        "POST",
+                                        "/api/rooms/peer-audio".into(),
+                                        Some(serde_json::json!({
+                                            "session_id": session_id,
+                                            "member_id": mid,
+                                            "gain": gain,
+                                            "muted": p_muted
+                                        })),
+                                        |_, _| {},
+                                    );
                                 }
                             }
                         });
@@ -2444,7 +2936,7 @@ impl LanternDesktopApp {
 
             ui.separator();
             ui.strong("Chat phòng họp");
-            egui::ScrollArea::vertical().max_height(240.0).id_salt("rm_chat_scroll").show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(200.0).id_salt("rm_chat_scroll").show(ui, |ui| {
                 for (who, msg) in &chat {
                     ui.label(format!("{who}: {msg}"));
                 }
@@ -2463,33 +2955,187 @@ impl LanternDesktopApp {
             });
         });
 
+        struct TileData {
+            name: String,
+            is_self: bool,
+            tex: Option<egui::TextureId>,
+            vu: i32,
+            mic_on: bool,
+            cam_on: bool,
+            hand_raised: bool,
+            rtt_ms: Option<u32>,
+            is_spotlight: bool,
+        }
+        let mut tiles: Vec<TileData> = Vec::new();
+        if let Some(members) = rm["members"].as_array() {
+            for m in members {
+                if !m["approved"].as_bool().unwrap_or(true) {
+                    continue;
+                }
+                let mid = m["id"].as_str().unwrap_or("").to_string();
+                let mname = m["name"].as_str().unwrap_or("Khách").to_string();
+                let is_self = Some(mid.as_str()) == my_id.as_deref();
+                let (tex, vu, mmic, mcam, mhand, rtt) = if is_self {
+                    (
+                        self.local_cam_tex.as_ref().map(|(_, t)| t.id()),
+                        local_vu,
+                        local_mic_on,
+                        local_cam_on,
+                        local_hand,
+                        None,
+                    )
+                } else {
+                    let v = sess_opt
+                        .as_ref()
+                        .map(|s| s.mesh.peer_mic_level(&mid))
+                        .unwrap_or(0);
+                    let r = sess_opt
+                        .as_ref()
+                        .and_then(|s| s.mesh.peer_rtts.lock().unwrap().get(&mid).copied());
+                    (
+                        self.peer_cam_textures.get(&mid).map(|(_, t)| t.id()),
+                        v,
+                        m["mic_on"].as_bool().unwrap_or(false),
+                        m["cam_on"].as_bool().unwrap_or(false),
+                        m["hand_raised"].as_bool().unwrap_or(false),
+                        r,
+                    )
+                };
+                tiles.push(TileData {
+                    is_spotlight: spotlight_id == Some(mid.as_str()),
+                    name: mname,
+                    is_self,
+                    tex,
+                    vu,
+                    mic_on: mmic,
+                    cam_on: mcam,
+                    hand_raised: mhand,
+                    rtt_ms: rtt,
+                });
+            }
+        } else {
+            tiles.push(TileData {
+                name: "Bạn".into(),
+                is_self: true,
+                tex: self.local_cam_tex.as_ref().map(|(_, t)| t.id()),
+                vu: local_vu,
+                mic_on: local_mic_on,
+                cam_on: local_cam_on,
+                hand_raised: local_hand,
+                rtt_ms: None,
+                is_spotlight: false,
+            });
+        }
+        // Keep local self tile in tiles for consistent display
+        tiles.sort_by_key(|t| if t.is_self { 1 } else { 0 });
+
         egui::CentralPanel::default().show(ctx, |ui| {
             if waiting {
                 ui.centered_and_justified(|ui| {
                     ui.heading("🛡 Đang chờ Chủ phòng duyệt bạn vào phòng...");
                 });
-            } else if is_presenting {
-                ui.centered_and_justified(|ui| {
-                    ui.heading("🖥 Bạn đang chia sẻ màn hình cho cả phòng");
+                return;
+            }
+
+            let has_stage = is_presenting || tex_id.is_some() || spotlight_id.is_some();
+            if !self.room_layout_grid && has_stage {
+                let total_h = ui.available_height();
+                let strip_h = 112.0f32.min((total_h * 0.26).max(88.0));
+                let stage_h = (total_h - strip_h - 8.0).max(160.0);
+
+                ui.allocate_ui(egui::vec2(ui.available_width(), stage_h), |ui| {
+                    if is_presenting {
+                        ui.centered_and_justified(|ui| {
+                            ui.heading("🖥 Bạn đang chia sẻ màn hình cho cả phòng");
+                        });
+                    } else if let Some(tid) = tex_id {
+                        let avail = ui.available_size();
+                        let resp = ui.add(egui::Image::new((tid, avail)).sense(egui::Sense::click_and_drag()));
+                        if can_control {
+                            if let Some(pos) = resp.hover_pos() {
+                                let rect = resp.rect;
+                                let x = (((pos.x - rect.left()) / rect.width().max(1.0)) * 65535.0)
+                                    .clamp(0.0, 65535.0) as i32;
+                                let y = (((pos.y - rect.top()) / rect.height().max(1.0)) * 65535.0)
+                                    .clamp(0.0, 65535.0) as i32;
+                                self.send_room_json(session_id, serde_json::json!({"t": "abs", "x": x, "y": y}));
+                            }
+                            if resp.clicked() {
+                                self.send_room_json(session_id, serde_json::json!({"t": "btn", "b": 1, "d": true}));
+                                self.send_room_json(session_id, serde_json::json!({"t": "btn", "b": 1, "d": false}));
+                            }
+                        }
+                    } else if let Some(spot) = tiles.iter().find(|t| t.is_spotlight) {
+                        let avail = ui.available_rect_before_wrap();
+                        draw_participant_tile(
+                            ui,
+                            avail,
+                            &spot.name,
+                            spot.is_self,
+                            spot.tex,
+                            spot.vu,
+                            spot.mic_on,
+                            spot.cam_on,
+                            spot.hand_raised,
+                            spot.rtt_ms,
+                            true,
+                        );
+                    }
                 });
-            } else if let Some(tid) = tex_id {
-                let avail = ui.available_size();
-                let resp = ui.add(egui::Image::new((tid, avail)).sense(egui::Sense::click_and_drag()));
-                if can_control {
-                    if let Some(pos) = resp.hover_pos() {
-                        let rect = resp.rect;
-                        let x = (((pos.x - rect.left()) / rect.width().max(1.0)) * 65535.0).clamp(0.0, 65535.0) as i32;
-                        let y = (((pos.y - rect.top()) / rect.height().max(1.0)) * 65535.0).clamp(0.0, 65535.0) as i32;
-                        self.send_room_json(session_id, serde_json::json!({"t": "abs", "x": x, "y": y}));
-                    }
-                    if resp.clicked() {
-                        self.send_room_json(session_id, serde_json::json!({"t": "btn", "b": 1, "d": true}));
-                        self.send_room_json(session_id, serde_json::json!({"t": "btn", "b": 1, "d": false}));
-                    }
-                }
+
+                ui.add_space(6.0);
+                egui::ScrollArea::horizontal().id_salt("room_filmstrip").show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for t in &tiles {
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(176.0, strip_h - 6.0), egui::Sense::hover());
+                            draw_participant_tile(
+                                ui,
+                                rect,
+                                &t.name,
+                                t.is_self,
+                                t.tex,
+                                t.vu,
+                                t.mic_on,
+                                t.cam_on,
+                                t.hand_raised,
+                                t.rtt_ms,
+                                t.is_spotlight,
+                            );
+                        }
+                    });
+                });
             } else {
-                ui.centered_and_justified(|ui| {
-                    ui.label("Chưa có ai chia sẻ màn hình. Bấm \"🖥 Chia sẻ màn hình\" ở thanh trên để trình chiếu.");
+                let n = tiles.len().max(1);
+                let cols = if n <= 1 { 1 } else if n <= 4 { 2 } else { 3 };
+                let rows = n.div_ceil(cols).max(1);
+                let avail = ui.available_size();
+                let gap = 8.0f32;
+                let cell_w = ((avail.x - gap * (cols as f32 - 1.0)) / cols as f32).max(140.0);
+                let cell_h = ((avail.y - gap * (rows as f32 - 1.0)) / rows as f32)
+                    .clamp(120.0, cell_w * 0.72);
+
+                egui::ScrollArea::vertical().id_salt("room_grid_scroll").show(ui, |ui| {
+                    for chunk in tiles.chunks(cols) {
+                        ui.horizontal(|ui| {
+                            for t in chunk {
+                                let (rect, _) = ui.allocate_exact_size(egui::vec2(cell_w, cell_h), egui::Sense::hover());
+                                draw_participant_tile(
+                                    ui,
+                                    rect,
+                                    &t.name,
+                                    t.is_self,
+                                    t.tex,
+                                    t.vu,
+                                    t.mic_on,
+                                    t.cam_on,
+                                    t.hand_raised,
+                                    t.rtt_ms,
+                                    t.is_spotlight,
+                                );
+                            }
+                        });
+                        ui.add_space(gap);
+                    }
                 });
             }
         });
@@ -2631,6 +3277,143 @@ impl LanternDesktopApp {
                 });
             self.show_clip_modal = open;
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_participant_tile(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    name: &str,
+    is_self: bool,
+    tex: Option<egui::TextureId>,
+    vu: i32,
+    mic_on: bool,
+    cam_on: bool,
+    hand_raised: bool,
+    rtt_ms: Option<u32>,
+    is_spotlight: bool,
+) {
+    let painter = ui.painter_at(rect);
+    let bg = egui::Color32::from_rgb(20, 26, 36);
+    painter.rect_filled(rect, 8.0, bg);
+
+    if cam_on {
+        if let Some(tid) = tex {
+            let mut img_rect = rect.shrink(2.0);
+            let target_aspect = 16.0 / 9.0;
+            let cur_aspect = img_rect.width() / img_rect.height().max(1.0);
+            if cur_aspect > target_aspect {
+                let new_w = img_rect.height() * target_aspect;
+                let dx = (img_rect.width() - new_w) * 0.5;
+                img_rect = egui::Rect::from_min_max(
+                    egui::pos2(img_rect.left() + dx, img_rect.top()),
+                    egui::pos2(img_rect.right() - dx, img_rect.bottom()),
+                );
+            } else {
+                let new_h = img_rect.width() / target_aspect;
+                let dy = (img_rect.height() - new_h) * 0.5;
+                img_rect = egui::Rect::from_min_max(
+                    egui::pos2(img_rect.left(), img_rect.top() + dy),
+                    egui::pos2(img_rect.right(), img_rect.bottom() - dy),
+                );
+            }
+            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            painter.image(tid, img_rect, uv, egui::Color32::WHITE);
+        }
+    }
+
+    if !cam_on || tex.is_none() {
+        let radius = (rect.height().min(rect.width()) * 0.22).clamp(16.0, 42.0);
+        let center = egui::pos2(rect.center().x, rect.center().y - 8.0);
+        let circle_col = if is_self {
+            egui::Color32::from_rgb(37, 99, 235)
+        } else {
+            egui::Color32::from_rgb(51, 65, 85)
+        };
+        painter.circle_filled(center, radius, circle_col);
+        let initials: String = name
+            .split_whitespace()
+            .filter_map(|w| w.chars().next())
+            .take(2)
+            .collect();
+        let initials_lbl = if initials.is_empty() {
+            "?".to_string()
+        } else {
+            initials.to_uppercase()
+        };
+        painter.text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            initials_lbl,
+            egui::FontId::proportional(radius * 0.78),
+            egui::Color32::WHITE,
+        );
+    }
+
+    // Active speaker / Spotlight / Default border
+    let speaking = mic_on && vu > 20;
+    let border_stroke = if speaking {
+        egui::Stroke::new(2.5f32, egui::Color32::from_rgb(34, 197, 94))
+    } else if is_spotlight {
+        egui::Stroke::new(2.0f32, egui::Color32::from_rgb(245, 158, 11))
+    } else {
+        egui::Stroke::new(1.0f32, egui::Color32::from_rgb(48, 54, 61))
+    };
+    painter.rect_stroke(rect, 8.0, border_stroke, egui::StrokeKind::Inside);
+
+    // Top-right badge (hand raised + P2P RTT)
+    if hand_raised || rtt_ms.is_some() {
+        let mut badge = String::new();
+        if hand_raised {
+            badge.push_str("✋ ");
+        }
+        if let Some(rtt) = rtt_ms {
+            badge.push_str(&format!("P2P {rtt}ms"));
+        }
+        let bpos = egui::pos2(rect.right() - 8.0, rect.top() + 8.0);
+        painter.text(
+            bpos,
+            egui::Align2::RIGHT_TOP,
+            badge.trim(),
+            egui::FontId::proportional(11.0),
+            egui::Color32::from_rgb(250, 204, 21),
+        );
+    }
+
+    // Bottom overlay bar
+    let bar_h = 22.0f32.min(rect.height() * 0.35);
+    let bar_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left(), rect.bottom() - bar_h),
+        rect.max,
+    );
+    painter.rect_filled(
+        bar_rect,
+        egui::CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: 8,
+            se: 8,
+        },
+        egui::Color32::from_rgba_unmultiplied(10, 14, 20, 195),
+    );
+    let mic_ico = if mic_on { "🎤" } else { "🔇" };
+    let self_tag = if is_self { " (Bạn)" } else { "" };
+    painter.text(
+        egui::pos2(bar_rect.left() + 8.0, bar_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        format!("{mic_ico} {name}{self_tag}"),
+        egui::FontId::proportional(12.0),
+        egui::Color32::WHITE,
+    );
+    if mic_on && vu > 2 {
+        let vu_frac = (vu as f32 / 600.0).clamp(0.05, 1.0);
+        let vu_w = 28.0 * vu_frac;
+        let vrect = egui::Rect::from_min_size(
+            egui::pos2(bar_rect.right() - 36.0, bar_rect.center().y - 3.0),
+            egui::vec2(vu_w, 6.0),
+        );
+        painter.rect_filled(vrect, 3.0, egui::Color32::from_rgb(34, 197, 94));
     }
 }
 
