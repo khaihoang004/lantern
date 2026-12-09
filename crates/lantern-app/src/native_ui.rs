@@ -188,6 +188,10 @@ enum UiEvent {
         is_room: bool,
         reason: String,
     },
+    ClipboardInvite {
+        for_room: bool,
+        text: Option<String>,
+    },
 }
 
 struct LanternDesktopApp {
@@ -803,6 +807,174 @@ impl LanternDesktopApp {
         }
     }
 
+    fn spawn_clipboard_paste_join(&mut self, for_room: bool) {
+        if for_room {
+            self.room_join_status = "Đang đọc clipboard...".into();
+        } else {
+            self.quick_status = "Đang đọc clipboard...".into();
+        }
+        let tx = self.evt_tx.clone();
+        std::thread::spawn(move || {
+            let text = read_clipboard_text();
+            let _ = tx.send(UiEvent::ClipboardInvite { for_room, text });
+        });
+    }
+
+    fn apply_pasted_invite(&mut self, text: Option<String>, for_room: bool) {
+        let Some(raw) = text.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+            let msg = "Clipboard trống hoặc chưa copy dòng mời.";
+            if for_room {
+                self.room_join_status = msg.into();
+            } else {
+                self.quick_status = msg.into();
+            }
+            return;
+        };
+        let Some(inv) = crate::qr::parse_join_invite(&raw) else {
+            let msg = "Clipboard chưa có dòng mời (lantern://...) hoặc mã 9 số.";
+            if for_room {
+                self.room_join_status = msg.into();
+            } else {
+                self.quick_status = msg.into();
+            }
+            return;
+        };
+        if let Some(cu) = inv.coord_url {
+            self.coord_url_input = cu;
+        }
+        if for_room {
+            self.room_join_code = format_9_code(&inv.code);
+            self.room_join_pin = inv.pin;
+            self.trigger_room_join();
+        } else {
+            self.quick_target = format_9_code(&inv.code);
+            self.quick_pin = inv.pin;
+            self.trigger_quick_join();
+        }
+    }
+
+    fn trigger_quick_join(&mut self) {
+        let raw = self.quick_target.trim().to_string();
+        if let Some(inv) = crate::qr::parse_join_invite(&raw).filter(|p| p.structured) {
+            self.quick_target = format_9_code(&inv.code);
+            self.quick_pin = inv.pin;
+            if let Some(cu) = inv.coord_url {
+                self.coord_url_input = cu;
+            }
+        }
+        let target = self.quick_target.trim().to_string();
+        let digits: String = target.chars().filter(|c| c.is_ascii_digit()).collect();
+        let pin = self.quick_pin.trim().to_string();
+        if digits.len() == 9 && !target.contains('.') {
+            self.quick_status = "Đang dò lộ trình & kết nối...".into();
+            let pin_cb = pin.clone();
+            self.call_api(
+                "POST",
+                "/api/smart-join".into(),
+                Some(serde_json::json!({
+                    "coord_url": self.coord_url_input.trim(),
+                    "device_code": digits,
+                    "pin": pin,
+                    "force_wan": true,
+                })),
+                |res, tx| match res {
+                    Ok(v) => {
+                        if v["mode"] == "room" {
+                            let _ = tx.send(UiEvent::OpenMeetingRoom {
+                                session_id: v["sessionId"].as_str().unwrap_or("").into(),
+                                room_code: v["roomCode"].as_str().unwrap_or("").into(),
+                                room_pin: pin_cb,
+                                auto_share: false,
+                            });
+                        } else if v["mode"] == "wan" {
+                            let _ = tx.send(UiEvent::OpenWanRemote {
+                                session_id: v["sessionId"].as_str().unwrap_or("").into(),
+                                hostname: v["hostname"].as_str().unwrap_or("Remote Host").into(),
+                                transport: v["transport"].as_str().unwrap_or("wan").into(),
+                                rtt_ms: v["rttMs"].as_u64().unwrap_or(0) as u32,
+                            });
+                        } else {
+                            let msg = format!(
+                                "Đã ghép {} qua {} ({} ms) — vào Dashboard để mở.",
+                                v["hostname"].as_str().unwrap_or(""),
+                                v["address"].as_str().unwrap_or(""),
+                                v["rttMs"].as_u64().unwrap_or(0)
+                            );
+                            let _ = tx.send(UiEvent::StatusMsg("quick".into(), msg));
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiEvent::StatusMsg("quick".into(), e));
+                    }
+                },
+            );
+        } else if !target.is_empty() {
+            self.quick_status = "Đang ghép PIN trực tiếp qua LAN/IP...".into();
+            self.call_api(
+                "POST",
+                "/api/pair".into(),
+                Some(serde_json::json!({ "host": target, "pin": pin })),
+                |res, tx| {
+                    let msg = match res {
+                        Ok(v) => format!(
+                            "Đã ghép với {} ({})",
+                            v["hostname"].as_str().unwrap_or(""),
+                            v["address"].as_str().unwrap_or("")
+                        ),
+                        Err(e) => e,
+                    };
+                    let _ = tx.send(UiEvent::StatusMsg("quick".into(), msg));
+                },
+            );
+        }
+    }
+
+    fn trigger_room_join(&mut self) {
+        let raw = self.room_join_code.trim().to_string();
+        if let Some(inv) = crate::qr::parse_join_invite(&raw).filter(|p| p.structured) {
+            self.room_join_code = format_9_code(&inv.code);
+            self.room_join_pin = inv.pin;
+            if let Some(cu) = inv.coord_url {
+                self.coord_url_input = cu;
+            }
+        }
+        let digits: String = self.room_join_code.chars().filter(|c| c.is_ascii_digit()).collect();
+        let clean_code = if digits.len() == 9 {
+            digits
+        } else {
+            self.room_join_code.trim().to_string()
+        };
+        if clean_code.is_empty() {
+            self.room_join_status = "Vui lòng nhập Mã phòng 9 số hoặc dán dòng mời.".into();
+            return;
+        }
+        self.room_join_status = "Đang vào phòng...".into();
+        let pin_cb = self.room_join_pin.trim().to_string();
+        self.call_api(
+            "POST",
+            "/api/rooms/join".into(),
+            Some(serde_json::json!({
+                "coord_url": self.coord_url_input.trim(),
+                "room_code": clean_code,
+                "pin": self.room_join_pin.trim(),
+                "display_name": if self.room_join_name.trim().is_empty() { Value::Null } else { Value::String(self.room_join_name.trim().into()) },
+            })),
+            |res, tx| match res {
+                Ok(v) => {
+                    let _ = tx.send(UiEvent::OpenMeetingRoom {
+                        session_id: v["sessionId"].as_str().unwrap_or("").into(),
+                        room_code: v["roomCode"].as_str().unwrap_or("").into(),
+                        room_pin: pin_cb,
+                        auto_share: false,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(UiEvent::StatusMsg("room_join".into(), e));
+                }
+            },
+        );
+    }
+
     fn poll_events(&mut self, ctx: &egui::Context) {
         let mut need_state_refresh = false;
         while let Ok(ev) = self.evt_rx.try_recv() {
@@ -908,6 +1080,9 @@ impl LanternDesktopApp {
                     } else {
                         self.quick_status = reason;
                     }
+                }
+                UiEvent::ClipboardInvite { for_room, text } => {
+                    self.apply_pasted_invite(text, for_room);
                 }
             }
         }
@@ -1356,12 +1531,22 @@ impl LanternDesktopApp {
                     });
                     ui.add_space(6.0);
                     ui.group(|ui| {
+                        let invite_line = crate::qr::build_join_qr_payload(
+                            host_code,
+                            host_pin,
+                            self.coord_url_input.trim(),
+                            crate::DEFAULT_COORD_URL,
+                        );
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.label(format!("Mã phòng P2P:  {}", format_9_code(host_code)));
                                 ui.label(format!("PIN:  {host_pin}"));
                                 ui.add_space(4.0);
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("📋 Copy dòng mời").clicked() && !host_code.is_empty() {
+                                        ctx_copy(ui.ctx(), &invite_line);
+                                        self.host_status = "Đã copy dòng mời 1 chạm — gửi để máy kia dán vào là kết nối ngay!".into();
+                                    }
                                     if ui.button("Copy mã").clicked() && !host_code.is_empty() {
                                         ctx_copy(ui.ctx(), host_code);
                                         self.host_status = format!("Đã copy mã {}", format_9_code(host_code));
@@ -1378,13 +1563,7 @@ impl LanternDesktopApp {
                             if !host_code.is_empty() {
                                 ui.add_space(10.0);
                                 ui.vertical_centered(|ui| {
-                                    let payload = crate::qr::build_join_qr_payload(
-                                        host_code,
-                                        host_pin,
-                                        self.coord_url_input.trim(),
-                                        crate::DEFAULT_COORD_URL,
-                                    );
-                                    draw_qr_box(ui, &payload, 128.0);
+                                    draw_qr_box(ui, &invite_line, 128.0);
                                     ui.small("Quét QR bằng Android");
                                 });
                             }
@@ -1424,10 +1603,26 @@ impl LanternDesktopApp {
                 ui.heading("Vào nhanh bằng Mã (Không cần đăng nhập)");
                 ui.label("Tự nhận diện Phòng họp, Trình chiếu hoặc Hỗ trợ từ xa.");
                 ui.add_space(6.0);
-                ui.label("Mã 9 số hoặc IP LAN / Tailscale:");
-                ui.text_edit_singleline(&mut self.quick_target);
+                ui.label("Dán dòng mời (lantern://...), Mã 9 số hoặc IP:");
+                let target_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.quick_target)
+                        .hint_text("VD: lantern://join?c=... hoặc 515 737 209"),
+                );
+                let mut pasted_auto_join = false;
+                if target_resp.changed() {
+                    if let Some(inv) = crate::qr::parse_join_invite(&self.quick_target).filter(|p| p.structured) {
+                        self.quick_target = format_9_code(&inv.code);
+                        self.quick_pin = inv.pin;
+                        if let Some(cu) = inv.coord_url {
+                            self.coord_url_input = cu;
+                        }
+                        pasted_auto_join = true;
+                    }
+                }
                 ui.label("PIN (bỏ trống nếu phòng họp mở):");
-                ui.text_edit_singleline(&mut self.quick_pin);
+                let pin_resp = ui.text_edit_singleline(&mut self.quick_pin);
+                let pressed_enter = (target_resp.lost_focus() || pin_resp.lost_focus())
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.horizontal(|ui| {
                     ui.label("Chất lượng nhận:");
                     egui::ComboBox::from_id_salt("viewer_quality_cb")
@@ -1445,69 +1640,13 @@ impl LanternDesktopApp {
                         });
                 });
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                let mut trigger_now = pasted_auto_join || pressed_enter;
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("🔗 Kết nối ngay").clicked() {
-                        let target = self.quick_target.trim().to_string();
-                        let digits: String = target.chars().filter(|c| c.is_ascii_digit()).collect();
-                        let pin = self.quick_pin.trim().to_string();
-                        if digits.len() == 9 {
-                            self.quick_status = "Đang dò lộ trình & kết nối...".into();
-                            let pin_cb = pin.clone();
-                            self.call_api(
-                                "POST",
-                                "/api/smart-join".into(),
-                                Some(serde_json::json!({
-                                    "coord_url": self.coord_url_input.trim(),
-                                    "device_code": digits,
-                                    "pin": pin,
-                                    "force_wan": true,
-                                })),
-                                |res, tx| match res {
-                                    Ok(v) => {
-                                        if v["mode"] == "room" {
-                                            let _ = tx.send(UiEvent::OpenMeetingRoom {
-                                                session_id: v["sessionId"].as_str().unwrap_or("").into(),
-                                                room_code: v["roomCode"].as_str().unwrap_or("").into(),
-                                                room_pin: pin_cb,
-                                                auto_share: false,
-                                            });
-                                        } else if v["mode"] == "wan" {
-                                            let _ = tx.send(UiEvent::OpenWanRemote {
-                                                session_id: v["sessionId"].as_str().unwrap_or("").into(),
-                                                hostname: v["hostname"].as_str().unwrap_or("Remote Host").into(),
-                                                transport: v["transport"].as_str().unwrap_or("wan").into(),
-                                                rtt_ms: v["rttMs"].as_u64().unwrap_or(0) as u32,
-                                            });
-                                        } else {
-                                            let msg = format!(
-                                                "Đã ghép {} qua {} ({} ms) — vào Dashboard để mở.",
-                                                v["hostname"].as_str().unwrap_or(""),
-                                                v["address"].as_str().unwrap_or(""),
-                                                v["rttMs"].as_u64().unwrap_or(0)
-                                            );
-                                            let _ = tx.send(UiEvent::StatusMsg("quick".into(), msg));
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let _ = tx.send(UiEvent::StatusMsg("quick".into(), e));
-                                    }
-                                },
-                            );
-                        } else if !target.is_empty() {
-                            self.quick_status = "Đang ghép PIN trực tiếp qua LAN/IP...".into();
-                            self.call_api(
-                                "POST",
-                                "/api/pair".into(),
-                                Some(serde_json::json!({ "host": target, "pin": pin })),
-                                |res, tx| {
-                                    let msg = match res {
-                                        Ok(v) => format!("Đã ghép với {} ({})", v["hostname"].as_str().unwrap_or(""), v["address"].as_str().unwrap_or("")),
-                                        Err(e) => e,
-                                    };
-                                    let _ = tx.send(UiEvent::StatusMsg("quick".into(), msg));
-                                },
-                            );
-                        }
+                        trigger_now = true;
+                    }
+                    if ui.button("📋 Dán & Vào ngay").clicked() {
+                        self.spawn_clipboard_paste_join(false);
                     }
                     if ui.button("Quét LAN").clicked() {
                         self.quick_status = "Đang quét mạng LAN (mDNS)...".into();
@@ -1520,6 +1659,9 @@ impl LanternDesktopApp {
                         });
                     }
                 });
+                if trigger_now {
+                    self.trigger_quick_join();
+                }
                 ui.label(&self.quick_status);
 
                 ui.separator();
@@ -1597,38 +1739,39 @@ impl LanternDesktopApp {
 
             cols[1].group(|ui| {
                 ui.heading("Tham gia Phòng họp");
-                ui.label("Mã phòng 9 số:");
-                ui.text_edit_singleline(&mut self.room_join_code);
+                ui.label("Dán dòng mời (lantern://...) hoặc Mã phòng 9 số:");
+                let code_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.room_join_code)
+                        .hint_text("VD: lantern://join?c=... hoặc 515 737 209"),
+                );
+                let mut pasted_room_join = false;
+                if code_resp.changed() {
+                    if let Some(inv) = crate::qr::parse_join_invite(&self.room_join_code).filter(|p| p.structured) {
+                        self.room_join_code = format_9_code(&inv.code);
+                        self.room_join_pin = inv.pin;
+                        if let Some(cu) = inv.coord_url {
+                            self.coord_url_input = cu;
+                        }
+                        pasted_room_join = true;
+                    }
+                }
                 ui.label("PIN (nếu có):");
-                ui.text_edit_singleline(&mut self.room_join_pin);
+                let rpin_resp = ui.text_edit_singleline(&mut self.room_join_pin);
                 ui.label("Tên hiển thị:");
                 ui.text_edit_singleline(&mut self.room_join_name);
-                if ui.button("Vào phòng").clicked() {
-                    self.room_join_status = "Đang vào phòng...".into();
-                    let pin_cb = self.room_join_pin.trim().to_string();
-                    self.call_api(
-                        "POST",
-                        "/api/rooms/join".into(),
-                        Some(serde_json::json!({
-                            "coord_url": self.coord_url_input.trim(),
-                            "room_code": self.room_join_code.trim(),
-                            "pin": self.room_join_pin.trim(),
-                            "display_name": if self.room_join_name.trim().is_empty() { Value::Null } else { Value::String(self.room_join_name.trim().into()) },
-                        })),
-                        |res, tx| match res {
-                            Ok(v) => {
-                                let _ = tx.send(UiEvent::OpenMeetingRoom {
-                                    session_id: v["sessionId"].as_str().unwrap_or("").into(),
-                                    room_code: v["roomCode"].as_str().unwrap_or("").into(),
-                                    room_pin: pin_cb,
-                                    auto_share: false,
-                                });
-                            }
-                            Err(e) => {
-                                let _ = tx.send(UiEvent::StatusMsg("room_join".into(), e));
-                            }
-                        },
-                    );
+                let enter_room = (code_resp.lost_focus() || rpin_resp.lost_focus())
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let mut join_room_now = pasted_room_join || enter_room;
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Vào phòng").clicked() {
+                        join_room_now = true;
+                    }
+                    if ui.button("📋 Dán & Vào ngay").clicked() {
+                        self.spawn_clipboard_paste_join(true);
+                    }
+                });
+                if join_room_now {
+                    self.trigger_room_join();
                 }
                 ui.label(&self.room_join_status);
                 ui.separator();
@@ -2139,6 +2282,13 @@ impl LanternDesktopApp {
             && presenter_id.is_some()
             && (mode == "remote_control" || (my_id.as_deref().is_some() && assist_id == my_id.as_deref()));
 
+        let invite_payload = crate::qr::build_join_qr_payload(
+            room_code,
+            &self.active_room_pin,
+            self.coord_url_input.trim(),
+            crate::DEFAULT_COORD_URL,
+        );
+
         egui::TopBottomPanel::top("room_hud").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let leave_lbl = if is_owner { "⏹ Kết thúc phòng" } else { "← Rời phòng" };
@@ -2159,6 +2309,15 @@ impl LanternDesktopApp {
                 ui.strong(title);
                 if ui.button(format!("Mã: {}", format_9_code(room_code))).clicked() {
                     ctx_copy(ctx, room_code);
+                    if let Some(ref f) = self.feed {
+                        *f.toast.lock().unwrap() = Some("Đã copy mã phòng".into());
+                    }
+                }
+                if ui.button("📋 Copy dòng mời").clicked() {
+                    ctx_copy(ctx, &invite_payload);
+                    if let Some(ref f) = self.feed {
+                        *f.toast.lock().unwrap() = Some("Đã copy dòng mời — gửi để khách dán vào là vào ngay!".into());
+                    }
                 }
                 let mode_lbl = match mode {
                     "remote_control" => "Hỗ trợ điều khiển",
@@ -2189,16 +2348,16 @@ impl LanternDesktopApp {
         });
 
         egui::SidePanel::right("room_sidebar").default_width(300.0).show(ctx, |ui| {
-            egui::CollapsingHeader::new("📱 Mã QR mời vào phòng")
+            egui::CollapsingHeader::new("📱 Mã QR & Dòng mời vào phòng")
                 .default_open(true)
                 .show(ui, |ui| {
-                    let payload = crate::qr::build_join_qr_payload(
-                        room_code,
-                        &self.active_room_pin,
-                        self.coord_url_input.trim(),
-                        crate::DEFAULT_COORD_URL,
-                    );
-                    draw_qr_box(ui, &payload, 132.0);
+                    draw_qr_box(ui, &invite_payload, 132.0);
+                    if ui.button("📋 Copy dòng mời (cho PC)").clicked() {
+                        ctx_copy(ctx, &invite_payload);
+                        if let Some(ref f) = self.feed {
+                            *f.toast.lock().unwrap() = Some("Đã copy dòng mời — gửi để khách dán vào là vào ngay!".into());
+                        }
+                    }
                     ui.horizontal(|ui| {
                         ui.small("Nguồn chiếu:");
                         let prev_src = self.capture_source;
@@ -2508,6 +2667,59 @@ fn normalize_ime_events(events: &mut Vec<egui::Event>, preedit_active: &mut bool
 
 fn ctx_copy(ctx: &egui::Context, text: &str) {
     ctx.copy_text(text.to_string());
+}
+
+fn read_clipboard_text() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        if is_wayland {
+            if let Ok(out) = std::process::Command::new("wl-paste")
+                .arg("--no-newline")
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            if let Ok(s) = cb.get_text() {
+                let t = s.trim().to_string();
+                if !t.is_empty() {
+                    return Some(t);
+                }
+            }
+        }
+        if is_wayland {
+            if let Ok(out) = std::process::Command::new("python3")
+                .args([
+                    "-c",
+                    "import gi; gi.require_version('Gtk','3.0'); from gi.repository import Gtk,Gdk; t=Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).wait_for_text(); print(t or '', end='')",
+                ])
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        arboard::Clipboard::new()
+            .ok()
+            .and_then(|mut cb| cb.get_text().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
 }
 
 fn draw_qr_box(ui: &mut egui::Ui, payload: &str, box_px: f32) {
