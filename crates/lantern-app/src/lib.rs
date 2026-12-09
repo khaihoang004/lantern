@@ -26,6 +26,11 @@ use lantern_protocol::store::{HostBook, PairedHost};
 use rand::{Rng, RngCore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+pub mod accounts;
+pub mod api_v04;
+pub mod auto_settings;
+pub mod rooms;
+pub mod tailscale;
 pub mod tls;
 pub mod updater;
 pub mod wan_tunnel;
@@ -37,6 +42,8 @@ const APP_JS: &str = include_str!("../ui/app.js");
 const STYLES_CSS: &str = include_str!("../ui/styles.css");
 const WATCH_HTML: &str = include_str!("../ui/watch.html");
 const WATCH_JS: &str = include_str!("../ui/watch.js");
+const ROOM_HTML: &str = include_str!("../ui/room.html");
+const ROOM_JS: &str = include_str!("../ui/room.js");
 
 pub const DEFAULT_COORD_URL: &str = "https://lantern-coord-edge.khaihoang004.workers.dev";
 
@@ -151,6 +158,10 @@ pub struct AppState {
     pub port_mapping: Arc<Mutex<Option<PortMapping>>>,
     pub wan_agent_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub remote_sessions: Arc<Mutex<HashMap<String, wan_tunnel::RemoteWanSession>>>,
+    pub accounts: Arc<Mutex<accounts::AccountVault>>,
+    pub tailscale: Arc<Mutex<tailscale::TailscaleConfig>>,
+    pub auto_settings: Arc<Mutex<auto_settings::AutoSettingsConfig>>,
+    pub room_sessions: Arc<Mutex<HashMap<String, rooms::ActiveRoomSession>>>,
 }
 
 impl Default for AppState {
@@ -173,6 +184,10 @@ impl Default for AppState {
             port_mapping: Arc::new(Mutex::new(None)),
             wan_agent_cancel: Arc::new(Mutex::new(None)),
             remote_sessions: Arc::new(Mutex::new(HashMap::new())),
+            accounts: Arc::new(Mutex::new(accounts::AccountVault::load())),
+            tailscale: Arc::new(Mutex::new(tailscale::TailscaleConfig::load())),
+            auto_settings: Arc::new(Mutex::new(auto_settings::AutoSettingsConfig::load())),
+            room_sessions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -193,6 +208,14 @@ pub struct StateResp {
     pub invite_url: String,
     pub app_version: String,
     pub port_mapping: Option<PortMapping>,
+    pub active_account: Option<String>,
+    pub active_display_name: String,
+    pub guest_name: String,
+    pub saved_accounts_count: usize,
+    pub auto_settings: auto_settings::AutoSettingsConfig,
+    pub tailscale_connected: bool,
+    pub tailscale_ip: Option<String>,
+    pub recent_rooms: Vec<accounts::RecentRoom>,
 }
 
 #[derive(Deserialize)]
@@ -200,6 +223,7 @@ struct HostStartReq {
     synthetic: Option<bool>,
     base_port: Option<u16>,
     advertise_mdns: Option<bool>,
+    room_mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -284,7 +308,7 @@ fn json_err(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<ser
     (status, Json(serde_json::json!({ "error": msg.into() })))
 }
 
-async fn http_post_json<TReq: Serialize, TResp: DeserializeOwned>(
+pub(crate) async fn http_post_json<TReq: Serialize, TResp: DeserializeOwned>(
     base_url: &str,
     path: &str,
     body: &TReq,
@@ -326,17 +350,22 @@ pub fn build_app_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(|| async { Html(INDEX_HTML) }))
         .route("/watch", get(|| async { Html(WATCH_HTML) }))
+        .route("/room", get(|| async { Html(ROOM_HTML) }))
         .route("/app.js", get(|| async {
             ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], APP_JS).into_response()
         }))
         .route("/watch.js", get(|| async {
             ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], WATCH_JS).into_response()
         }))
+        .route("/room.js", get(|| async {
+            ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], ROOM_JS).into_response()
+        }))
         .route("/styles.css", get(|| async {
             ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLES_CSS).into_response()
         }))
         .route("/ws", get(ws::get_ws))
         .route("/ws/remote/{id}", get(ws::get_remote_ws))
+        .route("/ws/room/{id}", get(rooms::get_ws_room))
         .route("/api/state", get(get_state))
         .route("/api/policy", get(get_policy).post(post_policy))
         .route("/api/host/start", post(post_host_start))
@@ -346,8 +375,31 @@ pub fn build_app_router(state: AppState) -> Router {
         .route("/api/host/quick-share", post(post_host_quick_share))
         .route("/api/host/guest-decide", post(post_host_guest_decide))
         .route("/api/update/check", post(post_update_check))
+        .route("/api/update/install", post(api_v04::post_update_install))
         .route("/api/clipboard", get(get_clipboard_api).post(post_clipboard_api))
         .route("/api/connect-code", post(post_connect_code))
+        .route("/api/smart-join", post(api_v04::post_smart_join))
+        .route("/api/rooms/create", post(api_v04::post_rooms_create))
+        .route("/api/rooms/inspect", post(api_v04::post_rooms_inspect))
+        .route("/api/rooms/join", post(api_v04::post_rooms_join))
+        .route("/api/rooms/leave", post(api_v04::post_rooms_leave))
+        .route("/api/accounts", get(api_v04::get_accounts))
+        .route("/api/accounts/register", post(api_v04::post_accounts_register))
+        .route("/api/accounts/login", post(api_v04::post_accounts_login))
+        .route("/api/accounts/switch", post(api_v04::post_accounts_switch))
+        .route("/api/accounts/logout", post(api_v04::post_accounts_logout))
+        .route("/api/accounts/guest", post(api_v04::post_accounts_guest))
+        .route("/api/devices", get(api_v04::get_devices))
+        .route("/api/devices/register-self", post(api_v04::post_devices_register_self))
+        .route("/api/devices/upsert", post(api_v04::post_devices_upsert))
+        .route("/api/devices/delete", post(api_v04::post_devices_delete))
+        .route("/api/devices/sync", post(api_v04::post_devices_sync))
+        .route("/api/tailscale/status", get(api_v04::get_tailscale_status))
+        .route("/api/tailscale/config", post(api_v04::post_tailscale_config))
+        .route("/api/tailscale/import", post(api_v04::post_tailscale_import))
+        .route("/api/auto-settings", get(api_v04::get_auto_settings).post(api_v04::post_auto_settings))
+        .route("/api/auto-settings/recommend", get(api_v04::get_auto_settings_recommend))
+        .route("/api/auto-settings/apply", post(api_v04::post_auto_settings_apply))
         .route("/api/discover", post(post_discover))
         .route("/api/pair", post(post_pair))
         .route("/api/apps", post(post_apps))
@@ -418,6 +470,21 @@ async fn get_state(State(state): State<AppState>) -> Json<StateResp> {
     };
     let invite_url = compute_invite_url(&interfaces, &state.viewer_token);
     let port_mapping = state.port_mapping.lock().unwrap().clone();
+    let tailscale_ip = interfaces
+        .iter()
+        .find(|i| i.vpn_provider.as_deref() == Some("Tailscale"))
+        .map(|i| i.ip.to_string());
+    let (active_account, active_display_name, guest_name, saved_accounts_count, recent_rooms) = {
+        let v = state.accounts.lock().unwrap();
+        (
+            v.active_username.clone(),
+            v.active_display_name(),
+            v.guest_name.clone(),
+            v.accounts.len(),
+            v.effective_recent_rooms(),
+        )
+    };
+    let auto_settings = state.auto_settings.lock().unwrap().clone();
     Json(StateResp {
         interfaces,
         paired_hosts,
@@ -433,6 +500,14 @@ async fn get_state(State(state): State<AppState>) -> Json<StateResp> {
         invite_url,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         port_mapping,
+        active_account,
+        active_display_name,
+        guest_name,
+        saved_accounts_count,
+        auto_settings,
+        tailscale_connected: tailscale_ip.is_some(),
+        tailscale_ip,
+        recent_rooms,
     })
 }
 
@@ -681,6 +756,17 @@ async fn post_host_quick_share(
     State(state): State<AppState>,
     Json(req): Json<HostStartReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if let Some(ref mode) = req.room_mode {
+        let mut p = state.policy.lock().unwrap();
+        if mode == "present" {
+            p.allow_input = false;
+            p.allow_gamepad = false;
+            p.save();
+        } else if mode == "remote_control" {
+            p.allow_input = true;
+            p.save();
+        }
+    }
     let start_res = post_host_start(State(state.clone()), Json(req)).await?;
     let rtsp_port = start_res.0["rtspPort"].as_u64().unwrap_or(48010) as u16;
 

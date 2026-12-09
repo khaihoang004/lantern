@@ -38,9 +38,9 @@ jobs:
       - name: Run Linux verification tests
         run: |
           cargo test --release -p lantern-protocol -p lantern-net -p lantern-coord -p lantern-client -p lantern-host
-          cargo test --release -p lantern-app --lib --test e2e_coord --test e2e_web --test e2e_wan_hybrid
+          cargo test --release -p lantern-app --lib --test e2e_coord --test e2e_web --test e2e_wan_hybrid --test e2e_v04_platform
 
-      - name: Package Linux archive
+      - name: Package Linux archive & .deb
         run: |
           mkdir -p dist
           VERSION="${GITHUB_REF_NAME#v}"
@@ -51,11 +51,30 @@ jobs:
           cp packaging/linux/lantern-stream.desktop dist/
           tar -czf "${ARCHIVE}" -C dist .
 
+          DEB_ROOT="deb-pkg"
+          mkdir -p "${DEB_ROOT}/DEBIAN" "${DEB_ROOT}/usr/bin" "${DEB_ROOT}/usr/share/applications"
+          for b in lantern-app lantern-host lantern lantern-coord; do
+            cp "target/release/${b}" "${DEB_ROOT}/usr/bin/"
+          done
+          cp packaging/linux/lantern-stream.desktop "${DEB_ROOT}/usr/share/applications/"
+          cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
+          Package: lantern-stream
+          Version: ${VERSION}
+          Section: net
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Lantern Stream <https://github.com/khaihoang004/latern>
+          Description: Lantern Stream low-latency remote desktop, screen sharing & meeting suite
+          EOF
+          dpkg-deb --build "${DEB_ROOT}" "lantern-stream-${VERSION}-linux-x86_64.deb"
+
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:
           name: dist-linux-x86_64
-          path: "lantern-stream-*-linux-x86_64.tar.gz"
+          path: |
+            lantern-stream-*-linux-x86_64.tar.gz
+            lantern-stream-*-linux-x86_64.deb
 
   build-windows:
     runs-on: windows-latest
@@ -94,7 +113,7 @@ jobs:
           set -o pipefail
           if ! (
             cargo test --release -p lantern-protocol -p lantern-net -p lantern-coord -p lantern-client -p lantern-host -- --test-threads=1 &&
-            cargo test --release -p lantern-app --lib --test e2e_coord --test e2e_web --test e2e_wan_hybrid -- --test-threads=1
+            cargo test --release -p lantern-app --lib --test e2e_coord --test e2e_web --test e2e_wan_hybrid --test e2e_v04_platform -- --test-threads=1
           ) 2>&1 | tee win-test.log; then
             (grep -E 'error:|error\[|fatal error|undefined reference|panicked at|FAILED' win-test.log | tail -n 20; tail -n 10 win-test.log) | while IFS= read -r line; do echo "::error::${line}"; done
             exit 101

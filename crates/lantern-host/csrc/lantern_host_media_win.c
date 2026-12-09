@@ -6,6 +6,9 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <mmreg.h>
 
 #include "lantern_host_media.h"
 #include "Limelight.h"
@@ -63,6 +66,16 @@ static const GUID LANTERN_IID_IDXGIOutput1 =
     {0x00cddea8, 0x939b, 0x4b83, {0xa3, 0x40, 0xa6, 0x85, 0x22, 0x66, 0x66, 0xcc}};
 static const GUID LANTERN_IID_ID3D11Texture2D =
     {0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}};
+static const GUID LANTERN_CLSID_MMDeviceEnumerator =
+    {0xbcde0395, 0xe52f, 0x467c, {0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e}};
+static const GUID LANTERN_IID_IMMDeviceEnumerator =
+    {0xa95664d2, 0x9614, 0x4f35, {0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6}};
+static const GUID LANTERN_IID_IAudioClient =
+    {0x1cb9ad4c, 0xdbfa, 0x4c32, {0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2}};
+static const GUID LANTERN_IID_IAudioCaptureClient =
+    {0xc8adbd64, 0xe71e, 0x48a0, {0xa4, 0xde, 0x18, 0x5c, 0x39, 0x5c, 0xd3, 0x17}};
+static const GUID LANTERN_SUBTYPE_IEEE_FLOAT =
+    {0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 
 #pragma pack(push, 1)
 typedef struct video_short_frame_header_s {
@@ -1063,7 +1076,97 @@ static void* video_worker_fn(void* arg) {
     return NULL;
 }
 
-// ---------- Opus Audio Stream (2ch / 5.1 / 7.1) ----------
+// ---------- Opus Audio Stream (WASAPI Loopback 2ch / 5.1 / 7.1) ----------
+
+typedef struct WinWasapiCtx {
+    bool active;
+    bool com_init;
+    bool is_float;
+    int src_rate;
+    int src_channels;
+    int src_bits;
+    IMMDeviceEnumerator* enumerator;
+    IMMDevice* device;
+    IAudioClient* audio_client;
+    IAudioCaptureClient* cap_client;
+    WAVEFORMATEX* mix_fmt;
+} WinWasapiCtx;
+
+static void destroy_wasapi_loopback(WinWasapiCtx* w) {
+    if (w->audio_client && w->active) {
+        w->audio_client->lpVtbl->Stop(w->audio_client);
+    }
+    if (w->cap_client) { w->cap_client->lpVtbl->Release(w->cap_client); w->cap_client = NULL; }
+    if (w->audio_client) { w->audio_client->lpVtbl->Release(w->audio_client); w->audio_client = NULL; }
+    if (w->device) { w->device->lpVtbl->Release(w->device); w->device = NULL; }
+    if (w->enumerator) { w->enumerator->lpVtbl->Release(w->enumerator); w->enumerator = NULL; }
+    if (w->mix_fmt) { CoTaskMemFree(w->mix_fmt); w->mix_fmt = NULL; }
+    if (w->com_init) { CoUninitialize(); w->com_init = false; }
+    w->active = false;
+}
+
+static bool init_wasapi_loopback(WinWasapiCtx* w) {
+    memset(w, 0, sizeof(*w));
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    w->com_init = SUCCEEDED(hr);
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
+        return false;
+    }
+    hr = CoCreateInstance(&LANTERN_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                          &LANTERN_IID_IMMDeviceEnumerator, (void**)&w->enumerator);
+    if (FAILED(hr) || !w->enumerator) { destroy_wasapi_loopback(w); return false; }
+
+    hr = w->enumerator->lpVtbl->GetDefaultAudioEndpoint(w->enumerator, eRender, eConsole, &w->device);
+    if (FAILED(hr) || !w->device) { destroy_wasapi_loopback(w); return false; }
+
+    hr = w->device->lpVtbl->Activate(w->device, &LANTERN_IID_IAudioClient, CLSCTX_ALL, NULL, (void**)&w->audio_client);
+    if (FAILED(hr) || !w->audio_client) { destroy_wasapi_loopback(w); return false; }
+
+    hr = w->audio_client->lpVtbl->GetMixFormat(w->audio_client, &w->mix_fmt);
+    if (FAILED(hr) || !w->mix_fmt) { destroy_wasapi_loopback(w); return false; }
+
+    w->src_rate = (int)w->mix_fmt->nSamplesPerSec;
+    w->src_channels = (int)w->mix_fmt->nChannels;
+    w->src_bits = (int)w->mix_fmt->wBitsPerSample;
+    if (w->mix_fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) {
+        w->is_float = true;
+    } else if (w->mix_fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && w->mix_fmt->cbSize >= 22) {
+        const WAVEFORMATEXTENSIBLE* ext = (const WAVEFORMATEXTENSIBLE*)w->mix_fmt;
+        w->is_float = (memcmp(&ext->SubFormat, &LANTERN_SUBTYPE_IEEE_FLOAT, sizeof(GUID)) == 0);
+    }
+
+    REFERENCE_TIME hns_req = 200000; // 20 ms
+    hr = w->audio_client->lpVtbl->Initialize(
+        w->audio_client, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+        hns_req, 0, w->mix_fmt, NULL
+    );
+    if (FAILED(hr)) { destroy_wasapi_loopback(w); return false; }
+
+    hr = w->audio_client->lpVtbl->GetService(w->audio_client, &LANTERN_IID_IAudioCaptureClient, (void**)&w->cap_client);
+    if (FAILED(hr) || !w->cap_client) { destroy_wasapi_loopback(w); return false; }
+
+    hr = w->audio_client->lpVtbl->Start(w->audio_client);
+    if (FAILED(hr)) { destroy_wasapi_loopback(w); return false; }
+
+    w->active = true;
+    return true;
+}
+
+static inline int16_t wasapi_sample_s16(const uint8_t* data, uint32_t frame_idx, int src_ch, int c, bool is_float, int bits) {
+    int use_c = (c < src_ch) ? c : (src_ch > 0 ? 0 : 0);
+    if (src_ch <= 0) return 0;
+    size_t idx = (size_t)frame_idx * (size_t)src_ch + (size_t)use_c;
+    if (is_float && bits == 32) {
+        float v = ((const float*)data)[idx];
+        if (v > 1.0f) v = 1.0f;
+        if (v < -1.0f) v = -1.0f;
+        return (int16_t)(v * 32767.0f);
+    }
+    if (!is_float && bits == 16) {
+        return ((const int16_t*)data)[idx];
+    }
+    return 0;
+}
 
 static void* audio_worker_fn(void* arg) {
     (void)arg;
@@ -1087,11 +1190,20 @@ static void* audio_worker_fn(void* arg) {
     }
     opus_multistream_encoder_ctl(opus_ms, OPUS_SET_BITRATE(ch > 2 ? 256000 : 96000));
 
+    WinWasapiCtx wasapi;
+    if (!g_host.cfg.synthetic) {
+        init_wasapi_loopback(&wasapi);
+    } else {
+        memset(&wasapi, 0, sizeof(wasapi));
+    }
+
     reed_solomon* rs = reed_solomon_new(RTPA_DATA_SHARDS, RTPA_FEC_SHARDS);
     uint8_t shards[RTPA_TOTAL_SHARDS][1400];
     uint8_t* shard_ptrs[RTPA_TOTAL_SHARDS];
     for (int i = 0; i < RTPA_TOTAL_SHARDS; i++) shard_ptrs[i] = shards[i];
 
+    int16_t ring[4800 * 8];
+    int ring_frames = 0;
     int16_t pcm[240 * 8];
     memset(pcm, 0, sizeof(pcm));
     uint8_t opus_out[1400];
@@ -1108,6 +1220,56 @@ static void* audio_worker_fn(void* arg) {
 
     while (atomic_load(&g_host.session_active)) {
         uint64_t t0 = mono_us();
+        if (wasapi.active && wasapi.cap_client) {
+            UINT32 pkt_len = 0;
+            while (SUCCEEDED(wasapi.cap_client->lpVtbl->GetNextPacketSize(wasapi.cap_client, &pkt_len)) && pkt_len > 0) {
+                BYTE* data = NULL;
+                UINT32 frames_avail = 0;
+                DWORD flags = 0;
+                if (FAILED(wasapi.cap_client->lpVtbl->GetBuffer(wasapi.cap_client, &data, &frames_avail, &flags, NULL, NULL))) {
+                    break;
+                }
+                if (frames_avail > 0) {
+                    int out_frames = (wasapi.src_rate == 48000 || wasapi.src_rate <= 0)
+                        ? (int)frames_avail
+                        : (int)(((uint64_t)frames_avail * 48000ULL) / (uint64_t)wasapi.src_rate);
+                    if (out_frames > 2400) out_frames = 2400;
+                    if (ring_frames + out_frames > 4800) {
+                        int drop = ring_frames + out_frames - 4800;
+                        if (drop < ring_frames) {
+                            memmove(ring, ring + drop * ch, (size_t)(ring_frames - drop) * (size_t)ch * sizeof(int16_t));
+                            ring_frames -= drop;
+                        } else {
+                            ring_frames = 0;
+                        }
+                    }
+                    bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data;
+                    for (int f = 0; f < out_frames; f++) {
+                        uint32_t sf = (wasapi.src_rate == 48000 || wasapi.src_rate <= 0)
+                            ? (uint32_t)f
+                            : (uint32_t)(((uint64_t)f * (uint64_t)wasapi.src_rate) / 48000ULL);
+                        if (sf >= frames_avail) sf = frames_avail - 1;
+                        for (int c = 0; c < ch; c++) {
+                            ring[(ring_frames + f) * ch + c] = silent
+                                ? 0
+                                : wasapi_sample_s16(data, sf, wasapi.src_channels, c, wasapi.is_float, wasapi.src_bits);
+                        }
+                    }
+                    ring_frames += out_frames;
+                }
+                wasapi.cap_client->lpVtbl->ReleaseBuffer(wasapi.cap_client, frames_avail);
+            }
+            if (ring_frames >= 240) {
+                memcpy(pcm, ring, 240 * (size_t)ch * sizeof(int16_t));
+                int rem = ring_frames - 240;
+                if (rem > 0) {
+                    memmove(ring, ring + 240 * ch, (size_t)rem * (size_t)ch * sizeof(int16_t));
+                }
+                ring_frames = rem;
+            } else {
+                memset(pcm, 0, 240 * (size_t)ch * sizeof(int16_t));
+            }
+        }
         int encoded = opus_multistream_encode(opus_ms, pcm, 240, opus_out, sizeof(opus_out));
         if (encoded > 0) {
             emit_web_frame(2, 0, 0, t0, opus_out, (uint32_t)encoded);
@@ -1160,6 +1322,7 @@ static void* audio_worker_fn(void* arg) {
         if (elapsed < 5000) sleep_us_precise(5000 - elapsed);
     }
 
+    if (wasapi.active || wasapi.com_init) destroy_wasapi_loopback(&wasapi);
     if (cbc_ctx) EVP_CIPHER_CTX_free(cbc_ctx);
     if (rs) reed_solomon_release(rs);
     opus_multistream_encoder_destroy(opus_ms);

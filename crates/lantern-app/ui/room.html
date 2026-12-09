@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lantern Stream — Phòng họp &amp; Trình chiếu</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #080b10;
+      --panel: #101622;
+      --panel-2: #172030;
+      --border: rgba(255, 255, 255, 0.12);
+      --text: #eef2f7;
+      --muted: #93a1b5;
+      --accent: #ff9f43;
+      --emerald: #10b981;
+      --cyan: #38bdf8;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      overflow: hidden;
+    }
+    .room-shell { display: flex; flex-direction: column; height: 100vh; width: 100vw; }
+    #hud {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+      padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--border);
+      font-size: 12px; z-index: 20;
+    }
+    .room-title { font-weight: 700; font-size: 14px; margin-right: 4px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 10px; border-radius: 999px;
+      background: rgba(255,255,255,0.06); border: 1px solid var(--border);
+      font-weight: 600; cursor: pointer;
+    }
+    .pill.live { border-color: rgba(16,185,129,0.5); color: #34d399; }
+    .pill.viewonly { border-color: rgba(56,189,248,0.4); color: var(--cyan); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+    .dot.ok { background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
+    .dot.err { background: var(--danger); }
+    select, button, input, textarea {
+      background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 5px 9px; font-size: 12px; font-family: inherit;
+    }
+    button { cursor: pointer; font-weight: 600; }
+    button.primary { background: var(--accent); color: #161006; border-color: transparent; }
+    button.emerald { background: var(--emerald); color: #041d15; border-color: transparent; }
+    button.danger { background: rgba(239,68,68,0.18); color: #fca5a5; border-color: rgba(239,68,68,0.45); }
+    .stats { font-family: ui-monospace, Menlo, monospace; color: var(--muted); }
+    .spacer { flex: 1; }
+    .room-main { flex: 1; display: flex; min-height: 0; position: relative; }
+    #stage {
+      flex: 1; position: relative; display: flex; align-items: center; justify-content: center;
+      background: #04060a; min-width: 0; overflow: hidden;
+    }
+    #screen { max-width: 100%; max-height: 100%; background: #000; display: block; cursor: default; }
+    #screen.interactive { cursor: crosshair; }
+    .stage-overlay {
+      position: absolute; inset: 0; display: grid; place-items: center;
+      background: rgba(4, 6, 10, 0.82); backdrop-filter: blur(6px);
+      text-align: center; padding: 24px; z-index: 10;
+    }
+    .stage-overlay[hidden] { display: none; }
+    .overlay-box {
+      max-width: 440px; padding: 22px; border-radius: 16px;
+      background: var(--panel); border: 1px solid var(--border);
+    }
+    .overlay-box h2 { margin: 0 0 8px; font-size: 18px; }
+    .overlay-box p { margin: 0 0 14px; font-size: 13px; color: var(--muted); line-height: 1.5; }
+    #sidebar {
+      width: 320px; flex-shrink: 0; background: var(--panel); border-left: 1px solid var(--border);
+      display: flex; flex-direction: column; min-height: 0;
+    }
+    #sidebar[hidden] { display: none; }
+    .side-sec { padding: 12px; border-bottom: 1px solid var(--border); }
+    .side-sec h3 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+    .owner-grid { display: grid; gap: 6px; font-size: 12px; }
+    .owner-grid label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+    .member-list { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto; }
+    .member-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 6px 8px; border-radius: 8px; background: var(--panel-2); border: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .member-badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+    .m-badge {
+      font-size: 10px; padding: 1px 6px; border-radius: 999px;
+      background: rgba(255,255,255,0.08); color: var(--muted);
+    }
+    .m-badge.owner { color: var(--accent); background: rgba(255,159,67,0.16); }
+    .m-badge.live { color: #34d399; background: rgba(16,185,129,0.16); }
+    .m-badge.ctrl { color: var(--cyan); background: rgba(56,189,248,0.16); }
+    .member-actions { display: flex; gap: 4px; flex-wrap: wrap; }
+    .member-actions button { padding: 3px 6px; font-size: 11px; }
+    .chat-wrap { flex: 1; display: flex; flex-direction: column; min-height: 0; padding: 12px; gap: 8px; }
+    #chat-messages {
+      flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 6px;
+      font-size: 12px; padding-right: 4px;
+    }
+    .chat-item { padding: 6px 8px; border-radius: 8px; background: var(--panel-2); }
+    .chat-item strong { color: var(--accent); margin-right: 6px; }
+    #chat-form { display: flex; gap: 6px; }
+    #chat-form input { flex: 1; }
+    .toast {
+      position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+      padding: 9px 16px; border-radius: 10px; background: rgba(16, 22, 34, 0.96);
+      border: 1px solid var(--accent); color: #fde68a; font-size: 13px; z-index: 30;
+    }
+    .toast[hidden] { display: none; }
+    .modal-backdrop {
+      position: fixed; inset: 0; z-index: 40; display: grid; place-items: center;
+      background: rgba(4,6,10,0.75); backdrop-filter: blur(6px);
+    }
+    .modal-backdrop[hidden] { display: none; }
+    .modal-card {
+      width: min(420px, 92vw); background: var(--panel); border: 1px solid var(--border);
+      border-radius: 14px; padding: 16px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .modal-actions { display: flex; gap: 8px; justify-content: flex-end; }
+  </style>
+</head>
+<body>
+  <div class="room-shell">
+    <header id="hud">
+      <span id="room-title" class="room-title">Phòng họp Lantern</span>
+      <button id="room-code-pill" type="button" class="pill" title="Bấm để copy mã phòng">Mã: --- --- ---</button>
+      <span id="room-mode-badge" class="pill viewonly">Chỉ xem</span>
+      <span class="pill">
+        <span id="dot" class="dot"></span>
+        <span id="status-text">Đang kết nối...</span>
+      </span>
+      <span id="stats" class="stats">-- FPS | -- Mbps</span>
+      <select id="sel-res">
+        <option value="1280x720" selected>720p</option>
+        <option value="1920x1080">1080p</option>
+      </select>
+      <select id="sel-fps">
+        <option value="30">30 FPS</option>
+        <option value="60" selected>60 FPS</option>
+      </select>
+      <select id="sel-bitrate">
+        <option value="3000">3 Mbps</option>
+        <option value="6000" selected>6 Mbps</option>
+        <option value="12000">12 Mbps</option>
+      </select>
+      <button id="btn-share" type="button" class="emerald">🖥 Chia sẻ màn hình</button>
+      <button id="btn-stop-share" type="button" class="danger" hidden>⏹ Dừng chia sẻ</button>
+      <button id="btn-req-share" type="button" hidden>✋ Xin chia sẻ</button>
+      <button id="btn-audio" type="button">🔊 Âm thanh: Bật</button>
+      <button id="btn-clip" type="button">📋 Clipboard</button>
+      <button id="btn-full" type="button">Toàn màn hình</button>
+      <span class="spacer"></span>
+      <button id="btn-sidebar" type="button">👥 Thành viên &amp; Chat</button>
+      <button id="btn-leave" type="button">← Rời phòng</button>
+    </header>
+
+    <main class="room-main">
+      <div id="stage">
+        <canvas id="screen" width="1280" height="720"></canvas>
+        <div id="empty-stage" class="stage-overlay">
+          <div class="overlay-box">
+            <h2>Chưa có ai chia sẻ màn hình</h2>
+            <p id="empty-hint">Mọi người trong phòng đang ở chế độ Chỉ xem mặc định. Bấm "Chia sẻ màn hình" ở trên để trình chiếu cho cả phòng.</p>
+            <button id="btn-overlay-share" type="button" class="emerald">🖥 Bắt đầu chia sẻ màn hình</button>
+          </div>
+        </div>
+        <div id="waiting-overlay" class="stage-overlay" hidden>
+          <div class="overlay-box">
+            <h2>🛡️ Đang chờ Chủ phòng duyệt vào</h2>
+            <p>Phòng đang bật Phòng chờ (Waiting Room). Bạn sẽ tự động vào ngay khi Chủ phòng bấm Chấp nhận.</p>
+          </div>
+        </div>
+      </div>
+
+      <aside id="sidebar">
+        <div id="owner-controls" class="side-sec" hidden>
+          <h3>Quản trị phòng (Chủ phòng)</h3>
+          <div class="owner-grid">
+            <label>Chế độ phòng:
+              <select id="owner-mode-sel">
+                <option value="meeting">Phòng họp (ai cũng có thể chiếu · Chỉ xem)</option>
+                <option value="present">Trình chiếu (Chỉ xem hoàn toàn)</option>
+                <option value="remote_control">Hỗ trợ từ xa (Cho điều khiển)</option>
+              </select>
+            </label>
+            <label><input id="chk-room-anyone" type="checkbox"> Cho phép mọi người tự chia sẻ màn hình</label>
+            <label><input id="chk-room-wait" type="checkbox"> Bật phòng chờ (duyệt từng người)</label>
+            <label><input id="chk-room-lock" type="checkbox"> Khóa phòng (chặn người mới)</label>
+          </div>
+        </div>
+
+        <div id="waiting-list-box" class="side-sec" hidden style="background:rgba(245,158,11,0.08)">
+          <h3 style="color:#fbbf24">Khách đang chờ duyệt</h3>
+          <div id="waiting-list" class="member-list"></div>
+        </div>
+
+        <div class="side-sec">
+          <h3 id="members-header">Thành viên (0)</h3>
+          <div id="members-list" class="member-list"></div>
+        </div>
+
+        <div class="chat-wrap">
+          <h3 style="margin:0;font-size:12px;text-transform:uppercase;color:var(--muted)">Chat phòng họp</h3>
+          <div id="chat-messages"></div>
+          <form id="chat-form">
+            <input id="chat-input" type="text" maxlength="500" placeholder="Nhắn tin cho cả phòng...">
+            <button type="submit" class="primary">Gửi</button>
+          </form>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <div id="clip-modal" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <h3 style="margin:0;font-size:15px">📋 Clipboard phòng</h3>
+      <textarea id="clip-text" rows="4" placeholder="Nội dung clipboard..."></textarea>
+      <div class="modal-actions">
+        <button id="btn-clip-pull" type="button">Lấy từ người chiếu</button>
+        <button id="btn-clip-push" type="button" class="primary">Gửi tới người chiếu</button>
+        <button id="btn-clip-close" type="button">Đóng</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="/room.js"></script>
+</body>
+</html>

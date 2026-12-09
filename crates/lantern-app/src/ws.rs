@@ -160,7 +160,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn origin_matches_host(origin: &str, host: &str) -> bool {
+pub(crate) fn origin_matches_host(origin: &str, host: &str) -> bool {
     let rest = origin
         .strip_prefix("https://")
         .or_else(|| origin.strip_prefix("http://"))
@@ -345,7 +345,7 @@ pub(crate) fn handle_browser_cmd(
     }
 }
 
-fn encode_ws_media_packet(packet_buf: &mut Vec<u8>, frame: &WebMediaFrame) {
+pub(crate) fn encode_ws_media_packet(packet_buf: &mut Vec<u8>, frame: &WebMediaFrame) {
     packet_buf.clear();
     packet_buf.push(frame.kind);
     packet_buf.push(frame.flags);

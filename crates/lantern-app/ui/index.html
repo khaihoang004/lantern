@@ -15,17 +15,22 @@
         <div class="brand-mark">L</div>
         <div>
           <h1>Lantern Stream</h1>
-          <p>Zero-Copy Remote Desktop · LAN / P2P / Relay</p>
+          <p>Remote · Trình chiếu · Phòng họp · Tailscale</p>
         </div>
       </div>
 
       <nav class="nav-tabs" aria-label="Chế độ giao diện">
         <button type="button" class="nav-tab active" data-tab="connect">Kết nối nhanh</button>
+        <button type="button" class="nav-tab" data-tab="rooms">Phòng họp</button>
+        <button type="button" class="nav-tab" data-tab="devices">Thiết bị &amp; Tailscale</button>
         <button type="button" class="nav-tab" data-tab="dashboard">Dashboard</button>
-        <button type="button" class="nav-tab" data-tab="settings">Bảo mật &amp; Cài đặt</button>
+        <button type="button" class="nav-tab" data-tab="settings">Cài đặt &amp; Tài khoản</button>
       </nav>
 
       <div class="topbar-right">
+        <button id="btn-account" type="button" class="mode-switch" title="Chuyển tài khoản hoặc dùng chế độ Khách">
+          👤 Khách
+        </button>
         <button id="btn-theme" type="button" class="mode-switch" title="Đổi giao diện Sáng / Tối">
           🌙 Dark
         </button>
@@ -36,17 +41,23 @@
       </div>
     </header>
 
-    <!-- TAB 1: Celestial-inspired Quick Connect & Share -->
+    <!-- TAB 1: Quick Connect & Share (Zero-Login Ready) -->
     <section id="view-connect" class="view-pane">
       <div class="connect-hero">
         <!-- Share Card -->
         <article class="celestial-card">
           <div class="celestial-head">
             <div>
-              <h2>Chia sẻ màn hình (Host)</h2>
-              <p>Bật máy phát để chia sẻ màn hình, âm thanh và điều khiển từ xa.</p>
+              <h2>Chia sẻ &amp; Phát màn hình (Host)</h2>
+              <p>Chọn chế độ rồi bấm 1 chạm — không bắt buộc đăng nhập.</p>
             </div>
             <span id="host-badge" class="badge">Đang tắt</span>
+          </div>
+
+          <div class="mode-pills" id="share-mode-pills">
+            <button type="button" class="mode-pill active" data-share-mode="remote_control">🖱️ Điều khiển từ xa</button>
+            <button type="button" class="mode-pill" data-share-mode="present">📽️ Trình chiếu (Chỉ xem)</button>
+            <button type="button" class="mode-pill" data-share-mode="meeting">👥 Tạo Phòng họp</button>
           </div>
 
           <div class="row">
@@ -84,15 +95,15 @@
             <a href="/watch" class="pill" style="margin-left:auto">Mở Web Viewer ↗</a>
           </div>
 
-          <p id="host-status" class="muted">Sẵn sàng chia sẻ với độ trễ phần cứng (PipeWire + NVENC/VA-API).</p>
+          <p id="host-status" class="muted">Sẵn sàng chia sẻ với độ trễ phần cứng (PipeWire / DXGI + HW Encode).</p>
         </article>
 
-        <!-- Join Card -->
+        <!-- Smart Join Card (Works without login) -->
         <article class="celestial-card">
           <div class="celestial-head">
             <div>
-              <h2>Kết nối máy khác (Join)</h2>
-              <p>Nhập mã 9 số, dán Link mời hoặc chọn máy cùng mạng · <kbd>Ctrl+K</kbd></p>
+              <h2>Vào nhanh bằng Mã (Không cần đăng nhập)</h2>
+              <p>Tự nhận diện Phòng họp, Trình chiếu hoặc Hỗ trợ từ xa · <kbd>Ctrl+K</kbd></p>
             </div>
             <button id="btn-discover" type="button">Quét LAN</button>
           </div>
@@ -100,7 +111,7 @@
           <form id="quick-join-form" class="stack">
             <input id="quick-target" type="text" placeholder="Mã 9 số (vd: 482910375) hoặc IP LAN / Tailscale" required>
             <div class="row">
-              <input id="quick-pin" type="text" inputmode="numeric" maxlength="6" placeholder="PIN 4 số (nếu phòng có bật bảo mật)">
+              <input id="quick-pin" type="text" inputmode="numeric" maxlength="6" placeholder="PIN (bỏ trống nếu phòng mở)">
               <button type="submit" class="primary" style="min-width:140px">Kết nối ngay</button>
             </div>
             <p id="quick-join-status" class="muted"></p>
@@ -117,7 +128,122 @@
       </div>
     </section>
 
-    <!-- TAB 2: Crypto/Exchange-inspired Pro Dashboard -->
+    <!-- TAB 2: Multi-Mode Rooms & Meetings -->
+    <section id="view-rooms" class="view-pane" hidden>
+      <div class="connect-hero">
+        <article class="card">
+          <div class="card-head">
+            <h2>Tạo Phòng họp / Trình chiếu mới</h2>
+            <span class="badge ok">Guest &amp; Member</span>
+          </div>
+          <form id="create-room-form" class="stack">
+            <label>Tên phòng
+              <input id="room-create-title" type="text" maxlength="64" placeholder="vd: Họp team chiều thứ 3">
+            </label>
+            <label>Loại phòng &amp; quyền điều khiển
+              <select id="room-create-mode">
+                <option value="meeting" selected>Phòng họp (ai cũng có thể xin/tự chia sẻ · Chỉ xem)</option>
+                <option value="present">Trình chiếu (1 người phát · khách Chỉ xem hoàn toàn)</option>
+                <option value="remote_control">Hỗ trợ kỹ thuật (cho phép điều khiển chuột/phím)</option>
+              </select>
+            </label>
+            <div class="row">
+              <label style="flex:1">PIN phòng (tùy chọn, bỏ trống = mở)
+                <input id="room-create-pin" type="text" inputmode="numeric" maxlength="6" placeholder="vd: 1234">
+              </label>
+              <label style="flex:1">Tên hiển thị của bạn
+                <input id="room-create-name" type="text" maxlength="48" placeholder="Tự lấy theo tài khoản / Khách">
+              </label>
+            </div>
+            <label class="check"><input id="room-create-anyone" type="checkbox" checked> Cho phép thành viên tự chia sẻ màn hình trong phòng</label>
+            <label class="check"><input id="room-create-wait" type="checkbox"> Bật Phòng chờ (Chủ phòng duyệt từng người)</label>
+            <button type="submit" class="emerald big">🚀 Tạo &amp; Vào phòng ngay</button>
+            <p id="room-create-status" class="muted"></p>
+          </form>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <h2>Tham gia Phòng họp</h2>
+          </div>
+          <form id="join-room-form" class="stack">
+            <div class="row">
+              <input id="room-join-code" type="text" inputmode="numeric" maxlength="11" placeholder="Mã phòng 9 số" required>
+              <input id="room-join-pin" type="text" inputmode="numeric" maxlength="6" placeholder="PIN (nếu có)">
+            </div>
+            <div class="row">
+              <input id="room-join-name" type="text" maxlength="48" placeholder="Tên hiển thị của bạn (vd: Minh)">
+              <button type="submit" class="primary" style="min-width:130px">Vào phòng</button>
+            </div>
+            <p id="room-join-status" class="muted"></p>
+          </form>
+
+          <div class="divider" style="margin:12px 0"></div>
+          <div class="card-head">
+            <h3>Phòng đã vào gần đây</h3>
+          </div>
+          <div id="recent-rooms-list" class="list"></div>
+        </article>
+      </div>
+    </section>
+
+    <!-- TAB 3: Saved Devices & Tailscale Integration -->
+    <section id="view-devices" class="view-pane" hidden>
+      <div class="bento-grid">
+        <section class="card">
+          <div class="card-head">
+            <h2>Thiết bị đã lưu (Sync Cloud)</h2>
+            <div class="row">
+              <button id="btn-save-self-device" type="button">+ Lưu máy này</button>
+              <button id="btn-sync-devices" type="button" class="primary">↻ Đồng bộ Cloud</button>
+            </div>
+          </div>
+          <div id="saved-devices-list" class="list"></div>
+
+          <form id="add-device-form" class="stack" style="margin-top:12px">
+            <h3 style="margin:0;font-size:13px;color:var(--muted)">Thêm thiết bị thủ công</h3>
+            <div class="row">
+              <input id="dev-add-name" type="text" placeholder="Tên máy (vd: PC Văn phòng)" required>
+              <input id="dev-add-ip" type="text" placeholder="IP LAN hoặc Tailscale (100.x.y.z)">
+            </div>
+            <div class="row">
+              <input id="dev-add-code" type="text" inputmode="numeric" maxlength="9" placeholder="Mã 9 số (nếu có)">
+              <button type="submit">Lưu thiết bị</button>
+            </div>
+          </form>
+          <p id="devices-status" class="muted"></p>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Liên kết Tailscale Mesh</h2>
+            <span id="ts-badge" class="badge">Đang kiểm tra</span>
+          </div>
+          <p id="ts-self-info" class="muted" style="margin-bottom:8px">Đang dò Tailscale daemon trên máy...</p>
+
+          <div class="row" style="margin-bottom:10px">
+            <button id="btn-ts-refresh" type="button">Quét Tailnet</button>
+            <button id="btn-ts-import" type="button" class="emerald">Nhập toàn bộ Peer vào Thiết bị</button>
+          </div>
+
+          <div id="ts-peers-list" class="list"></div>
+
+          <div class="divider" style="margin:12px 0"></div>
+          <form id="ts-config-form" class="stack">
+            <h3 style="margin:0;font-size:13px;color:var(--muted)">Liên kết Tailscale API (tùy chọn lấy máy ngoài mạng cục bộ)</h3>
+            <div class="row">
+              <input id="ts-tailnet" type="text" placeholder="Tailnet (vd: user@gmail.com hoặc -)">
+              <input id="ts-apikey" type="password" placeholder="tskey-api-...">
+            </div>
+            <label class="check"><input id="ts-prefer-route" type="checkbox" checked> Tự ưu tiên tuyến Tailscale khi 2 máy chung Tailnet</label>
+            <button type="submit">Lưu liên kết Tailscale</button>
+            <p id="ts-status" class="muted"></p>
+          </form>
+        </section>
+      </div>
+    </section>
+
+    <!-- TAB 4: Pro Dashboard -->
     <section id="view-dashboard" class="view-pane" hidden>
       <div class="kpi-grid">
         <div class="kpi-card">
@@ -128,7 +254,7 @@
         <div class="kpi-card">
           <div class="kpi-label">Độ trễ mạng (RTT / Jitter)</div>
           <div id="kpi-rtt" class="kpi-value">-- ms</div>
-          <div id="kpi-rtt-sub" class="kpi-sub">LAN / P2P / Relay</div>
+          <div id="kpi-rtt-sub" class="kpi-sub">LAN / Tailscale / P2P / Relay</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label">Xử lý GPU (Decode / Encode)</div>
@@ -146,7 +272,10 @@
         <section class="card">
           <div class="card-head">
             <h2>Cấu hình &amp; Khởi chạy phiên (Native Client)</h2>
-            <button id="btn-stop" type="button" class="danger" hidden>Dừng stream</button>
+            <div class="row">
+              <button id="btn-dash-autotune" type="button">⚡ Tối ưu tự động</button>
+              <button id="btn-stop" type="button" class="danger" hidden>Dừng stream</button>
+            </div>
           </div>
 
           <div class="controls">
@@ -192,7 +321,7 @@
               <label class="check"><input id="play-vsync" type="checkbox"> VSync</label>
               <label class="check"><input id="play-fullscreen" type="checkbox"> Toàn màn hình</label>
             </div>
-            <button id="btn-play" type="button" class="primary big">Bắt đầu chơi</button>
+            <button id="btn-play" type="button" class="primary big">Bắt đầu phiên</button>
             <p id="play-status" class="muted"></p>
           </div>
         </section>
@@ -233,9 +362,48 @@
       </div>
     </section>
 
-    <!-- TAB 3: Security & Settings -->
+    <!-- TAB 5: Settings & Multi-Account -->
     <section id="view-settings" class="view-pane" hidden>
       <div class="bento-grid">
+        <section class="card">
+          <div class="card-head">
+            <h2>Cài đặt tự động thông minh (Auto-Settings)</h2>
+          </div>
+          <div class="stack">
+            <label class="check"><input id="auto-enabled" type="checkbox" checked> Tự động tinh chỉnh thông số theo mạng &amp; mục đích sử dụng</label>
+            <label>Hồ sơ sử dụng (Preset)
+              <select id="auto-preset">
+                <option value="auto">Tự động theo mạng (LAN / Tailscale / P2P / Relay)</option>
+                <option value="meeting">Phòng họp (H.264 720p30 · Chỉ xem)</option>
+                <option value="present">Trình chiếu nét chữ (1080p60 · Chỉ xem)</option>
+                <option value="support">Hỗ trợ kỹ thuật (1080p60 + Chuột/Phím/Clipboard)</option>
+                <option value="gaming">Gaming tốc độ cao (HEVC 120 FPS + Tay cầm)</option>
+                <option value="low_bandwidth">Mạng yếu / 4G (720p30 · 2.5 Mbps)</option>
+              </select>
+            </label>
+            <div id="auto-preview" class="net-chip">Đang phân tích mạng...</div>
+            <button id="btn-apply-auto" type="button" class="emerald">Áp dụng cấu hình tối ưu ngay</button>
+            <p id="auto-status" class="muted"></p>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Tài khoản &amp; Chế độ Khách (Multi-Account)</h2>
+          </div>
+          <div class="stack">
+            <div class="row">
+              <input id="guest-name-input" type="text" placeholder="Tên hiển thị khi dùng chế độ Khách">
+              <button id="btn-save-guest" type="button">Dùng Khách</button>
+            </div>
+            <div id="saved-accounts-list" class="list"></div>
+            <div class="row">
+              <button id="btn-open-auth-modal" type="button" class="primary">+ Đăng nhập / Tạo tài khoản mới</button>
+            </div>
+            <p id="accounts-status" class="muted"></p>
+          </div>
+        </section>
+
         <section class="card">
           <div class="card-head">
             <h2>Chế độ Bảo mật (Quick vs Strict)</h2>
@@ -263,32 +431,58 @@
           </div>
           <div class="stack">
             <label>Coordinator URL (Host)
-              <input id="host-coord" type="text" value="https://lantern-coord-edge.khaihoang004.workers.dev" placeholder="https://lantern-coord-edge.khaihoang004.workers.dev">
+              <input id="host-coord" type="text" value="https://lantern-coord-edge.khaihoang004.workers.dev">
             </label>
             <label>Coordinator URL (Client)
-              <input id="code-coord" type="text" value="https://lantern-coord-edge.khaihoang004.workers.dev" placeholder="https://lantern-coord-edge.khaihoang004.workers.dev">
+              <input id="code-coord" type="text" value="https://lantern-coord-edge.khaihoang004.workers.dev">
             </label>
             <label>Custom / Friend Relay (tùy chọn)
               <input id="custom-relay" type="text" placeholder="vd: relay.nhomban.dev:4181">
             </label>
             <button id="btn-save-policy" type="button" class="primary">Lưu cấu hình kết nối &amp; bảo mật</button>
-            <p id="policy-status" class="muted">Mặc định trỏ về Coordinator nội bộ hoặc Cloudflare/Oracle khi phát hành.</p>
+            <p id="policy-status" class="muted">Mặc định trỏ về Coordinator Cloudflare Edge toàn cầu.</p>
           </div>
         </section>
 
         <section class="card full">
           <div class="card-head">
             <h2>Phiên bản &amp; Tự động cập nhật (GitHub Releases Ed25519)</h2>
-            <span id="app-ver-badge" class="badge">v0.2.0</span>
+            <span id="app-ver-badge" class="badge">v0.4.0</span>
           </div>
           <div class="row">
             <input id="update-manifest-url" type="text" placeholder="https://github.com/khaihoang004/latern/releases/latest/download/latest.json">
             <button id="btn-check-update" type="button">Kiểm tra cập nhật</button>
+            <button id="btn-install-update" type="button" class="emerald">Tải &amp; Cài bản mới</button>
           </div>
-          <p id="update-status" class="muted">Hỗ trợ kiểm tra bản mới qua `latest.json` kèm xác minh chữ ký Ed25519.</p>
+          <p id="update-status" class="muted">Tải bản mới qua HTTPS kèm kiểm tra chữ ký Ed25519 + SHA-256.</p>
         </section>
       </div>
     </section>
+  </div>
+
+  <!-- Account Switcher / Auth Modal -->
+  <div id="account-modal" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <div class="card-head">
+        <h2>Tài khoản Lantern Stream</h2>
+        <button id="btn-close-auth-modal" type="button">Đóng</button>
+      </div>
+      <p class="muted" style="margin:0">Bạn luôn có thể dùng ngay ở chế độ Khách không cần đăng nhập, hoặc đăng nhập nhiều tài khoản để đồng bộ Thiết bị &amp; Cài đặt.</p>
+      <div id="modal-accounts-list" class="list"></div>
+      <div class="divider"></div>
+      <form id="auth-form" class="stack">
+        <div class="row">
+          <input id="auth-username" type="text" placeholder="Tên đăng nhập (vd: khai.hoang)" required>
+          <input id="auth-display" type="text" placeholder="Tên hiển thị (khi đăng ký)">
+        </div>
+        <input id="auth-password" type="password" placeholder="Mật khẩu (>= 6 ký tự)" required>
+        <div class="row">
+          <button id="btn-auth-login" type="submit" class="primary" style="flex:1">Đăng nhập</button>
+          <button id="btn-auth-register" type="button" class="emerald" style="flex:1">Tạo tài khoản mới</button>
+        </div>
+        <p id="auth-status" class="muted"></p>
+      </form>
+    </div>
   </div>
 </body>
 </html>

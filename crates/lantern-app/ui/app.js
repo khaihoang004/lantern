@@ -3,9 +3,10 @@ const $ = (id) => document.getElementById(id);
 let pairedHosts = [];
 let discoveredHosts = [];
 let lastState = null;
+let selectedShareMode = "remote_control";
 
 async function api(path, body = null) {
-  const res = await fetch(path, body ? {
+  const res = await fetch(path, body !== null ? {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -24,14 +25,40 @@ function formatCode(code) {
 }
 
 // Navigation tabs
+function switchTab(target) {
+  for (const t of document.querySelectorAll(".nav-tab")) {
+    t.classList.toggle("active", t.dataset.tab === target);
+  }
+  for (const id of ["connect", "rooms", "devices", "dashboard", "settings"]) {
+    const pane = $(`view-${id}`);
+    if (pane) pane.hidden = id !== target;
+  }
+  if (target === "devices") {
+    void loadDevices();
+    void loadTailscale();
+  } else if (target === "settings") {
+    void loadAccounts();
+    void loadAutoRecommend();
+  }
+}
+
 for (const tab of document.querySelectorAll(".nav-tab")) {
-  tab.onclick = () => {
-    for (const t of document.querySelectorAll(".nav-tab")) t.classList.remove("active");
-    tab.classList.add("active");
-    const target = tab.dataset.tab;
-    $("view-connect").hidden = target !== "connect";
-    $("view-dashboard").hidden = target !== "dashboard";
-    $("view-settings").hidden = target !== "settings";
+  tab.onclick = () => switchTab(tab.dataset.tab);
+}
+
+// 3-Way Share Mode Selector
+for (const pill of document.querySelectorAll(".mode-pill[data-share-mode]")) {
+  pill.onclick = () => {
+    selectedShareMode = pill.dataset.shareMode;
+    for (const p of document.querySelectorAll(".mode-pill[data-share-mode]")) {
+      p.classList.toggle("active", p === pill);
+    }
+    if (selectedShareMode === "present") {
+      setPermChip("input", false);
+      setPermChip("gamepad", false);
+    } else if (selectedShareMode === "remote_control") {
+      setPermChip("input", true);
+    }
   };
 }
 
@@ -159,7 +186,7 @@ function renderHosts() {
     }));
     listQuick.appendChild(makeHostCard(h.name, meta, "Mở ngay", () => {
       select.value = h.name;
-      document.querySelector('.nav-tab[data-tab="dashboard"]').click();
+      switchTab("dashboard");
       void loadApps();
     }));
 
@@ -189,11 +216,39 @@ function renderHosts() {
   }
 }
 
+function renderRecentRooms(rooms) {
+  const el = $("recent-rooms-list");
+  if (!el) return;
+  el.innerHTML = "";
+  if (!rooms || !rooms.length) {
+    el.innerHTML = `<p class="muted">Chưa tham gia phòng nào gần đây.</p>`;
+    return;
+  }
+  for (const r of rooms) {
+    const modeLbl = r.room_mode === "present" ? "Trình chiếu" : r.room_mode === "remote_control" ? "Điều khiển" : "Phòng họp";
+    el.appendChild(makeHostCard(r.title || r.room_code, `${formatCode(r.room_code)} · ${modeLbl}`, "Vào lại", () => {
+      $("room-join-code").value = r.room_code;
+      $("room-join-code").focus();
+    }));
+  }
+}
+
 async function loadState() {
   const state = await api("/api/state");
   lastState = state;
   pairedHosts = state.paired_hosts || [];
   renderHosts();
+  renderRecentRooms(state.recent_rooms);
+
+  const accBtn = $("btn-account");
+  if (accBtn) {
+    accBtn.textContent = state.active_account
+      ? `🟢 @${state.active_account}`
+      : `👤 ${state.guest_name || "Khách"}`;
+  }
+  if ($("guest-name-input") && document.activeElement !== $("guest-name-input")) {
+    $("guest-name-input").value = state.guest_name || "";
+  }
 
   const net = $("net-summary");
   net.innerHTML = "";
@@ -250,10 +305,13 @@ async function loadState() {
     if (state.policy.update_url && $("update-manifest-url")) {
       $("update-manifest-url").value = state.policy.update_url;
     }
+    if (state.auto_settings && $("auto-preset")) {
+      $("auto-enabled").checked = Boolean(state.auto_settings.enabled);
+      $("auto-preset").value = state.auto_settings.preset || "auto";
+    }
     syncSecurityBadge();
   }
 
-  // Pending guest approvals (Host Accept Popup)
   const guestBox = $("guest-accept-box");
   const guestList = $("guest-accept-list");
   if (guestBox && guestList) {
@@ -293,7 +351,6 @@ async function loadState() {
     }
   }
 
-  // Host Share UI
   $("btn-host-start").hidden = state.host_running;
   $("btn-host-stop").hidden = !state.host_running;
   $("btn-host-pin").hidden = !state.host_running;
@@ -323,7 +380,7 @@ async function loadState() {
   } else {
     badge.textContent = "Đang tắt";
     badge.classList.remove("ok");
-    $("host-status").textContent = "Sẵn sàng chia sẻ với độ trễ phần cứng (PipeWire + NVENC/VA-API).";
+    $("host-status").textContent = "Sẵn sàng chia sẻ với độ trễ phần cứng (PipeWire / DXGI + HW Encode).";
   }
 }
 
@@ -346,6 +403,348 @@ async function loadApps() {
   }
 }
 
+// ---------- Accounts & Guest Switcher ----------
+function renderAccountsInto(container, snap) {
+  if (!container) return;
+  container.innerHTML = "";
+  const guestRow = document.createElement("div");
+  guestRow.className = "host-item";
+  const gInfo = document.createElement("div");
+  gInfo.innerHTML = `<strong>👤 Chế độ Khách (${snap.guest_name})</strong><div class="host-meta">Không cần đăng nhập · Nhập mã là vào</div>`;
+  const gBtn = document.createElement("button");
+  gBtn.type = "button";
+  gBtn.textContent = snap.is_guest ? "Đang dùng" : "Chuyển sang";
+  gBtn.disabled = snap.is_guest;
+  gBtn.onclick = async () => {
+    await api("/api/accounts/switch", { username: null });
+    await loadAccounts();
+    await loadState();
+    await loadDevices();
+  };
+  guestRow.append(gInfo, gBtn);
+  container.appendChild(guestRow);
+
+  for (const a of snap.accounts || []) {
+    const row = document.createElement("div");
+    row.className = "host-item";
+    const info = document.createElement("div");
+    const st = document.createElement("strong");
+    st.textContent = `${a.display_name} (@${a.username})`;
+    const mt = document.createElement("div");
+    mt.className = "host-meta";
+    mt.textContent = `${a.device_count} thiết bị đã lưu · ${a.active ? "Đang hoạt động" : "Đã lưu"}`;
+    info.append(st, mt);
+
+    const acts = document.createElement("div");
+    acts.className = "row";
+    const sw = document.createElement("button");
+    sw.type = "button";
+    sw.className = a.active ? "emerald" : "primary";
+    sw.textContent = a.active ? "Đang bật" : "Chuyển";
+    sw.disabled = a.active;
+    sw.onclick = async () => {
+      await api("/api/accounts/switch", { username: a.username });
+      await loadAccounts();
+      await loadState();
+      await loadDevices();
+    };
+    const out = document.createElement("button");
+    out.type = "button";
+    out.className = "danger";
+    out.textContent = "Thoát";
+    out.onclick = async () => {
+      await api("/api/accounts/logout", { username: a.username });
+      await loadAccounts();
+      await loadState();
+      await loadDevices();
+    };
+    acts.append(sw, out);
+    row.append(info, acts);
+    container.appendChild(row);
+  }
+}
+
+async function loadAccounts() {
+  const snap = await api("/api/accounts");
+  renderAccountsInto($("saved-accounts-list"), snap);
+  renderAccountsInto($("modal-accounts-list"), snap);
+}
+
+$("btn-account").onclick = async () => {
+  await loadAccounts();
+  $("account-modal").hidden = false;
+};
+$("btn-open-auth-modal").onclick = async () => {
+  await loadAccounts();
+  $("account-modal").hidden = false;
+};
+$("btn-close-auth-modal").onclick = () => { $("account-modal").hidden = true; };
+
+$("auth-form").onsubmit = async (e) => {
+  e.preventDefault();
+  $("auth-status").textContent = "Đang đăng nhập…";
+  try {
+    await api("/api/accounts/login", {
+      coord_url: $("host-coord").value.trim(),
+      username: $("auth-username").value.trim(),
+      password: $("auth-password").value,
+    });
+    $("auth-status").textContent = "Đăng nhập & đồng bộ thành công!";
+    $("account-modal").hidden = true;
+    await loadAccounts();
+    await loadState();
+    await loadDevices();
+  } catch (err) {
+    $("auth-status").textContent = err.message;
+  }
+};
+
+$("btn-auth-register").onclick = async () => {
+  $("auth-status").textContent = "Đang tạo tài khoản…";
+  try {
+    await api("/api/accounts/register", {
+      coord_url: $("host-coord").value.trim(),
+      username: $("auth-username").value.trim(),
+      display_name: $("auth-display").value.trim(),
+      password: $("auth-password").value,
+    });
+    $("auth-status").textContent = "Đã tạo tài khoản & đăng nhập!";
+    $("account-modal").hidden = true;
+    await loadAccounts();
+    await loadState();
+    await loadDevices();
+  } catch (err) {
+    $("auth-status").textContent = err.message;
+  }
+};
+
+$("btn-save-guest").onclick = async () => {
+  await api("/api/accounts/guest", { guest_name: $("guest-name-input").value.trim() || "Khách" });
+  $("accounts-status").textContent = "Đã chuyển sang chế độ Khách.";
+  await loadAccounts();
+  await loadState();
+};
+
+// ---------- Saved Devices & Tailscale ----------
+async function loadDevices() {
+  const list = $("saved-devices-list");
+  if (!list) return;
+  try {
+    const res = await api("/api/devices");
+    list.innerHTML = "";
+    const devs = res.devices || [];
+    if (!devs.length) {
+      list.innerHTML = `<p class="muted">Chưa có thiết bị nào. Bấm "+ Lưu máy này" hoặc nhập Peer từ Tailscale.</p>`;
+      return;
+    }
+    for (const d of devs) {
+      const ips = [d.tailscale_ip ? `TS ${d.tailscale_ip}` : null, ...(d.lan_ips || [])].filter(Boolean).join(", ");
+      const meta = `${d.os || "pc"} · ${ips || d.active_code || "Chưa có IP"}`;
+      const item = document.createElement("div");
+      item.className = "host-item";
+      const info = document.createElement("div");
+      const st = document.createElement("strong");
+      st.textContent = d.name;
+      const mt = document.createElement("div");
+      mt.className = "host-meta";
+      mt.textContent = meta;
+      info.append(st, mt);
+
+      const acts = document.createElement("div");
+      acts.className = "row";
+      const connBtn = document.createElement("button");
+      connBtn.type = "button";
+      connBtn.className = "primary";
+      connBtn.textContent = "Kết nối";
+      connBtn.onclick = () => {
+        const target = d.tailscale_ip || (d.lan_ips && d.lan_ips[0]) || d.active_code || "";
+        $("quick-target").value = target;
+        switchTab("connect");
+        $("quick-pin").focus();
+      };
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "danger";
+      delBtn.textContent = "Xóa";
+      delBtn.onclick = async () => {
+        await api("/api/devices/delete", { device_id: d.device_id });
+        await loadDevices();
+      };
+      acts.append(connBtn, delBtn);
+      item.append(info, acts);
+      list.appendChild(item);
+    }
+  } catch (err) {
+    $("devices-status").textContent = err.message;
+  }
+}
+
+$("btn-save-self-device").onclick = async () => {
+  await api("/api/devices/register-self", {});
+  $("devices-status").textContent = "Đã lưu máy hiện tại vào danh sách.";
+  await loadDevices();
+};
+
+$("btn-sync-devices").onclick = async () => {
+  $("devices-status").textContent = "Đang đồng bộ từ Cloud…";
+  try {
+    await api("/api/devices/sync", {});
+    $("devices-status").textContent = "Đã đồng bộ thiết bị & cài đặt từ tài khoản.";
+    await loadDevices();
+  } catch (err) {
+    $("devices-status").textContent = err.message;
+  }
+};
+
+$("add-device-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const ip = $("dev-add-ip").value.trim();
+  const isTs = ip.startsWith("100.");
+  await api("/api/devices/upsert", {
+    device_id: "",
+    name: $("dev-add-name").value.trim(),
+    os: "unknown",
+    lan_ips: !isTs && ip ? [ip] : [],
+    tailscale_ip: isTs ? ip : null,
+    active_code: $("dev-add-code").value.trim() || null,
+    tags: [],
+    note: "",
+    preferred_mode: "remote_control",
+    last_seen_ms: 0,
+    source: "manual",
+  });
+  $("dev-add-name").value = "";
+  $("dev-add-ip").value = "";
+  $("dev-add-code").value = "";
+  await loadDevices();
+};
+
+async function loadTailscale() {
+  const list = $("ts-peers-list");
+  if (!list) return;
+  try {
+    const ts = await api("/api/tailscale/status");
+    const badge = $("ts-badge");
+    badge.textContent = ts.local_connected ? "Đã kết nối" : (ts.has_api_key ? "API Sẵn sàng" : "Chưa bật");
+    badge.classList.toggle("ok", Boolean(ts.local_connected || ts.has_api_key));
+    $("ts-tailnet").value = ts.tailnet || "";
+    $("ts-prefer-route").checked = Boolean(ts.prefer_tailscale_routing);
+    $("ts-self-info").textContent = ts.local_connected
+      ? `Máy này: ${ts.self_ip || "?"} (${ts.self_dns || ts.self_hostname}) · Tailnet: ${ts.tailnet || "mặc định"}`
+      : (ts.api_error ? `Tailscale API: ${ts.api_error}` : "Chưa thấy Tailscale daemon chạy cục bộ — có thể nhập Tailscale API key bên dưới.");
+
+    list.innerHTML = "";
+    if (!ts.peers || !ts.peers.length) {
+      list.innerHTML = `<p class="muted">Không có peer Tailscale nào.</p>`;
+      return;
+    }
+    for (const p of ts.peers) {
+      const ip = (p.ips && p.ips[0]) || "";
+      const st = p.online ? "🟢 Online" : "⚪ Offline";
+      list.appendChild(makeHostCard(`${p.hostname} (${st})`, `${p.os} · ${ip} · ${p.dns_name}`, "Kết nối IP", () => {
+        $("quick-target").value = ip;
+        switchTab("connect");
+        $("quick-pin").focus();
+      }));
+    }
+  } catch (err) {
+    $("ts-status").textContent = err.message;
+  }
+}
+
+$("btn-ts-refresh").onclick = () => void loadTailscale();
+$("btn-ts-import").onclick = async () => {
+  const res = await api("/api/tailscale/import", {});
+  $("ts-status").textContent = `Đã nhập ${res.imported} thiết bị Tailscale vào danh sách đã lưu.`;
+  await loadDevices();
+};
+$("ts-config-form").onsubmit = async (e) => {
+  e.preventDefault();
+  await api("/api/tailscale/config", {
+    tailnet: $("ts-tailnet").value.trim(),
+    api_key: $("ts-apikey").value.trim() || undefined,
+    prefer_tailscale_routing: $("ts-prefer-route").checked,
+  });
+  $("ts-status").textContent = "Đã lưu liên kết Tailscale.";
+  await loadTailscale();
+};
+
+// ---------- Rooms & Meetings ----------
+$("create-room-form").onsubmit = async (e) => {
+  e.preventDefault();
+  $("room-create-status").textContent = "Đang tạo phòng trên Coordinator…";
+  try {
+    const res = await api("/api/rooms/create", {
+      coord_url: $("host-coord").value.trim(),
+      title: $("room-create-title").value.trim() || null,
+      room_mode: $("room-create-mode").value,
+      access_pin: $("room-create-pin").value.trim(),
+      allow_anyone_share: $("room-create-anyone").checked,
+      waiting_room: $("room-create-wait").checked,
+      display_name: $("room-create-name").value.trim() || null,
+    });
+    if (res.roomUrl) window.location.href = res.roomUrl;
+  } catch (err) {
+    $("room-create-status").textContent = err.message;
+  }
+};
+
+$("join-room-form").onsubmit = async (e) => {
+  e.preventDefault();
+  $("room-join-status").textContent = "Đang vào phòng…";
+  try {
+    const res = await api("/api/rooms/join", {
+      coord_url: $("code-coord").value.trim(),
+      room_code: $("room-join-code").value.trim(),
+      pin: $("room-join-pin").value.trim(),
+      display_name: $("room-join-name").value.trim() || null,
+    });
+    if (res.roomUrl) window.location.href = res.roomUrl;
+  } catch (err) {
+    $("room-join-status").textContent = err.message;
+  }
+};
+
+// ---------- Auto-Settings ----------
+async function loadAutoRecommend() {
+  try {
+    const preset = $("auto-preset")?.value || "auto";
+    const rec = await api(`/api/auto-settings/recommend?preset=${encodeURIComponent(preset)}`);
+    if ($("auto-preview")) {
+      $("auto-preview").textContent = `${rec.width}×${rec.height} @ ${rec.fps} FPS · ${rec.bitrate_kbps} kbps · ${rec.codec.toUpperCase()} (${rec.network_class}) — ${rec.reason}`;
+    }
+    return rec;
+  } catch {
+    return null;
+  }
+}
+
+async function applyAutoSettings(presetOverride = null) {
+  const res = await api("/api/auto-settings/apply", {
+    preset: presetOverride || $("auto-preset")?.value || "auto",
+  });
+  const r = res.recommendation;
+  if ($("play-res")) $("play-res").value = `${r.width}x${r.height}`;
+  if ($("play-fps")) $("play-fps").value = String(r.fps);
+  if ($("play-codec")) $("play-codec").value = r.codec;
+  if ($("play-bitrate")) $("play-bitrate").value = String(r.bitrate_kbps);
+  policyHydrated = false;
+  await loadState();
+  await loadAutoRecommend();
+  if ($("auto-status")) $("auto-status").textContent = `Đã áp dụng hồ sơ ${r.preset}: ${r.reason}`;
+  return r;
+}
+
+if ($("auto-preset")) $("auto-preset").onchange = () => void loadAutoRecommend();
+if ($("btn-apply-auto")) $("btn-apply-auto").onclick = () => void applyAutoSettings();
+if ($("btn-dash-autotune")) {
+  $("btn-dash-autotune").onclick = async () => {
+    const r = await applyAutoSettings("auto");
+    $("play-status").textContent = `Auto-Tune: ${r.width}×${r.height} @ ${r.fps} FPS · ${r.bitrate_kbps} kbps (${r.network_class}).`;
+  };
+}
+
+// ---------- Existing Actions + Smart Join ----------
 $("btn-discover").onclick = async () => {
   $("quick-join-status").textContent = "Đang quét mạng LAN (mDNS)…";
   try {
@@ -363,7 +762,6 @@ $("quick-join-form").onsubmit = async (e) => {
   const pin = $("quick-pin").value.trim();
   const status = $("quick-join-status");
 
-  // Parse code from invite URL or raw 9 digits
   let target = raw;
   try {
     if (raw.startsWith("http://") || raw.startsWith("https://")) {
@@ -373,19 +771,19 @@ $("quick-join-form").onsubmit = async (e) => {
   } catch {}
 
   const digits = target.replace(/\s+/g, "");
-  status.textContent = "Đang dò lộ trình & kết nối…";
+  status.textContent = "Đang dò loại phòng & kết nối…";
   try {
     if (/^\d{9}$/.test(digits)) {
-      if (!/^\d{4,6}$/.test(pin)) {
-        status.textContent = "Hãy nhập PIN đi kèm mã phòng 9 số.";
-        $("quick-pin").focus();
-        return;
-      }
-      const res = await api("/api/connect-code", {
+      const res = await api("/api/smart-join", {
         coord_url: $("code-coord").value.trim(),
         device_code: digits,
         pin,
       });
+      if (res.mode === "room" && res.roomUrl) {
+        status.textContent = `Đang vào phòng "${res.title}"…`;
+        window.location.href = res.roomUrl;
+        return;
+      }
       if (res.mode === "wan" && res.watchUrl) {
         const label = res.transport === "p2p-udp" ? "P2P Direct (UDP)" : "Cloudflare Relay (WSS)";
         status.textContent = `Đã nối ${res.hostname} qua ${label} (${res.rttMs} ms). Đang mở màn hình…`;
@@ -395,7 +793,7 @@ $("quick-join-form").onsubmit = async (e) => {
       status.textContent = `Đã ghép ${res.hostname} qua ${res.address} (${res.route}, ${res.rttMs} ms).`;
     } else {
       if (!/^\d{4}$/.test(pin)) {
-        status.textContent = "Hãy nhập PIN 4 số của máy đích để ghép đôi LAN/VPN.";
+        status.textContent = "Hãy nhập PIN 4 số của máy đích để ghép đôi LAN/Tailscale.";
         $("quick-pin").focus();
         return;
       }
@@ -404,7 +802,7 @@ $("quick-join-form").onsubmit = async (e) => {
     }
     await loadState();
     await loadApps();
-    document.querySelector('.nav-tab[data-tab="dashboard"]').click();
+    switchTab("dashboard");
   } catch (err) {
     status.textContent = err.message;
   }
@@ -461,12 +859,31 @@ $("btn-stop").onclick = async () => {
 };
 
 $("btn-host-start").onclick = async () => {
+  if (selectedShareMode === "meeting") {
+    $("host-status").textContent = "Đang tạo Phòng họp & mở màn hình trình chiếu…";
+    try {
+      const res = await api("/api/rooms/create", {
+        coord_url: $("host-coord").value.trim(),
+        room_mode: "meeting",
+        allow_anyone_share: true,
+      });
+      if (res.roomUrl) window.location.href = res.roomUrl;
+      return;
+    } catch (err) {
+      $("host-status").textContent = err.message;
+      return;
+    }
+  }
   $("host-status").textContent = "Đang khởi động Host & mở port P2P…";
   try {
-    const res = await api("/api/host/quick-share", { synthetic: false });
+    const res = await api("/api/host/quick-share", {
+      synthetic: false,
+      room_mode: selectedShareMode,
+    });
     await loadState();
     if (res.coordRegistered && res.deviceCode) {
-      $("host-status").textContent = `Sẵn sàng chia sẻ · Mã P2P: ${formatCode(res.deviceCode)} · Link mời đã sẵn sàng.`;
+      const modeText = selectedShareMode === "present" ? "Trình chiếu (Chỉ xem)" : "Điều khiển từ xa";
+      $("host-status").textContent = `[${modeText}] Sẵn sàng · Mã P2P: ${formatCode(res.deviceCode)}.`;
     } else {
       $("host-status").textContent = "Máy phát đã bật (LAN/Web sẵn sàng; Coordinator P2P hiện chưa bật).";
     }
@@ -540,6 +957,23 @@ if ($("btn-check-update")) {
   };
 }
 
+if ($("btn-install-update")) {
+  $("btn-install-update").onclick = async () => {
+    $("update-status").textContent = "Đang tải gói cài đặt & xác minh chữ ký Ed25519 + SHA-256…";
+    try {
+      const res = await api("/api/update/install", {
+        manifest_url: ($("update-manifest-url")?.value || "").trim() || null,
+        launch_installer: true,
+      });
+      $("update-status").textContent = res.launched
+        ? `Đã xác minh & mở bộ cài v${res.version} (${(res.bytes / 1048576).toFixed(1)} MB).`
+        : `Đã tải & xác minh Ed25519 v${res.version} tại: ${res.savedPath}`;
+    } catch (err) {
+      $("update-status").textContent = err.message;
+    }
+  };
+}
+
 $("code-form").onsubmit = async (e) => {
   e.preventDefault();
   $("code-status").textContent = "Đang dò lộ trình & ghép đôi…";
@@ -587,11 +1021,11 @@ syncSecurityBadge();
 document.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
-    document.querySelector('.nav-tab[data-tab="connect"]').click();
+    switchTab("connect");
     $("quick-target")?.focus();
   }
 });
 void loadState().then(() => loadApps());
 setInterval(() => {
   if (!document.hidden) void loadState().catch(() => {});
-}, 1000);
+}, 1200);

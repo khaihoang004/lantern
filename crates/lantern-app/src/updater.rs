@@ -47,6 +47,16 @@ pub struct UpdateCheckResult {
     pub asset: Option<ReleasePlatformAsset>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInstallResult {
+    pub version: String,
+    pub saved_path: String,
+    pub sha256: String,
+    pub launched: bool,
+    pub bytes: usize,
+}
+
 /// Canonical target key used inside `latest.json` (`<os>-<arch>`).
 pub fn current_platform_key() -> &'static str {
     let os = if cfg!(target_os = "windows") {
@@ -247,12 +257,20 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, Option<String>, Vec<u8>), Str
     Ok((status, location, body))
 }
 
-fn build_http_request(method: &str, parsed: &ParsedUrl, body: Option<&[u8]>) -> Vec<u8> {
+fn build_http_request(
+    method: &str,
+    parsed: &ParsedUrl,
+    extra_headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> Vec<u8> {
     let payload = body.unwrap_or(&[]);
     let mut head = format!(
-        "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: LanternStream/0.2\r\nAccept: application/json\r\nConnection: close\r\n",
+        "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: LanternStream/0.4\r\nAccept: */*\r\nConnection: close\r\n",
         parsed.path, parsed.host_header
     );
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
     if body.is_some() {
         head.push_str(&format!(
             "Content-Type: application/json\r\nContent-Length: {}\r\n",
@@ -272,10 +290,21 @@ pub async fn http_fetch_raw(
     body: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), String> {
+    http_fetch_with_headers(method, url, &[], body, timeout).await
+}
+
+/// Fetch HTTP or HTTPS endpoints with custom headers and up to 4 redirects.
+pub async fn http_fetch_with_headers(
+    method: &str,
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>), String> {
     let mut current_url = url.trim().to_string();
     for _hop in 0..5 {
         let parsed = parse_url(&current_url)?;
-        let req_bytes = build_http_request(method, &parsed, body);
+        let req_bytes = build_http_request(method, &parsed, extra_headers, body);
         let connect_target = format!("{}:{}", parsed.host, parsed.port);
 
         let raw = if parsed.is_https {
@@ -385,6 +414,78 @@ pub async fn check_for_updates(
         notes: manifest.notes,
         pub_date: manifest.pub_date,
         asset,
+    })
+}
+
+/// Download the platform update asset, verify BOTH Ed25519 manifest signature and SHA-256 digest,
+/// save it under `lantern_state_dir()/updates/`, and optionally launch the Windows `.exe` installer.
+pub async fn download_and_verify_update(
+    manifest_url: &str,
+    pubkey_hex: &str,
+    launch_installer: bool,
+) -> Result<UpdateInstallResult, String> {
+    let check = check_for_updates(manifest_url, pubkey_hex).await?;
+    let asset = check
+        .asset
+        .ok_or_else(|| format!("Không có gói cập nhật cho nền tảng {}", check.platform))?;
+    if !check.signature_verified {
+        return Err("Chữ ký Ed25519 của bản cập nhật không hợp lệ — đã từ chối tải".to_string());
+    }
+    let (status, bytes) =
+        http_fetch_with_headers("GET", &asset.url, &[], None, Duration::from_secs(120)).await?;
+    if !(200..300).contains(&status) {
+        return Err(format!("Tải gói cập nhật thất bại (HTTP {status})"));
+    }
+    let actual_sha = hex::encode(openssl::sha::sha256(&bytes));
+    if !asset.sha256.trim().is_empty() && !actual_sha.eq_ignore_ascii_case(asset.sha256.trim()) {
+        return Err(format!(
+            "SHA-256 gói cập nhật không khớp (expected {}, got {actual_sha})",
+            asset.sha256
+        ));
+    }
+
+    let raw_name = asset
+        .url
+        .split('?')
+        .next()
+        .unwrap_or(&asset.url)
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("lantern-update.bin");
+    let safe_name: String = raw_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
+        .collect();
+    let updates_dir = lantern_protocol::identity::lantern_state_dir().join("updates");
+    std::fs::create_dir_all(&updates_dir)
+        .map_err(|e| format!("Không tạo được thư mục updates: {e}"))?;
+    let saved_path = updates_dir.join(safe_name);
+    std::fs::write(&saved_path, &bytes)
+        .map_err(|e| format!("Không lưu được file cập nhật: {e}"))?;
+
+    #[allow(unused_mut)]
+    let mut launched = false;
+    if launch_installer {
+        #[cfg(target_os = "windows")]
+        if saved_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false)
+        {
+            if std::process::Command::new(&saved_path).spawn().is_ok() {
+                launched = true;
+            }
+        }
+    }
+
+    Ok(UpdateInstallResult {
+        version: check.latest_version,
+        saved_path: saved_path.to_string_lossy().to_string(),
+        sha256: actual_sha,
+        launched,
+        bytes: bytes.len(),
     })
 }
 

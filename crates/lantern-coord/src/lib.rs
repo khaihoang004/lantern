@@ -1,3 +1,5 @@
+pub mod rooms_accounts;
+
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -51,11 +53,14 @@ pub struct RelayChannelGrant {
 pub type RelayGrantBook = Arc<RwLock<HashMap<[u8; 16], RelayChannelGrant>>>;
 
 #[derive(Default)]
-struct CoordState {
-    hosts: HashMap<String, HostTicket>,
-    failures: HashMap<(String, IpAddr), FailState>,
-    punch_boxes: HashMap<String, Vec<PunchOffer>>,
-    relay_grants: Option<RelayGrantBook>,
+pub(crate) struct CoordState {
+    pub(crate) hosts: HashMap<String, HostTicket>,
+    pub(crate) failures: HashMap<(String, IpAddr), FailState>,
+    pub(crate) auth_failures: HashMap<String, FailState>,
+    pub(crate) accounts: HashMap<String, rooms_accounts::AccountRecord>,
+    pub(crate) rooms: HashMap<String, rooms_accounts::RoomRecord>,
+    pub(crate) punch_boxes: HashMap<String, Vec<PunchOffer>>,
+    pub(crate) relay_grants: Option<RelayGrantBook>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,10 +199,21 @@ fn build_coord_router_inner(relay_grants: Option<RelayGrantBook>) -> Router {
 
     Router::new()
         .route("/health", get(|| async { "ok" }))
+        .route("/healthz", get(|| async { Json(serde_json::json!({ "ok": true, "service": "lantern-coord" })) }))
         .route("/v1/register", post(register))
         .route("/v1/resolve", post(resolve))
         .route("/v1/punch", post(post_punch))
         .route("/v1/punch/{code}", get(get_punch))
+        .route("/v1/auth/register", post(rooms_accounts::auth_register))
+        .route("/v1/auth/login", post(rooms_accounts::auth_login))
+        .route("/v1/account/me", get(rooms_accounts::account_me))
+        .route("/v1/account/devices/upsert", post(rooms_accounts::account_devices_upsert))
+        .route("/v1/account/devices/delete", post(rooms_accounts::account_devices_delete))
+        .route("/v1/account/settings", post(rooms_accounts::account_settings_post))
+        .route("/v1/rooms/create", post(rooms_accounts::room_create))
+        .route("/v1/rooms/{code}", get(rooms_accounts::room_inspect))
+        .route("/v1/rooms/{code}/settings", post(rooms_accounts::room_settings))
+        .route("/v1/rooms/{code}/ws", get(rooms_accounts::room_ws_upgrade))
         .with_state(state)
 }
 
