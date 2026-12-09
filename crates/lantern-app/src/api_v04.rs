@@ -9,9 +9,20 @@ use serde::Deserialize;
 
 use crate::accounts::{self, AccountVault, SavedDevice};
 use crate::auto_settings::{self, AutoSettingsConfig};
+use crate::consent::{self, ExternalConsent};
 use crate::rooms::{self, CreateRoomReq, JoinRoomReq};
 use crate::tailscale::{self, TailscaleConfig};
 use crate::{post_connect_code, unix_ms_now, updater, AppState, ConnectCodeReq};
+
+fn consent_err(key: &str, msg: &str) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({
+            "error": msg,
+            "consentRequired": key,
+        })),
+    )
+}
 
 fn json_err(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<serde_json::Value>) {
     (status, Json(serde_json::json!({ "error": msg.into() })))
@@ -303,16 +314,26 @@ pub async fn get_devices(State(state): State<AppState>) -> Json<serde_json::Valu
 pub async fn post_devices_register_self(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let consent = state.consent.lock().unwrap().clone();
     let ifaces = list_ranked_interfaces();
     let lan_ips: Vec<String> = ifaces
         .iter()
         .filter(|i| i.kind == InterfaceKind::PhysicalLan)
         .map(|i| i.ip.to_string())
         .collect();
-    let ts_ip = ifaces
-        .iter()
-        .find(|i| i.vpn_provider.as_deref() == Some("Tailscale"))
-        .map(|i| i.ip.to_string());
+    let ts_ip = if consent.tailscale_local {
+        ifaces
+            .iter()
+            .find(|i| {
+                i.vpn_provider
+                    .as_deref()
+                    .map(|p| p.eq_ignore_ascii_case("tailscale"))
+                    .unwrap_or(false)
+            })
+            .map(|i| i.ip.to_string())
+    } else {
+        None
+    };
     let hostname = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "Lantern-Device".to_string());
@@ -419,11 +440,125 @@ pub async fn post_devices_sync(
     Ok(get_devices(State(state)).await)
 }
 
-// ---------- Tailscale Account & Peer Integration ----------
+// ---------- External Consent Management ----------
+
+pub async fn get_consent(State(state): State<AppState>) -> Json<ExternalConsent> {
+    Json(state.consent.lock().unwrap().clone())
+}
+
+pub async fn post_consent(
+    State(state): State<AppState>,
+    Json(req): Json<ExternalConsent>,
+) -> Json<ExternalConsent> {
+    req.save();
+    *state.consent.lock().unwrap() = req.clone();
+    if !req.tailscale_local && !req.tailscale_api {
+        let mut ts = state.tailscale.lock().unwrap();
+        ts.api_key.clear();
+        ts.prefer_tailscale_routing = false;
+        ts.auto_sync_peers = false;
+        ts.save();
+    }
+    Json(req)
+}
+
+// ---------- Tailscale Account & Peer Integration (Strict Opt-In) ----------
 
 pub async fn get_tailscale_status(State(state): State<AppState>) -> Json<tailscale::TailscaleSummary> {
     let cfg = state.tailscale.lock().unwrap().clone();
-    Json(tailscale::merged_tailscale_summary(&cfg).await)
+    let consent = state.consent.lock().unwrap().clone();
+    Json(tailscale::merged_tailscale_summary(&cfg, &consent).await)
+}
+
+#[derive(Deserialize)]
+pub struct TailscaleLinkReq {
+    pub confirm_consent: bool,
+    /// "local" | "api" | "both"
+    pub mode: String,
+    pub tailnet: Option<String>,
+    pub api_key: Option<String>,
+    pub prefer_tailscale_routing: Option<bool>,
+}
+
+pub async fn post_tailscale_link(
+    State(state): State<AppState>,
+    Json(req): Json<TailscaleLinkReq>,
+) -> Result<Json<tailscale::TailscaleSummary>, (StatusCode, Json<serde_json::Value>)> {
+    if !req.confirm_consent {
+        return Err(consent_err(
+            "tailscale_local",
+            "Cần bấm đồng ý cấp quyền trước khi liên kết và đọc tài khoản Tailscale.",
+        ));
+    }
+    let mode = req.mode.trim().to_ascii_lowercase();
+    let want_local = matches!(mode.as_str(), "local" | "both");
+    let want_api = matches!(mode.as_str(), "api" | "both");
+    if !want_local && !want_api {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "mode phải là local, api hoặc both",
+        ));
+    }
+    if want_api
+        && req
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+    {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "Cần nhập Tailscale API key khi liên kết qua API",
+        ));
+    }
+
+    let consent = {
+        let mut c = state.consent.lock().unwrap();
+        if want_local {
+            c.tailscale_local = true;
+        }
+        if want_api {
+            c.tailscale_api = true;
+        }
+        c.save();
+        c.clone()
+    };
+    let cfg = {
+        let mut g = state.tailscale.lock().unwrap();
+        if let Some(tn) = req.tailnet {
+            g.tailnet = tn.trim().to_string();
+        }
+        if let Some(k) = req.api_key {
+            g.api_key = k.trim().to_string();
+        }
+        g.prefer_tailscale_routing = req.prefer_tailscale_routing.unwrap_or(true);
+        g.auto_sync_peers = true;
+        g.save();
+        g.clone()
+    };
+
+    Ok(Json(tailscale::merged_tailscale_summary(&cfg, &consent).await))
+}
+
+pub async fn post_tailscale_unlink(State(state): State<AppState>) -> Json<tailscale::TailscaleSummary> {
+    let consent = {
+        let mut c = state.consent.lock().unwrap();
+        c.tailscale_local = false;
+        c.tailscale_api = false;
+        c.save();
+        c.clone()
+    };
+    let cfg = {
+        let mut g = state.tailscale.lock().unwrap();
+        g.api_key.clear();
+        g.tailnet.clear();
+        g.prefer_tailscale_routing = false;
+        g.auto_sync_peers = false;
+        g.save();
+        g.clone()
+    };
+    Json(tailscale::merged_tailscale_summary(&cfg, &consent).await)
 }
 
 #[derive(Deserialize)]
@@ -437,13 +572,26 @@ pub struct TailscaleConfigReq {
 pub async fn post_tailscale_config(
     State(state): State<AppState>,
     Json(req): Json<TailscaleConfigReq>,
-) -> Json<tailscale::TailscaleSummary> {
+) -> Result<Json<tailscale::TailscaleSummary>, (StatusCode, Json<serde_json::Value>)> {
+    let consent = state.consent.lock().unwrap().clone();
+    if !consent.tailscale_local && !consent.tailscale_api {
+        return Err(consent_err(
+            "tailscale_local",
+            "Chưa liên kết / cấp quyền Tailscale. Hãy dùng nút Liên kết Tailscale trước.",
+        ));
+    }
     let cfg = {
         let mut g = state.tailscale.lock().unwrap();
         if let Some(tn) = req.tailnet {
             g.tailnet = tn.trim().to_string();
         }
         if let Some(k) = req.api_key {
+            if !consent.tailscale_api {
+                return Err(consent_err(
+                    "tailscale_api",
+                    "Chưa cấp quyền gọi api.tailscale.com.",
+                ));
+            }
             g.api_key = k.trim().to_string();
         }
         if let Some(p) = req.prefer_tailscale_routing {
@@ -455,14 +603,21 @@ pub async fn post_tailscale_config(
         g.save();
         g.clone()
     };
-    Json(tailscale::merged_tailscale_summary(&cfg).await)
+    Ok(Json(tailscale::merged_tailscale_summary(&cfg, &consent).await))
 }
 
 pub async fn post_tailscale_import(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let consent = state.consent.lock().unwrap().clone();
+    if !consent.tailscale_local && !consent.tailscale_api {
+        return Err(consent_err(
+            "tailscale_local",
+            "Chưa liên kết / cấp quyền Tailscale trước khi nhập danh sách thiết bị.",
+        ));
+    }
     let cfg = state.tailscale.lock().unwrap().clone();
-    let summary = tailscale::merged_tailscale_summary(&cfg).await;
+    let summary = tailscale::merged_tailscale_summary(&cfg, &consent).await;
     let mut imported = 0usize;
     let now = unix_ms_now();
     let active_acct = {
@@ -528,11 +683,22 @@ pub async fn get_auto_settings_recommend(
     State(state): State<AppState>,
     Query(q): Query<RecommendQuery>,
 ) -> Json<auto_settings::AutoRecommendation> {
+    let consent = state.consent.lock().unwrap().clone();
     let cfg = state.auto_settings.lock().unwrap().clone();
-    let ifaces = list_ranked_interfaces();
-    let ts_connected = ifaces
-        .iter()
-        .any(|i| i.vpn_provider.as_deref() == Some("Tailscale"));
+    let ifaces: Vec<_> = list_ranked_interfaces()
+        .into_iter()
+        .filter(|i| {
+            i.kind != InterfaceKind::OverlayVpn
+                || consent.allows_vpn_provider(i.vpn_provider.as_deref())
+        })
+        .collect();
+    let ts_connected = consent.tailscale_local
+        && ifaces.iter().any(|i| {
+            i.vpn_provider
+                .as_deref()
+                .map(|p| p.eq_ignore_ascii_case("tailscale"))
+                .unwrap_or(false)
+        });
     let preset = q.preset.as_deref().unwrap_or(&cfg.preset);
     let transport = q.transport.as_deref().unwrap_or("auto");
     Json(auto_settings::recommend_settings(preset, &ifaces, ts_connected, transport))
@@ -548,10 +714,21 @@ pub async fn post_auto_settings_apply(
     State(state): State<AppState>,
     Json(req): Json<ApplyAutoReq>,
 ) -> Json<serde_json::Value> {
-    let ifaces = list_ranked_interfaces();
-    let ts_connected = ifaces
-        .iter()
-        .any(|i| i.vpn_provider.as_deref() == Some("Tailscale"));
+    let consent = state.consent.lock().unwrap().clone();
+    let ifaces: Vec<_> = list_ranked_interfaces()
+        .into_iter()
+        .filter(|i| {
+            i.kind != InterfaceKind::OverlayVpn
+                || consent.allows_vpn_provider(i.vpn_provider.as_deref())
+        })
+        .collect();
+    let ts_connected = consent.tailscale_local
+        && ifaces.iter().any(|i| {
+            i.vpn_provider
+                .as_deref()
+                .map(|p| p.eq_ignore_ascii_case("tailscale"))
+                .unwrap_or(false)
+        });
     let preset = {
         let mut cfg = state.auto_settings.lock().unwrap();
         if let Some(p) = req.preset {
@@ -588,6 +765,7 @@ pub struct UpdateInstallReq {
     pub manifest_url: Option<String>,
     pub pubkey_hex: Option<String>,
     pub launch_installer: Option<bool>,
+    pub confirm_consent: Option<bool>,
 }
 
 pub async fn post_update_install(
@@ -602,6 +780,19 @@ pub async fn post_update_install(
         .manifest_url
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(default_url);
+    if !consent::is_loopback_url(&manifest_url) {
+        let mut c = state.consent.lock().unwrap();
+        if req.confirm_consent == Some(true) {
+            c.github_updates = true;
+            c.save();
+        }
+        if !c.github_updates {
+            return Err(consent_err(
+                "github_updates",
+                "Cần xác nhận cho phép kết nối GitHub Releases (github.com) trước khi tải cập nhật.",
+            ));
+        }
+    }
     let pubkey_hex = req
         .pubkey_hex
         .filter(|s| !s.trim().is_empty())

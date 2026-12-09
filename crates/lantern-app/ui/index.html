@@ -216,29 +216,40 @@
 
         <section class="card">
           <div class="card-head">
-            <h2>Liên kết Tailscale Mesh</h2>
-            <span id="ts-badge" class="badge">Đang kiểm tra</span>
-          </div>
-          <p id="ts-self-info" class="muted" style="margin-bottom:8px">Đang dò Tailscale daemon trên máy...</p>
-
-          <div class="row" style="margin-bottom:10px">
-            <button id="btn-ts-refresh" type="button">Quét Tailnet</button>
-            <button id="btn-ts-import" type="button" class="emerald">Nhập toàn bộ Peer vào Thiết bị</button>
+            <h2>Liên kết Tailscale Mesh (Opt-In)</h2>
+            <span id="ts-badge" class="badge">Chưa liên kết</span>
           </div>
 
-          <div id="ts-peers-list" class="list"></div>
+          <div id="ts-unlinked-box" class="code-spotlight" style="gap:10px">
+            <strong style="font-size:13px">🔒 Chưa cấp quyền đọc Tailscale</strong>
+            <p class="muted" style="margin:0">Lantern Stream KHÔNG tự ý chạy lệnh hay đọc tài khoản/IP Tailscale của bạn. Bạn cần tự chọn liên kết nếu muốn dùng đường truyền riêng qua Tailnet.</p>
+            <div class="row">
+              <button id="btn-ts-link-local" type="button" class="emerald" style="flex:1">🔗 Liên kết Tailscale trên máy này</button>
+              <button id="btn-ts-show-api" type="button">🔑 Dùng API Key</button>
+            </div>
+          </div>
 
-          <div class="divider" style="margin:12px 0"></div>
-          <form id="ts-config-form" class="stack">
-            <h3 style="margin:0;font-size:13px;color:var(--muted)">Liên kết Tailscale API (tùy chọn lấy máy ngoài mạng cục bộ)</h3>
+          <div id="ts-linked-box" hidden>
+            <p id="ts-self-info" class="muted" style="margin-bottom:8px"></p>
+            <div class="row" style="margin-bottom:10px">
+              <button id="btn-ts-refresh" type="button">Quét Tailnet</button>
+              <button id="btn-ts-import" type="button" class="emerald">Nhập Peer vào Thiết bị</button>
+              <button id="btn-ts-unlink" type="button" class="danger">🔌 Ngắt liên kết</button>
+            </div>
+            <div id="ts-peers-list" class="list"></div>
+          </div>
+
+          <form id="ts-config-form" class="stack" hidden style="margin-top:12px">
+            <div class="divider"></div>
+            <h3 style="margin:0;font-size:13px;color:var(--muted)">Liên kết qua Tailscale Cloud API (https://api.tailscale.com)</h3>
             <div class="row">
               <input id="ts-tailnet" type="text" placeholder="Tailnet (vd: user@gmail.com hoặc -)">
               <input id="ts-apikey" type="password" placeholder="tskey-api-...">
             </div>
             <label class="check"><input id="ts-prefer-route" type="checkbox" checked> Tự ưu tiên tuyến Tailscale khi 2 máy chung Tailnet</label>
-            <button type="submit">Lưu liên kết Tailscale</button>
-            <p id="ts-status" class="muted"></p>
+            <button type="submit" class="primary">Xác nhận liên kết &amp; Lưu API</button>
           </form>
+          <p id="ts-status" class="muted"></p>
         </section>
       </div>
     </section>
@@ -446,8 +457,39 @@
 
         <section class="card full">
           <div class="card-head">
+            <h2>Quyền kết nối bên ngoài (External Consent — Mặc định TẮT)</h2>
+          </div>
+          <div class="bento-grid" style="margin-top:0">
+            <div class="stack">
+              <label class="check" style="padding-top:0">
+                <input id="consent-ts-local" type="checkbox"> Cho phép đọc Tailscale trên máy (`tailscale status --json` &amp; IP Tailnet)
+              </label>
+              <label class="check" style="padding-top:0">
+                <input id="consent-ts-api" type="checkbox"> Cho phép gọi Tailscale Cloud API (`api.tailscale.com`)
+              </label>
+              <label class="check" style="padding-top:0">
+                <input id="consent-public-stun" type="checkbox"> Cho phép hỏi máy chủ STUN công cộng (`stun.l.google.com`, `stun.cloudflare.com`) để đục lỗ UDP
+              </label>
+            </div>
+            <div class="stack">
+              <label class="check" style="padding-top:0">
+                <input id="consent-router-portmap" type="checkbox"> Cho phép gửi lệnh mở port Router (`UPnP IGD` / `NAT-PMP`)
+              </label>
+              <label class="check" style="padding-top:0">
+                <input id="consent-other-vpn" type="checkbox"> Cho phép hiển thị/gửi IP VPN khác (`ZeroTier`, `WireGuard`)
+              </label>
+              <label class="check" style="padding-top:0">
+                <input id="consent-github-updates" type="checkbox"> Cho phép kết nối `github.com` để kiểm tra &amp; tải cập nhật
+              </label>
+            </div>
+          </div>
+          <p id="consent-status" class="muted">Mọi kết nối ngoài hạ tầng Lantern đều phải có xác nhận của bạn trước khi chạy.</p>
+        </section>
+
+        <section class="card full">
+          <div class="card-head">
             <h2>Phiên bản &amp; Tự động cập nhật (GitHub Releases Ed25519)</h2>
-            <span id="app-ver-badge" class="badge">v0.4.0</span>
+            <span id="app-ver-badge" class="badge">v0.4.1</span>
           </div>
           <div class="row">
             <input id="update-manifest-url" type="text" placeholder="https://github.com/khaihoang004/latern/releases/latest/download/latest.json">
@@ -458,6 +500,21 @@
         </section>
       </div>
     </section>
+  </div>
+
+  <!-- External Service Consent Modal -->
+  <div id="consent-modal" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <div class="card-head">
+        <h2 id="consent-title">Xác nhận kết nối bên ngoài</h2>
+      </div>
+      <div class="net-chip" id="consent-target"></div>
+      <p id="consent-detail" class="muted" style="margin:0;line-height:1.5;color:var(--text)"></p>
+      <div class="row" style="justify-content:flex-end;margin-top:6px">
+        <button id="btn-consent-deny" type="button">Không đồng ý</button>
+        <button id="btn-consent-allow" type="button" class="emerald">Đồng ý cấp quyền</button>
+      </div>
+    </div>
   </div>
 
   <!-- Account Switcher / Auth Modal -->

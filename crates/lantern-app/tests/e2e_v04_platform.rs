@@ -440,5 +440,84 @@ async fn v04_guest_meeting_room_accounts_tailscale_and_verified_updater_e2e() {
     let saved = upd_res["savedPath"].as_str().unwrap();
     assert!(std::path::Path::new(saved).is_file());
 
+    // ---------- Scenario D: Strict External Consent Enforcement ----------
+    let (st_c0, c0) = http_req_json(app_b_addr, "GET", "/api/consent", None).await;
+    assert_eq!(st_c0, 200);
+    assert_eq!(c0["tailscale_local"], false);
+    assert_eq!(c0["tailscale_api"], false);
+    assert_eq!(c0["public_stun"], false);
+    assert_eq!(c0["router_portmap"], false);
+    assert_eq!(c0["other_vpn_overlays"], false);
+    assert_eq!(c0["github_updates"], false);
+
+    // Unlinked Tailscale MUST return linked: false and block import with 403
+    let (st_ts0, ts0) = http_req_json(app_b_addr, "GET", "/api/tailscale/status", None).await;
+    assert_eq!(st_ts0, 200);
+    assert_eq!(ts0["linked"], false);
+    assert_eq!(ts0["peers"].as_array().unwrap().len(), 0);
+
+    let (st_imp, _) = http_req_json(app_b_addr, "POST", "/api/tailscale/import", Some(serde_json::json!({}))).await;
+    assert_eq!(st_imp, 403, "import without Tailscale consent must be rejected");
+
+    let (st_lnk0, _) = http_req_json(
+        app_b_addr,
+        "POST",
+        "/api/tailscale/link",
+        Some(serde_json::json!({ "confirm_consent": false, "mode": "local" })),
+    )
+    .await;
+    assert_eq!(st_lnk0, 403, "link with confirm_consent=false must be rejected");
+
+    // External GitHub updates URL without github_updates consent MUST return 403
+    let (st_gh, gh_err) = http_req_json(
+        app_b_addr,
+        "POST",
+        "/api/update/check",
+        Some(serde_json::json!({
+            "manifest_url": "https://github.com/khaihoang004/latern/releases/latest/download/latest.json"
+        })),
+    )
+    .await;
+    assert_eq!(st_gh, 403);
+    assert_eq!(gh_err["consentRequired"], "github_updates");
+
+    // Grant local Tailscale consent explicitly -> verify consent + unlink clears it cleanly
+    let (st_lnk1, lnk1) = http_req_json(
+        app_b_addr,
+        "POST",
+        "/api/tailscale/link",
+        Some(serde_json::json!({ "confirm_consent": true, "mode": "local" })),
+    )
+    .await;
+    assert_eq!(st_lnk1, 200);
+    assert_eq!(lnk1["linked"], true);
+    assert_eq!(lnk1["local_consented"], true);
+
+    let (_, c1) = http_req_json(app_b_addr, "GET", "/api/consent", None).await;
+    assert_eq!(c1["tailscale_local"], true);
+
+    let (st_un, un) = http_req_json(app_b_addr, "POST", "/api/tailscale/unlink", Some(serde_json::json!({}))).await;
+    assert_eq!(st_un, 200);
+    assert_eq!(un["linked"], false);
+
+    let (st_c2, c2) = http_req_json(
+        app_b_addr,
+        "POST",
+        "/api/consent",
+        Some(serde_json::json!({
+            "tailscale_local": false,
+            "tailscale_api": false,
+            "public_stun": true,
+            "router_portmap": true,
+            "other_vpn_overlays": false,
+            "github_updates": false
+        })),
+    )
+    .await;
+    assert_eq!(st_c2, 200);
+    assert_eq!(c2["public_stun"], true);
+    assert_eq!(c2["router_portmap"], true);
+    assert_eq!(c2["tailscale_local"], false);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

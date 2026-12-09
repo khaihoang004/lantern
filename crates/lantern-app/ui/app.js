@@ -4,6 +4,25 @@ let pairedHosts = [];
 let discoveredHosts = [];
 let lastState = null;
 let selectedShareMode = "remote_control";
+let consentHydrated = false;
+
+function askConsent({ title, target, detail }) {
+  return new Promise((resolve) => {
+    const modal = $("consent-modal");
+    $("consent-title").textContent = title || "Xác nhận kết nối bên ngoài";
+    $("consent-target").textContent = target || "";
+    $("consent-detail").textContent = detail || "";
+    modal.hidden = false;
+    const cleanup = (ok) => {
+      modal.hidden = true;
+      $("btn-consent-allow").onclick = null;
+      $("btn-consent-deny").onclick = null;
+      resolve(ok);
+    };
+    $("btn-consent-allow").onclick = () => cleanup(true);
+    $("btn-consent-deny").onclick = () => cleanup(false);
+  });
+}
 
 async function api(path, body = null) {
   const res = await fetch(path, body !== null ? {
@@ -310,6 +329,10 @@ async function loadState() {
       $("auto-preset").value = state.auto_settings.preset || "auto";
     }
     syncSecurityBadge();
+  }
+  if (state.consent && !consentHydrated) {
+    consentHydrated = true;
+    hydrateConsentCheckboxes(state.consent);
   }
 
   const guestBox = $("guest-accept-box");
@@ -619,23 +642,117 @@ $("add-device-form").onsubmit = async (e) => {
   await loadDevices();
 };
 
+const CONSENT_META = [
+  {
+    id: "consent-ts-local",
+    key: "tailscale_local",
+    title: "Liên kết Tailscale trên máy",
+    target: "Lệnh cục bộ: tailscale status --json",
+    detail: "App sẽ đọc trạng thái ứng dụng Tailscale đang đăng nhập trên máy này (IP 100.x, tên Tailnet và danh sách thiết bị đồng cấp) để bạn kết nối trực tiếp mà không qua Relay.",
+  },
+  {
+    id: "consent-ts-api",
+    key: "tailscale_api",
+    title: "Liên kết Tailscale Cloud API",
+    target: "HTTPS: https://api.tailscale.com/api/v2/tailnet/...",
+    detail: "App sẽ gửi API Key bạn nhập lên api.tailscale.com để lấy danh sách thiết bị trong Tailnet của bạn.",
+  },
+  {
+    id: "consent-public-stun",
+    key: "public_stun",
+    title: "Dùng máy chủ STUN công cộng",
+    target: "UDP: stun.l.google.com:19302, stun.cloudflare.com:3478",
+    detail: "Khi tạo/nhận mã 9 số WAN, app sẽ gửi gói STUN nhỏ ra máy chủ STUN của Google/Cloudflare để dò IP:Port công cộng phục vụ đục lỗ P2P UDP trực tiếp.",
+  },
+  {
+    id: "consent-router-portmap",
+    key: "router_portmap",
+    title: "Tự động mở port Router cục bộ",
+    target: "LAN Gateway: UPnP IGD / NAT-PMP",
+    detail: "App sẽ gửi yêu cầu ánh xạ port UDP tạm thời lên Router mạng gia đình/văn phòng để tăng tỉ lệ nối P2P trực tiếp.",
+  },
+  {
+    id: "consent-other-vpn",
+    key: "other_vpn_overlays",
+    title: "Hiển thị/Quảng bá VPN ngoài (ZeroTier / WireGuard)",
+    target: "Interface ảo: zt*, wg*, wireguard",
+    detail: "Cho phép đọc IP của card mạng ZeroTier / WireGuard trên máy để kết nối LAN ảo.",
+  },
+  {
+    id: "consent-github-updates",
+    key: "github_updates",
+    title: "Kiểm tra & Tải cập nhật từ GitHub Releases",
+    target: "HTTPS: https://github.com/khaihoang004/latern/releases",
+    detail: "Cho phép kết nối ra GitHub để kiểm tra phiên bản mới (latest.json) và tải bộ cài có chữ ký Ed25519.",
+  },
+];
+
+function hydrateConsentCheckboxes(c) {
+  for (const m of CONSENT_META) {
+    const el = $(m.id);
+    if (el) el.checked = Boolean(c[m.key]);
+  }
+}
+
+async function pushConsentFromUi() {
+  const payload = {};
+  for (const m of CONSENT_META) {
+    payload[m.key] = Boolean($(m.id)?.checked);
+  }
+  const saved = await api("/api/consent", payload);
+  if (lastState) lastState.consent = saved;
+  consentHydrated = true;
+  if ($("consent-status")) {
+    $("consent-status").textContent = "Đã cập nhật quyền kết nối bên ngoài.";
+  }
+  return saved;
+}
+
+for (const m of CONSENT_META) {
+  const el = $(m.id);
+  if (el) {
+    el.onchange = async () => {
+      if (el.checked) {
+        const ok = await askConsent(m);
+        if (!ok) {
+          el.checked = false;
+          return;
+        }
+      }
+      await pushConsentFromUi();
+      await loadState();
+      await loadTailscale();
+    };
+  }
+}
+
 async function loadTailscale() {
   const list = $("ts-peers-list");
   if (!list) return;
   try {
     const ts = await api("/api/tailscale/status");
     const badge = $("ts-badge");
-    badge.textContent = ts.local_connected ? "Đã kết nối" : (ts.has_api_key ? "API Sẵn sàng" : "Chưa bật");
+    $("ts-unlinked-box").hidden = Boolean(ts.linked);
+    $("ts-linked-box").hidden = !ts.linked;
+    if (!ts.linked) {
+      badge.textContent = "Chưa liên kết";
+      badge.classList.remove("ok");
+      $("ts-config-form").hidden = true;
+      return;
+    }
+
+    $("ts-config-form").hidden = !ts.api_consented;
+    badge.textContent = ts.local_connected ? "Đã liên kết" : (ts.has_api_key ? "API Sẵn sàng" : "Chưa bật daemon");
     badge.classList.toggle("ok", Boolean(ts.local_connected || ts.has_api_key));
     $("ts-tailnet").value = ts.tailnet || "";
     $("ts-prefer-route").checked = Boolean(ts.prefer_tailscale_routing);
     $("ts-self-info").textContent = ts.local_connected
       ? `Máy này: ${ts.self_ip || "?"} (${ts.self_dns || ts.self_hostname}) · Tailnet: ${ts.tailnet || "mặc định"}`
-      : (ts.api_error ? `Tailscale API: ${ts.api_error}` : "Chưa thấy Tailscale daemon chạy cục bộ — có thể nhập Tailscale API key bên dưới.");
+      : (ts.api_error ? `Tailscale API: ${ts.api_error}` : "Đã cấp quyền nhưng Tailscale trên máy chưa đăng nhập/chưa bật.");
 
     list.innerHTML = "";
     if (!ts.peers || !ts.peers.length) {
-      list.innerHTML = `<p class="muted">Không có peer Tailscale nào.</p>`;
+      list.innerHTML = `<p class="muted">Không có peer Tailscale nào (hãy kiểm tra đã đăng nhập Tailscale chưa).</p>`;
       return;
     }
     for (const p of ts.peers) {
@@ -652,21 +769,71 @@ async function loadTailscale() {
   }
 }
 
+$("btn-ts-link-local").onclick = async () => {
+  const ok = await askConsent({
+    title: "Liên kết tài khoản Tailscale trên máy này?",
+    target: "Lệnh cục bộ: tailscale status --json",
+    detail: "Bạn có đồng ý cho phép Lantern Stream đọc trạng thái ứng dụng Tailscale đang đăng nhập (IP 100.x, tên Tailnet và danh sách thiết bị trong Tailnet) để kết nối trực tiếp P2P?",
+  });
+  if (!ok) return;
+  try {
+    await api("/api/tailscale/link", { confirm_consent: true, mode: "local", prefer_tailscale_routing: true });
+    consentHydrated = false;
+    $("ts-status").textContent = "Đã liên kết Tailscale cục bộ.";
+    await loadState();
+    await loadTailscale();
+  } catch (err) {
+    $("ts-status").textContent = err.message;
+  }
+};
+
+$("btn-ts-show-api").onclick = () => {
+  $("ts-config-form").hidden = !$("ts-config-form").hidden;
+};
+
+$("btn-ts-unlink").onclick = async () => {
+  await api("/api/tailscale/unlink", {});
+  consentHydrated = false;
+  $("ts-apikey").value = "";
+  $("ts-status").textContent = "Đã ngắt liên kết Tailscale và xóa API Key.";
+  await loadState();
+  await loadTailscale();
+};
+
 $("btn-ts-refresh").onclick = () => void loadTailscale();
 $("btn-ts-import").onclick = async () => {
-  const res = await api("/api/tailscale/import", {});
-  $("ts-status").textContent = `Đã nhập ${res.imported} thiết bị Tailscale vào danh sách đã lưu.`;
-  await loadDevices();
+  try {
+    const res = await api("/api/tailscale/import", {});
+    $("ts-status").textContent = `Đã nhập ${res.imported} thiết bị Tailscale vào danh sách đã lưu.`;
+    await loadDevices();
+  } catch (err) {
+    $("ts-status").textContent = err.message;
+  }
 };
 $("ts-config-form").onsubmit = async (e) => {
   e.preventDefault();
-  await api("/api/tailscale/config", {
-    tailnet: $("ts-tailnet").value.trim(),
-    api_key: $("ts-apikey").value.trim() || undefined,
-    prefer_tailscale_routing: $("ts-prefer-route").checked,
+  const apiKey = $("ts-apikey").value.trim();
+  const ok = await askConsent({
+    title: "Cho phép kết nối Tailscale Cloud API?",
+    target: "HTTPS: https://api.tailscale.com",
+    detail: "Lantern Stream sẽ gửi API Key tới api.tailscale.com để đồng bộ danh sách máy trong Tailnet của bạn.",
   });
-  $("ts-status").textContent = "Đã lưu liên kết Tailscale.";
-  await loadTailscale();
+  if (!ok) return;
+  try {
+    await api("/api/tailscale/link", {
+      confirm_consent: true,
+      mode: lastState?.consent?.tailscale_local ? "both" : "api",
+      tailnet: $("ts-tailnet").value.trim(),
+      api_key: apiKey,
+      prefer_tailscale_routing: $("ts-prefer-route").checked,
+    });
+    consentHydrated = false;
+    $("ts-status").textContent = "Đã liên kết Tailscale API.";
+    await loadState();
+    await loadTailscale();
+  } catch (err) {
+    $("ts-status").textContent = err.message;
+  }
 };
 
 // ---------- Rooms & Meetings ----------
@@ -938,12 +1105,28 @@ $("btn-copy-invite").onclick = async () => {
   $("host-status").textContent = `Đã copy link mời Web Viewer: ${url}`;
 };
 
+async function ensureGithubUpdateConsent() {
+  if (lastState?.consent?.github_updates) return true;
+  const ok = await askConsent({
+    title: "Cho phép kết nối GitHub Releases?",
+    target: "HTTPS: https://github.com/khaihoang004/latern/releases",
+    detail: "Để kiểm tra hoặc tải bản cập nhật có chữ ký Ed25519, app cần gửi yêu cầu HTTPS tới github.com. Bạn có đồng ý không?",
+  });
+  if (!ok) return false;
+  if ($("consent-github-updates")) $("consent-github-updates").checked = true;
+  await pushConsentFromUi();
+  return true;
+}
+
 if ($("btn-check-update")) {
   $("btn-check-update").onclick = async () => {
+    const manifestUrl = ($("update-manifest-url")?.value || "").trim() || null;
+    if (!(await ensureGithubUpdateConsent())) return;
     $("update-status").textContent = "Đang kiểm tra phiên bản mới từ GitHub Releases…";
     try {
       const res = await api("/api/update/check", {
-        manifest_url: ($("update-manifest-url")?.value || "").trim() || null,
+        manifest_url: manifestUrl,
+        confirm_consent: true,
       });
       if (res.updateAvailable) {
         const sig = res.signatureVerified ? "Chữ ký Ed25519 hợp lệ" : "Chưa có chữ ký xác minh";
@@ -959,11 +1142,13 @@ if ($("btn-check-update")) {
 
 if ($("btn-install-update")) {
   $("btn-install-update").onclick = async () => {
+    if (!(await ensureGithubUpdateConsent())) return;
     $("update-status").textContent = "Đang tải gói cài đặt & xác minh chữ ký Ed25519 + SHA-256…";
     try {
       const res = await api("/api/update/install", {
         manifest_url: ($("update-manifest-url")?.value || "").trim() || null,
         launch_installer: true,
+        confirm_consent: true,
       });
       $("update-status").textContent = res.launched
         ? `Đã xác minh & mở bộ cài v${res.version} (${(res.bytes / 1048576).toFixed(1)} MB).`

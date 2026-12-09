@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc};
 
+use crate::consent::ExternalConsent;
 use crate::ws::{self, WebMediaFrame};
 use crate::ws_client::{connect_ws, WsClientReader, WsClientWriter, WsMsg};
 use crate::AppState;
@@ -248,7 +249,11 @@ impl UdpFrameReassembler {
     }
 }
 
-async fn gather_udp_candidates(sock: &UdpSocket, local_only: bool) -> Vec<SocketAddr> {
+async fn gather_udp_candidates(
+    sock: &UdpSocket,
+    local_only: bool,
+    consent: &ExternalConsent,
+) -> Vec<SocketAddr> {
     let Ok(local_addr) = sock.local_addr() else {
         return Vec::new();
     };
@@ -259,7 +264,12 @@ async fn gather_udp_candidates(sock: &UdpSocket, local_only: bool) -> Vec<Socket
         return cands;
     }
     for iface in list_ranked_interfaces() {
-        if matches!(iface.kind, InterfaceKind::PhysicalLan | InterfaceKind::OverlayVpn) {
+        let allowed_iface = match iface.kind {
+            InterfaceKind::PhysicalLan => true,
+            InterfaceKind::OverlayVpn => consent.allows_vpn_provider(iface.vpn_provider.as_deref()),
+            _ => false,
+        };
+        if allowed_iface {
             if let IpAddr::V4(v4) = iface.ip {
                 let sa = SocketAddr::new(IpAddr::V4(v4), port);
                 if !cands.contains(&sa) {
@@ -268,16 +278,20 @@ async fn gather_udp_candidates(sock: &UdpSocket, local_only: bool) -> Vec<Socket
             }
         }
     }
-    let stun = probe_stun_on_socket(sock, DEFAULT_STUN_SERVERS, Duration::from_millis(700)).await;
-    for sa in stun.mapped_addrs {
-        if !cands.contains(&sa) {
-            cands.push(sa);
+    if consent.public_stun {
+        let stun = probe_stun_on_socket(sock, DEFAULT_STUN_SERVERS, Duration::from_millis(700)).await;
+        for sa in stun.mapped_addrs {
+            if !cands.contains(&sa) {
+                cands.push(sa);
+            }
         }
     }
-    if let Some(pm) = try_map_udp_port(port, 300, Duration::from_millis(250)).await {
-        let sa = SocketAddr::new(pm.external_ip, pm.external_port);
-        if !cands.contains(&sa) {
-            cands.push(sa);
+    if consent.router_portmap {
+        if let Some(pm) = try_map_udp_port(port, 300, Duration::from_millis(250)).await {
+            let sa = SocketAddr::new(pm.external_ip, pm.external_port);
+            if !cands.contains(&sa) {
+                cands.push(sa);
+            }
         }
     }
     cands
@@ -543,10 +557,11 @@ async fn handle_host_wan_hello(
         Err(_) => return,
     };
     let local_only = is_local_coord(&coord_url);
+    let consent = state.consent.lock().unwrap().clone();
     let udp_candidates = if hello.udp_candidates.is_empty() {
         Vec::new()
     } else {
-        gather_udp_candidates(&sock, local_only).await
+        gather_udp_candidates(&sock, local_only, &consent).await
     };
 
     let offer = WanOfferMsg {
@@ -747,8 +762,9 @@ pub async fn connect_wan_hybrid(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("UDP bind failed: {e}")))?,
     );
     let local_only = is_local_coord(coord_url);
+    let consent = state.consent.lock().unwrap().clone();
     let udp_candidates = if allow_udp_punch {
-        gather_udp_candidates(&sock, local_only).await
+        gather_udp_candidates(&sock, local_only, &consent).await
     } else {
         Vec::new()
     };

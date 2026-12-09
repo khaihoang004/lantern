@@ -29,6 +29,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 pub mod accounts;
 pub mod api_v04;
 pub mod auto_settings;
+pub mod consent;
 pub mod rooms;
 pub mod tailscale;
 pub mod tls;
@@ -159,6 +160,7 @@ pub struct AppState {
     pub wan_agent_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub remote_sessions: Arc<Mutex<HashMap<String, wan_tunnel::RemoteWanSession>>>,
     pub accounts: Arc<Mutex<accounts::AccountVault>>,
+    pub consent: Arc<Mutex<consent::ExternalConsent>>,
     pub tailscale: Arc<Mutex<tailscale::TailscaleConfig>>,
     pub auto_settings: Arc<Mutex<auto_settings::AutoSettingsConfig>>,
     pub room_sessions: Arc<Mutex<HashMap<String, rooms::ActiveRoomSession>>>,
@@ -185,6 +187,7 @@ impl Default for AppState {
             wan_agent_cancel: Arc::new(Mutex::new(None)),
             remote_sessions: Arc::new(Mutex::new(HashMap::new())),
             accounts: Arc::new(Mutex::new(accounts::AccountVault::load())),
+            consent: Arc::new(Mutex::new(consent::ExternalConsent::load())),
             tailscale: Arc::new(Mutex::new(tailscale::TailscaleConfig::load())),
             auto_settings: Arc::new(Mutex::new(auto_settings::AutoSettingsConfig::load())),
             room_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -216,6 +219,7 @@ pub struct StateResp {
     pub tailscale_connected: bool,
     pub tailscale_ip: Option<String>,
     pub recent_rooms: Vec<accounts::RecentRoom>,
+    pub consent: consent::ExternalConsent,
 }
 
 #[derive(Deserialize)]
@@ -395,8 +399,11 @@ pub fn build_app_router(state: AppState) -> Router {
         .route("/api/devices/delete", post(api_v04::post_devices_delete))
         .route("/api/devices/sync", post(api_v04::post_devices_sync))
         .route("/api/tailscale/status", get(api_v04::get_tailscale_status))
+        .route("/api/tailscale/link", post(api_v04::post_tailscale_link))
+        .route("/api/tailscale/unlink", post(api_v04::post_tailscale_unlink))
         .route("/api/tailscale/config", post(api_v04::post_tailscale_config))
         .route("/api/tailscale/import", post(api_v04::post_tailscale_import))
+        .route("/api/consent", get(api_v04::get_consent).post(api_v04::post_consent))
         .route("/api/auto-settings", get(api_v04::get_auto_settings).post(api_v04::post_auto_settings))
         .route("/api/auto-settings/recommend", get(api_v04::get_auto_settings_recommend))
         .route("/api/auto-settings/apply", post(api_v04::post_auto_settings_apply))
@@ -442,7 +449,14 @@ fn compute_invite_url(interfaces: &[LocalInterface], token: &str) -> String {
 }
 
 async fn get_state(State(state): State<AppState>) -> Json<StateResp> {
-    let interfaces = list_ranked_interfaces();
+    let consent = state.consent.lock().unwrap().clone();
+    let interfaces: Vec<LocalInterface> = list_ranked_interfaces()
+        .into_iter()
+        .filter(|i| {
+            i.kind != InterfaceKind::OverlayVpn
+                || consent.allows_vpn_provider(i.vpn_provider.as_deref())
+        })
+        .collect();
     let paired_hosts = HostBook::load().map(|b| b.hosts).unwrap_or_default();
     let streaming = state.streaming.load(Ordering::Acquire);
     let telemetry = telemetry_snapshot();
@@ -470,10 +484,19 @@ async fn get_state(State(state): State<AppState>) -> Json<StateResp> {
     };
     let invite_url = compute_invite_url(&interfaces, &state.viewer_token);
     let port_mapping = state.port_mapping.lock().unwrap().clone();
-    let tailscale_ip = interfaces
-        .iter()
-        .find(|i| i.vpn_provider.as_deref() == Some("Tailscale"))
-        .map(|i| i.ip.to_string());
+    let tailscale_ip = if consent.tailscale_local {
+        interfaces
+            .iter()
+            .find(|i| {
+                i.vpn_provider
+                    .as_deref()
+                    .map(|p| p.eq_ignore_ascii_case("tailscale"))
+                    .unwrap_or(false)
+            })
+            .map(|i| i.ip.to_string())
+    } else {
+        None
+    };
     let (active_account, active_display_name, guest_name, saved_accounts_count, recent_rooms) = {
         let v = state.accounts.lock().unwrap();
         (
@@ -508,6 +531,7 @@ async fn get_state(State(state): State<AppState>) -> Json<StateResp> {
         tailscale_connected: tailscale_ip.is_some(),
         tailscale_ip,
         recent_rooms,
+        consent,
     })
 }
 
@@ -601,10 +625,16 @@ async fn post_host_register_code(
         (host.hostname.clone(), host.http_port, host.https_port, pin, existing, existing_secret)
     };
 
+    let consent = state.consent.lock().unwrap().clone();
     let ifaces = list_ranked_interfaces();
     let mut candidates: Vec<SocketAddr> = Vec::new();
     let mut vpn_ips: Vec<String> = Vec::new();
     for iface in &ifaces {
+        if iface.kind == InterfaceKind::OverlayVpn
+            && !consent.allows_vpn_provider(iface.vpn_provider.as_deref())
+        {
+            continue;
+        }
         if iface.vpn_provider.is_some() {
             vpn_ips.push(iface.ip.to_string());
         }
@@ -619,7 +649,7 @@ async fn post_host_register_code(
 
     let mut stun_mapped = Vec::new();
     let mut symmetric_nat = false;
-    if req.probe_stun.unwrap_or(true) {
+    if consent.public_stun && req.probe_stun.unwrap_or(true) {
         if let Ok(stun) = tokio::time::timeout(
             Duration::from_millis(900),
             probe_stun_v4(DEFAULT_STUN_SERVERS, Duration::from_millis(800)),
@@ -712,6 +742,7 @@ struct GuestPollQuery {
 struct UpdateCheckReq {
     manifest_url: Option<String>,
     pubkey_hex: Option<String>,
+    confirm_consent: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -770,11 +801,17 @@ async fn post_host_quick_share(
     let start_res = post_host_start(State(state.clone()), Json(req)).await?;
     let rtsp_port = start_res.0["rtspPort"].as_u64().unwrap_or(48010) as u16;
 
-    // Best-effort UPnP / NAT-PMP UDP port map (<= 650 ms)
-    let mapped = try_map_udp_port(47998, 900, Duration::from_millis(650)).await;
-    if mapped.is_some() {
-        *state.port_mapping.lock().unwrap() = mapped.clone();
-    }
+    let consent = state.consent.lock().unwrap().clone();
+    // Opt-in UPnP / NAT-PMP UDP port map (only when user granted router_portmap consent)
+    let mapped = if consent.router_portmap {
+        let pm = try_map_udp_port(47998, 900, Duration::from_millis(650)).await;
+        if pm.is_some() {
+            *state.port_mapping.lock().unwrap() = pm.clone();
+        }
+        pm
+    } else {
+        None
+    };
 
     let coord_url = state.policy.lock().unwrap().coord_url.clone();
     let reg_result = post_host_register_code(
@@ -782,7 +819,7 @@ async fn post_host_quick_share(
         Json(HostRegisterCodeReq {
             coord_url: Some(coord_url),
             access_pin: None,
-            probe_stun: Some(true),
+            probe_stun: Some(consent.public_stun),
         }),
     )
     .await;
@@ -946,6 +983,22 @@ async fn post_update_check(
         .manifest_url
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(default_url);
+    if !consent::is_loopback_url(&manifest_url) {
+        let mut c = state.consent.lock().unwrap();
+        if req.confirm_consent == Some(true) {
+            c.github_updates = true;
+            c.save();
+        }
+        if !c.github_updates {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": "Cần xác nhận cho phép kết nối GitHub Releases (github.com) trước khi kiểm tra cập nhật.",
+                    "consentRequired": "github_updates",
+                })),
+            ));
+        }
+    }
     let pubkey_hex = req
         .pubkey_hex
         .filter(|s| !s.trim().is_empty())

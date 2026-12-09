@@ -84,9 +84,12 @@ pub fn recommend_settings(
     target_transport: &str,
 ) -> AutoRecommendation {
     let has_lan = interfaces.iter().any(|i| i.kind == InterfaceKind::PhysicalLan);
-    let has_ts_iface = interfaces
-        .iter()
-        .any(|i| i.vpn_provider.as_deref() == Some("Tailscale"));
+    let has_ts_iface = interfaces.iter().any(|i| {
+        i.vpn_provider
+            .as_deref()
+            .map(|p| p.eq_ignore_ascii_case("tailscale"))
+            .unwrap_or(false)
+    });
     let ts_ready = tailscale_connected || has_ts_iface;
 
     let net_class = match target_transport {

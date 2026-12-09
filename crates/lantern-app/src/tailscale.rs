@@ -4,6 +4,7 @@ use std::time::Duration;
 use lantern_protocol::identity::lantern_state_dir;
 use serde::{Deserialize, Serialize};
 
+use crate::consent::ExternalConsent;
 use crate::updater;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,8 +21,8 @@ impl Default for TailscaleConfig {
         Self {
             tailnet: String::new(),
             api_key: String::new(),
-            prefer_tailscale_routing: true,
-            auto_sync_peers: true,
+            prefer_tailscale_routing: false,
+            auto_sync_peers: false,
         }
     }
 }
@@ -72,6 +73,9 @@ pub struct LocalTailscaleStatus {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TailscaleSummary {
+    pub linked: bool,
+    pub local_consented: bool,
+    pub api_consented: bool,
     pub has_api_key: bool,
     pub tailnet: String,
     pub prefer_tailscale_routing: bool,
@@ -303,10 +307,39 @@ pub async fn fetch_cloud_tailscale_devices(tailnet: &str, api_key: &str) -> Resu
     parse_tailscale_api_devices_json(&raw)
 }
 
-pub async fn merged_tailscale_summary(cfg: &TailscaleConfig) -> TailscaleSummary {
-    let local = tokio::task::spawn_blocking(detect_local_tailscale)
-        .await
-        .unwrap_or_default();
+pub async fn merged_tailscale_summary(
+    cfg: &TailscaleConfig,
+    consent: &ExternalConsent,
+) -> TailscaleSummary {
+    let linked = consent.tailscale_local || consent.tailscale_api;
+    if !linked {
+        return TailscaleSummary {
+            linked: false,
+            local_consented: false,
+            api_consented: false,
+            has_api_key: false,
+            tailnet: String::new(),
+            prefer_tailscale_routing: false,
+            auto_sync_peers: false,
+            local_available: false,
+            local_connected: false,
+            backend_state: "Unlinked".to_string(),
+            self_hostname: String::new(),
+            self_dns: String::new(),
+            self_ip: None,
+            user_login: None,
+            peers: Vec::new(),
+            api_error: None,
+        };
+    }
+
+    let local = if consent.tailscale_local {
+        tokio::task::spawn_blocking(detect_local_tailscale)
+            .await
+            .unwrap_or_default()
+    } else {
+        LocalTailscaleStatus::default()
+    };
     let mut by_ip: HashMap<String, TailscalePeer> = HashMap::new();
     for p in &local.peers {
         if let Some(ip) = p.ips.first() {
@@ -315,7 +348,7 @@ pub async fn merged_tailscale_summary(cfg: &TailscaleConfig) -> TailscaleSummary
     }
 
     let mut api_error = None;
-    if !cfg.api_key.trim().is_empty() {
+    if consent.tailscale_api && !cfg.api_key.trim().is_empty() {
         let tn = if cfg.tailnet.trim().is_empty() {
             if local.tailnet_name.is_empty() {
                 "-"
@@ -346,6 +379,9 @@ pub async fn merged_tailscale_summary(cfg: &TailscaleConfig) -> TailscaleSummary
     };
 
     TailscaleSummary {
+        linked: true,
+        local_consented: consent.tailscale_local,
+        api_consented: consent.tailscale_api,
         has_api_key: !cfg.api_key.trim().is_empty(),
         tailnet,
         prefer_tailscale_routing: cfg.prefer_tailscale_routing,
