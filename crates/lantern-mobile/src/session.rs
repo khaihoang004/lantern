@@ -835,6 +835,10 @@ async fn run_room_client(
                             }
                             continue;
                         }
+                        if tp == "room_closed" {
+                            cb.on_event_json(&txt);
+                            break;
+                        }
                         if matches!(tp, "room_p2p_hello" | "room_p2p_ready" | "room_p2p_failed") {
                             continue;
                         }

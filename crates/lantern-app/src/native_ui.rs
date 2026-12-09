@@ -143,6 +143,10 @@ enum UiEvent {
         room_pin: String,
         auto_share: bool,
     },
+    StageClosed {
+        is_room: bool,
+        reason: String,
+    },
 }
 
 struct LanternDesktopApp {
@@ -448,6 +452,7 @@ impl LanternDesktopApp {
         let mut rx = sess.from_remote_tx.subscribe();
         let to_tx = sess.to_remote_tx.clone();
         let f_clone = Arc::clone(&feed);
+        let evt_tx = self.evt_tx.clone();
         self.rt.spawn(async move {
             let _ = to_tx
                 .send(r#"{"t":"start","w":1280,"h":720,"fps":60,"bitrate":6000,"codec":0}"#.into())
@@ -513,7 +518,16 @@ impl LanternDesktopApp {
                         awaiting_key = true;
                         let _ = to_tx.send(r#"{"t":"idr"}"#.into()).await;
                     }
-                    Ok(Err(_)) => break,
+                    Ok(Err(_)) => {
+                        if !f_clone.stop_flag.load(Ordering::Acquire) {
+                            let _ = evt_tx.send(UiEvent::StageClosed {
+                                is_room: false,
+                                reason: "Máy phát đã dừng chia sẻ".into(),
+                            });
+                            ctx.request_repaint();
+                        }
+                        break;
+                    }
                     Err(_) => {}
                 }
                 if last_tick.elapsed() >= Duration::from_secs(1) {
@@ -542,6 +556,7 @@ impl LanternDesktopApp {
         let mut rx = sess.from_room_tx.subscribe();
         let to_tx = sess.to_room_tx.clone();
         let f_clone = Arc::clone(&feed);
+        let evt_tx = self.evt_tx.clone();
         self.rt.spawn(async move {
             let mut dec: Option<MemVideoDecoder> = None;
             let mut opus = OpusAudioPlayer::new(48000, 2);
@@ -648,6 +663,16 @@ impl LanternDesktopApp {
                                     *f_clone.toast.lock().unwrap() = Some(err.to_string());
                                     ctx.request_repaint();
                                 }
+                                "room_closed" => {
+                                    let reason = v
+                                        .get("reason")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("Chủ phòng đã kết thúc phòng họp")
+                                        .to_string();
+                                    let _ = evt_tx.send(UiEvent::StageClosed { is_room: true, reason });
+                                    ctx.request_repaint();
+                                    break;
+                                }
                                 "room_media_transport" => {
                                     let transport = v.get("transport").and_then(|x| x.as_str()).unwrap_or("");
                                     if transport == "p2p-udp" {
@@ -672,7 +697,16 @@ impl LanternDesktopApp {
                         awaiting_key = true;
                         let _ = to_tx.send(r#"{"t":"idr"}"#.into()).await;
                     }
-                    Ok(Err(_)) => break,
+                    Ok(Err(_)) => {
+                        if !f_clone.stop_flag.load(Ordering::Acquire) {
+                            let _ = evt_tx.send(UiEvent::StageClosed {
+                                is_room: true,
+                                reason: "Phòng họp đã kết thúc".into(),
+                            });
+                            ctx.request_repaint();
+                        }
+                        break;
+                    }
                     Err(_) => {}
                 }
                 if last_tick.elapsed() >= Duration::from_secs(1) {
@@ -804,6 +838,15 @@ impl LanternDesktopApp {
                         session_id,
                         room_code,
                     };
+                }
+                UiEvent::StageClosed { is_room, reason } => {
+                    self.stop_feed();
+                    self.stage = ActiveStage::Console;
+                    if is_room {
+                        self.room_join_status = reason;
+                    } else {
+                        self.quick_status = reason;
+                    }
                 }
             }
         }
@@ -1996,9 +2039,18 @@ impl LanternDesktopApp {
 
         egui::TopBottomPanel::top("room_hud").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.button("← Rời phòng").clicked() {
+                let leave_lbl = if is_owner { "⏹ Kết thúc phòng" } else { "← Rời phòng" };
+                if ui.button(leave_lbl).clicked() {
+                    if is_owner {
+                        self.send_room_json(session_id, serde_json::json!({"type": "end_room"}));
+                    }
                     self.stop_feed();
-                    self.call_api("POST", "/api/rooms/leave".into(), Some(serde_json::json!({"session_id": session_id})), |_, _| {});
+                    self.call_api(
+                        "POST",
+                        "/api/rooms/leave".into(),
+                        Some(serde_json::json!({"session_id": session_id, "end_room": is_owner})),
+                        |_, _| {},
+                    );
                     self.stage = ActiveStage::Console;
                     return;
                 }

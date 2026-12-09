@@ -865,6 +865,10 @@ pub async fn join_room_session(
                                 }
                                 continue;
                             }
+                            if msg_type == "room_closed" {
+                                let _ = from_room_tx.send(RemoteWsMsg::Text(txt));
+                                break;
+                            }
                             if matches!(msg_type, "room_p2p_ready" | "room_p2p_failed") {
                                 continue;
                             }
@@ -971,7 +975,14 @@ pub async fn join_room_session(
             }
         }
 
+        let unexpected_close = !cancel.load(Ordering::Acquire);
         cancel.store(true, Ordering::Release);
+        if unexpected_close {
+            let _ = from_room_tx.send(RemoteWsMsg::Text(
+                r#"{"type":"room_closed","reason":"Phòng họp đã kết thúc hoặc mất kết nối"}"#
+                    .to_string(),
+            ));
+        }
         if is_presenting {
             let wan_active = bg_state
                 .wan_agent_cancel
