@@ -912,7 +912,6 @@ fn spawn_room_mesh_peer(
     }
 
     let local_only = is_local_coord(coord_url);
-    let coord_url_owned = coord_url.to_string();
     let room_code_owned = room_code.to_string();
     let pending_owned = Arc::clone(pending_offers);
     let turn_sigs_owned = Arc::clone(turn_signals);
@@ -1086,7 +1085,7 @@ fn spawn_room_mesh_peer(
                     if tb.len() == 16 {
                         let mut tok = [0u8; 16];
                         tok.copy_from_slice(&tb);
-                        if mesh.peer_rtts.lock().unwrap().is_empty() {
+                        if turn_cfg.relay_enabled() && mesh.peer_rtts.lock().unwrap().is_empty() {
                             let _ = from_room_tx.send(RemoteWsMsg::Text(
                                 serde_json::json!({
                                     "type": "room_media_transport",
@@ -1097,7 +1096,7 @@ fn spawn_room_mesh_peer(
                             ));
                         }
                         let mut turn_rx = subscribe_mesh_signal(&turn_sigs_owned, &peer_id, &tok_hex);
-                        if let Some(creds) = fetch_turn_credentials(&coord_url_owned, &turn_cfg).await {
+                        if let Some(creds) = fetch_turn_credentials(&turn_cfg).await {
                             if let Ok(alloc) = TurnAllocation::allocate(
                                 &creds.udp_urls,
                                 &creds.username,
@@ -1150,10 +1149,10 @@ fn spawn_room_mesh_peer(
                                     fail_err = "Không nhận được địa chỉ TURN Relay từ thành viên.".to_string();
                                 }
                             } else {
-                                fail_err = "Không khởi tạo được kết nối tới Cloudflare TURN server.".to_string();
+                                fail_err = "Không khởi tạo được UDP relay qua TURN của bạn.".to_string();
                             }
                         } else {
-                            fail_err = "Không nối được P2P UDP trực tiếp (NAT/4G chặn) và Coordinator chưa cấu hình Cloudflare TURN.".to_string();
+                            fail_err = turn_cfg.connection_failure_message().to_string();
                         }
                         if connected.is_none() {
                             let fail = RoomP2pFailed {
@@ -1214,7 +1213,10 @@ fn spawn_room_mesh_peer(
                     let mut ready_rx = subscribe_mesh_signal(&ready_sigs_owned, &peer_id, &token_hex);
 
                     let should_probe = if is_initiator {
-                        if turn_cfg.smart_probe_enabled && rtt_ms >= SMART_PROBE_RTT_THRESHOLD_MS {
+                        if turn_cfg.relay_enabled()
+                            && turn_cfg.smart_probe_enabled
+                            && rtt_ms >= SMART_PROBE_RTT_THRESHOLD_MS
+                        {
                             let start_msg = RoomP2pTurn {
                                 kind: "room_mesh_turn".to_string(),
                                 target_id: peer_id.clone(),
@@ -1251,7 +1253,7 @@ fn spawn_room_mesh_peer(
 
                     if should_probe {
                         let mut turn_opt: Option<(Arc<UdpSocket>, SocketAddr, Arc<AtomicBool>)> = None;
-                        if let Some(creds) = fetch_turn_credentials(&coord_url_owned, &turn_cfg).await {
+                        if let Some(creds) = fetch_turn_credentials(&turn_cfg).await {
                             if let Ok(alloc) = TurnAllocation::allocate(
                                 &creds.udp_urls,
                                 &creds.username,

@@ -11,7 +11,7 @@ use lantern_net::punch::{punch_dual_stack_candidates, punch_udp_candidates, Punc
 use lantern_net::stun::{probe_stun_on_socket, DEFAULT_STUN_SERVERS};
 use lantern_net::turn::{
     probe_udp_path, should_prefer_turn, spawn_turn_udp_bridge, TurnAllocation, TurnConfig,
-    TurnCredentials, SMART_PROBE_RTT_THRESHOLD_MS,
+    TurnCredentials, TurnResolveMode, SMART_PROBE_RTT_THRESHOLD_MS,
 };
 use openssl::derive::Deriver;
 use openssl::pkey::{Id, PKey, Private};
@@ -155,46 +155,45 @@ pub(crate) fn clamp_ctrl_json_bitrate(txt: &str, cap_kbps: u32) -> String {
     }
 }
 
-pub(crate) async fn fetch_turn_credentials(
-    coord_url: &str,
-    cfg: &TurnConfig,
-) -> Option<TurnCredentials> {
-    if let Some(cf_url) = cfg.cf_generate_url() {
-        let auth = format!("Bearer {}", cfg.cf_api_token.trim());
-        if let Ok((st, raw)) = crate::updater::http_fetch_with_headers(
-            "POST",
-            &cf_url,
-            &[("Authorization", &auth)],
-            Some(br#"{"ttl":3600}"#),
-            Duration::from_secs(4),
-        )
-        .await
-        {
-            if (200..300).contains(&st) {
-                if let Some(parsed) = TurnConfig::parse_cf_ice_servers_json(&raw) {
-                    return Some(parsed);
-                }
+pub(crate) async fn fetch_turn_credentials(cfg: &TurnConfig) -> Option<TurnCredentials> {
+    match cfg.resolve_mode() {
+        TurnResolveMode::Disabled => None,
+        TurnResolveMode::Direct(creds) => Some(creds),
+        TurnResolveMode::HttpGet { url } => {
+            let (status, raw) = crate::updater::http_fetch_with_headers(
+                "GET",
+                &url,
+                &[],
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+            .ok()?;
+            if !(200..300).contains(&status) {
+                return None;
             }
+            TurnCredentials::from_ice_servers_json(&raw)
         }
-    }
-    if let Some(custom) = cfg.custom_turn_credentials() {
-        return Some(custom);
-    }
-    let creds = tokio::time::timeout(
-        Duration::from_secs(4),
-        crate::http_post_json::<serde_json::Value, TurnCredentials>(
-            coord_url,
-            "/v1/turn/credentials",
-            &serde_json::json!({}),
-        ),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if creds.available && !creds.udp_urls.is_empty() && !creds.username.is_empty() {
-        Some(creds)
-    } else {
-        None
+        TurnResolveMode::HttpPostBearer {
+            url,
+            bearer_token,
+            body,
+        } => {
+            let auth = format!("Bearer {bearer_token}");
+            let (status, raw) = crate::updater::http_fetch_with_headers(
+                "POST",
+                &url,
+                &[("Authorization", &auth)],
+                Some(body),
+                Duration::from_secs(5),
+            )
+            .await
+            .ok()?;
+            if !(200..300).contains(&status) {
+                return None;
+            }
+            TurnCredentials::from_ice_servers_json(&raw)
+        }
     }
 }
 
@@ -1123,7 +1122,7 @@ async fn handle_host_zk_verified(
                 tokio::time::timeout(Duration::from_millis(450), peer_sig_rx.recv()).await
             {
                 let mut turn_bridge_opt: Option<(Arc<UdpSocket>, SocketAddr, Arc<AtomicBool>)> = None;
-                if let Some(creds) = fetch_turn_credentials(&coord_url, &turn_cfg).await {
+                if let Some(creds) = fetch_turn_credentials(&turn_cfg).await {
                     if let Ok(alloc) = TurnAllocation::allocate(
                         &creds.udp_urls,
                         &creds.username,
@@ -1251,7 +1250,7 @@ async fn handle_host_zk_verified(
 
     // Direct P2P UDP blocked by Symmetric/Multi-IP NAT — fallback automatically to TURN Relay if configured.
     if !local_only && consent.public_stun && !session_cancel.load(Ordering::Acquire) {
-        if let Some(creds) = fetch_turn_credentials(&coord_url, &turn_cfg).await {
+        if let Some(creds) = fetch_turn_credentials(&turn_cfg).await {
             if let Ok(alloc) = TurnAllocation::allocate(
                 &creds.udp_urls,
                 &creds.username,
@@ -1323,7 +1322,7 @@ async fn handle_host_zk_verified(
 
     let fail = serde_json::json!({
         "type": "wan_p2p_failed",
-        "error": "Không đục lỗ P2P UDP trực tiếp được (NAT chặn). Video/Audio không đi qua Coordinator."
+        "error": turn_cfg.connection_failure_message()
     })
     .to_string();
     let _ = ws_tx.send(WsOut::Text(fail)).await;
@@ -1887,14 +1886,15 @@ pub async fn connect_wan_hybrid(
         let mut chosen_addr = punch.peer_addr;
         let mut chosen_rtt = punch.rtt_ms;
 
-        if turn_cfg.smart_probe_enabled
+        if turn_cfg.relay_enabled()
+            && turn_cfg.smart_probe_enabled
             && punch.rtt_ms >= SMART_PROBE_RTT_THRESHOLD_MS
             && !local_only
             && consent.public_stun
         {
             let _ = writer.send_text(r#"{"type":"zk_probe_start"}"#).await;
             let mut turn_opt: Option<(Arc<UdpSocket>, SocketAddr, Arc<AtomicBool>)> = None;
-            if let Some(creds) = fetch_turn_credentials(coord_url, &turn_cfg).await {
+            if let Some(creds) = fetch_turn_credentials(&turn_cfg).await {
                 if let Ok(alloc) = TurnAllocation::allocate(
                     &creds.udp_urls,
                     &creds.username,
@@ -1995,7 +1995,7 @@ pub async fn connect_wan_hybrid(
     } else {
         let mut turn_connected: Option<(Arc<UdpSocket>, SocketAddr, u32)> = None;
         if !local_only && consent.public_stun {
-            if let Some(creds) = fetch_turn_credentials(coord_url, &turn_cfg).await {
+            if let Some(creds) = fetch_turn_credentials(&turn_cfg).await {
                 if let Ok(alloc) = TurnAllocation::allocate(
                     &creds.udp_urls,
                     &creds.username,
@@ -2057,15 +2057,15 @@ pub async fn connect_wan_hybrid(
             active_transport = "turn-relay".to_string();
             tc
         } else {
-            let _ = writer
-                .send_text(
-                    r#"{"type":"wan_p2p_failed","error":"Không đục lỗ P2P UDP trực tiếp được (NAT chặn). Video/Audio không đi qua Coordinator."}"#,
-                )
-                .await;
+            let fail = serde_json::json!({
+                "type": "wan_p2p_failed",
+                "error": turn_cfg.connection_failure_message()
+            });
+            let _ = writer.send_text(&fail.to_string()).await;
             let _ = writer.close().await;
             return Err((
                 StatusCode::BAD_GATEWAY,
-                "Không thể thiết lập P2P UDP trực tiếp hoặc TURN Relay (NAT/Tường lửa chặn). Hãy cấu hình Cloudflare TURN trên Coordinator hoặc dùng cùng mạng LAN / Tailscale.".to_string(),
+                turn_cfg.connection_failure_message().to_string(),
             ));
         }
     };

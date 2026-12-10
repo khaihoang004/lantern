@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use lantern_net::punch::{punch_dual_stack_candidates, punch_udp_candidates, DualPunchSuccess, PunchSockets};
 use lantern_net::turn::{
     probe_udp_path, should_prefer_turn, spawn_turn_udp_bridge, TurnAllocation, TurnConfig,
-    TurnCredentials, SMART_PROBE_RTT_THRESHOLD_MS,
+    TurnCredentials, TurnResolveMode, SMART_PROBE_RTT_THRESHOLD_MS,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -135,44 +135,40 @@ fn clamp_ctrl_json_bitrate(txt: &str, max_kbps: u32) -> String {
     txt.to_string()
 }
 
-async fn fetch_turn_credentials(coord_url: &str, cfg: &TurnConfig) -> Option<TurnCredentials> {
-    if let Some(cf_url) = cfg.cf_generate_url() {
-        let auth = format!("Bearer {}", cfg.cf_api_token.trim());
-        let body = br#"{"ttl":86400}"#;
-        if let Ok((st, raw)) = http_request_with_headers(
-            "POST",
-            &cf_url,
-            &[("Authorization", auth.as_str())],
-            Some(body),
-            Duration::from_secs(5),
-        )
-        .await
-        {
-            if (200..300).contains(&st) {
-                if let Some(creds) = TurnConfig::parse_cf_ice_servers_json(&raw) {
-                    return Some(creds);
-                }
+async fn fetch_turn_credentials(cfg: &TurnConfig) -> Option<TurnCredentials> {
+    match cfg.resolve_mode() {
+        TurnResolveMode::Disabled => None,
+        TurnResolveMode::Direct(creds) => Some(creds),
+        TurnResolveMode::HttpGet { url } => {
+            let (status, raw) =
+                http_request_with_headers("GET", &url, &[], None, Duration::from_secs(5))
+                    .await
+                    .ok()?;
+            if !(200..300).contains(&status) {
+                return None;
             }
+            TurnCredentials::from_ice_servers_json(&raw)
         }
-    }
-
-    if let Some(custom) = cfg.custom_turn_credentials() {
-        return Some(custom);
-    }
-
-    let base = coord_url.trim().trim_end_matches('/');
-    let url = format!("{base}/v1/turn/credentials");
-    let (st, raw) = http_request("POST", &url, Some(b"{}"), Duration::from_secs(4))
-        .await
-        .ok()?;
-    if !(200..300).contains(&st) {
-        return None;
-    }
-    let creds: TurnCredentials = serde_json::from_slice(&raw).ok()?;
-    if creds.available && !creds.udp_urls.is_empty() && !creds.username.is_empty() {
-        Some(creds)
-    } else {
-        None
+        TurnResolveMode::HttpPostBearer {
+            url,
+            bearer_token,
+            body,
+        } => {
+            let auth = format!("Bearer {bearer_token}");
+            let (status, raw) = http_request_with_headers(
+                "POST",
+                &url,
+                &[("Authorization", auth.as_str())],
+                Some(body),
+                Duration::from_secs(5),
+            )
+            .await
+            .ok()?;
+            if !(200..300).contains(&status) {
+                return None;
+            }
+            TurnCredentials::from_ice_servers_json(&raw)
+        }
     }
 }
 
@@ -774,7 +770,8 @@ async fn run_wan_1on1_client(
         let mut chosen_addr = punch.peer_addr;
         let mut chosen_rtt = punch.rtt_ms;
 
-        if turn_cfg.smart_probe_enabled
+        if turn_cfg.relay_enabled()
+            && turn_cfg.smart_probe_enabled
             && punch.rtt_ms >= SMART_PROBE_RTT_THRESHOLD_MS
             && !local_only
             && params.public_stun
@@ -782,7 +779,7 @@ async fn run_wan_1on1_client(
         {
             let _ = writer.send_text(r#"{"type":"zk_probe_start"}"#).await;
             let mut turn_opt: Option<(Arc<UdpSocket>, SocketAddr, Arc<AtomicBool>)> = None;
-            if let Some(creds) = fetch_turn_credentials(&params.coord_url, &turn_cfg).await {
+            if let Some(creds) = fetch_turn_credentials(&turn_cfg).await {
                 if let Ok(alloc) = TurnAllocation::allocate(
                     &creds.udp_urls,
                     &creds.username,
@@ -883,7 +880,7 @@ async fn run_wan_1on1_client(
     } else {
         let mut turn_connected: Option<(Arc<UdpSocket>, SocketAddr, u32)> = None;
         if !local_only && params.public_stun && !cancel.load(Ordering::Acquire) {
-            if let Some(creds) = fetch_turn_credentials(&params.coord_url, &turn_cfg).await {
+            if let Some(creds) = fetch_turn_credentials(&turn_cfg).await {
                 if let Ok(alloc) = TurnAllocation::allocate(
                     &creds.udp_urls,
                     &creds.username,
@@ -951,7 +948,7 @@ async fn run_wan_1on1_client(
             let _ = writer.close().await;
             emit_err(
                 &*cb,
-                "Không nối được P2P UDP trực tiếp hoặc TURN Relay (NAT/4G chặn). Hãy cấu hình Cloudflare TURN trên Coordinator hoặc kiểm tra mạng.",
+                turn_cfg.connection_failure_message(),
             );
             return;
         }
@@ -1373,7 +1370,7 @@ fn spawn_mobile_room_mesh_peer(
         let mut used_turn = false;
         let mut active_turn_cancel: Option<Arc<AtomicBool>> = None;
         let mut turn_token_hex: Option<String> = None;
-        let mut last_err = "Không kết nối được P2P UDP trực tiếp trong phòng (NAT/4G chặn).".to_string();
+        let mut last_err = "Không kết nối được P2P UDP trực tiếp trong phòng (NAT/tường lửa chặn).".to_string();
 
         if let Some(hello) = incoming_hello {
             let Ok(tb) = hex::decode(&hello.session_token_hex) else {
@@ -1511,7 +1508,7 @@ fn spawn_mobile_room_mesh_peer(
                     if tb.len() == 16 {
                         let mut tok = [0u8; 16];
                         tok.copy_from_slice(&tb);
-                        if mesh_rtts.lock().unwrap().is_empty() {
+                        if turn_cfg.relay_enabled() && mesh_rtts.lock().unwrap().is_empty() {
                             cb.on_event_json(
                                 &serde_json::json!({
                                     "type": "room_media_transport",
@@ -1522,7 +1519,7 @@ fn spawn_mobile_room_mesh_peer(
                             );
                         }
                         let mut turn_rx = subscribe_mobile_signal(&turn_sigs_owned, &peer_id, &tok_hex);
-                        if let Some(creds) = fetch_turn_credentials(&coord_url, &turn_cfg).await {
+                        if let Some(creds) = fetch_turn_credentials(&turn_cfg).await {
                             if let Ok(alloc) = TurnAllocation::allocate(
                                 &creds.udp_urls,
                                 &creds.username,
@@ -1573,10 +1570,10 @@ fn spawn_mobile_room_mesh_peer(
                                     last_err = "Không nhận được địa chỉ TURN Relay từ thành viên.".to_string();
                                 }
                             } else {
-                                last_err = "Không khởi tạo được kết nối tới Cloudflare TURN server.".to_string();
+                                last_err = "Không khởi tạo được UDP relay qua TURN của bạn.".to_string();
                             }
                         } else {
-                            last_err = "Không kết nối được P2P UDP (NAT/4G chặn) và Coordinator chưa cấu hình Cloudflare TURN.".to_string();
+                            last_err = turn_cfg.connection_failure_message().to_string();
                         }
                         if connected.is_none() {
                             cleanup_peer(Some(&tok_hex), active_turn_cancel.take());
@@ -1626,7 +1623,10 @@ fn spawn_mobile_room_mesh_peer(
                     let mut ready_rx = subscribe_mobile_signal(&ready_sigs_owned, &peer_id, &token_hex);
 
                     let should_probe = if is_initiator {
-                        if turn_cfg.smart_probe_enabled && rtt_ms >= SMART_PROBE_RTT_THRESHOLD_MS {
+                        if turn_cfg.relay_enabled()
+                            && turn_cfg.smart_probe_enabled
+                            && rtt_ms >= SMART_PROBE_RTT_THRESHOLD_MS
+                        {
                             let start_msg = RoomP2pTurn {
                                 kind: "room_mesh_turn".to_string(),
                                 target_id: peer_id.clone(),
@@ -1661,7 +1661,7 @@ fn spawn_mobile_room_mesh_peer(
 
                     if should_probe {
                         let mut turn_opt: Option<(Arc<UdpSocket>, SocketAddr, Arc<AtomicBool>)> = None;
-                        if let Some(creds) = fetch_turn_credentials(&coord_url, &turn_cfg).await {
+                        if let Some(creds) = fetch_turn_credentials(&turn_cfg).await {
                             if let Ok(alloc) = TurnAllocation::allocate(
                                 &creds.udp_urls,
                                 &creds.username,
