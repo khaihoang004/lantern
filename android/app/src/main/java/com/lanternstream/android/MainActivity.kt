@@ -614,6 +614,8 @@ class MainActivity : ComponentActivity() {
         chatMessages.clear()
         roomMembers.clear()
         appliedPreJoinMedia = false
+        preJoinMicWant.value = false
+        preJoinCamWant.value = false
         remoteCamActiveState.value = false
         handRaisedState.value = false
         roomCodeState.value = null
@@ -652,6 +654,8 @@ class MainActivity : ComponentActivity() {
         chatMessages.clear()
         roomMembers.clear()
         appliedPreJoinMedia = false
+        preJoinMicWant.value = false
+        preJoinCamWant.value = false
         remoteCamActiveState.value = false
         handRaisedState.value = false
         roomCodeState.value = null
@@ -734,7 +738,7 @@ class MainActivity : ComponentActivity() {
         var publicStun by publicStunState
         var preset by presetState
 
-        var roomTitle by remember { mutableStateOf("Phòng họp nhóm") }
+        var roomTitle by remember { mutableStateOf("Phòng họp") }
         var roomMode by remember { mutableStateOf("meeting") }
         var roomPin by remember { mutableStateOf("") }
 
@@ -804,7 +808,7 @@ class MainActivity : ComponentActivity() {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Text("Tham gia Kết nối 1-1 hoặc Phòng họp", fontWeight = FontWeight.SemiBold)
                                 Text(
-                                    "Tự nhận diện mã 9 số / QR của máy PC (1-1) hoặc Phòng họp & Trình chiếu nhiều người.",
+                                    "Tự nhận diện mã 9 số / QR của máy PC (1-1) hoặc Phòng họp nhiều người.",
                                     fontSize = 12.sp,
                                     color = Color(0xFF8B949E),
                                 )
@@ -929,7 +933,7 @@ class MainActivity : ComponentActivity() {
                                     color = Color(0xFF8B949E),
                                 )
                                 Text(
-                                    "👥 Phòng họp & Trình chiếu: Nhiều người cùng vào — có Mic, Camera, Chat và chia sẻ màn hình.",
+                                    "👥 Phòng họp: Nhiều người cùng vào — có Mic, Camera, Chat, chia sẻ màn hình; Chủ phòng quản lý quyền.",
                                     fontSize = 12.sp,
                                     color = Color(0xFF8B949E),
                                 )
@@ -939,9 +943,9 @@ class MainActivity : ComponentActivity() {
                     ConsoleTab.ROOM -> {
                         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22))) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text("Tạo Phòng nhiều người (Mic · Cam · Chat)", fontWeight = FontWeight.SemiBold)
+                                Text("Tạo Phòng họp (Nhiều người · Mic · Cam · Chat)", fontWeight = FontWeight.SemiBold)
                                 Text(
-                                    "Cả Phòng họp và Trình chiếu đều hỗ trợ nhiều người cùng vào qua P2P.",
+                                    "Chủ phòng có toàn quyền quản lý quyền chia sẻ màn hình và tắt Mic/Cam thành viên ngay trong phòng.",
                                     fontSize = 12.sp,
                                     color = Color(0xFF8B949E),
                                 )
@@ -955,18 +959,13 @@ class MainActivity : ComponentActivity() {
                                 listOf(
                                     Triple(
                                         "meeting",
-                                        "👥 Phòng họp nhóm",
-                                        "Nhiều người nói chuyện (Mic/Cam/Chat), ai cũng có thể chia sẻ màn hình.",
-                                    ),
-                                    Triple(
-                                        "present",
-                                        "📽 Trình chiếu nhiều người",
-                                        "Nhiều người vào xem & trao đổi (Mic/Cam/Chat), mặc định chỉ Chủ phòng chia sẻ.",
+                                        "👥 Phòng họp",
+                                        "Họp nhóm hoặc trình chiếu — Chủ phòng tùy chỉnh quyền chia sẻ màn hình, Mic & Camera.",
                                     ),
                                     Triple(
                                         "remote_control",
-                                        "🖱 Hỗ trợ kỹ thuật nhóm",
-                                        "Phòng nhiều người có thể cấp quyền điều khiển chuột/phím từ xa.",
+                                        "🖱 Phòng hỗ trợ kỹ thuật",
+                                        "Phòng họp có thêm quyền điều khiển chuột/phím từ xa khi được cấp phép.",
                                     ),
                                 ).forEach { (m, cardTitle, cardDesc) ->
                                     val isSelected = roomMode == m
@@ -974,14 +973,13 @@ class MainActivity : ComponentActivity() {
                                         onClick = {
                                             roomMode = m
                                             val isDefaultTitle = roomTitle.isBlank() ||
+                                                roomTitle == "Phòng họp" ||
                                                 roomTitle == "Phòng họp nhóm" ||
-                                                roomTitle == "Phòng trình chiếu" ||
                                                 roomTitle == "Phòng hỗ trợ kỹ thuật"
                                             if (isDefaultTitle) {
                                                 roomTitle = when (m) {
-                                                    "present" -> "Phòng trình chiếu"
                                                     "remote_control" -> "Phòng hỗ trợ kỹ thuật"
-                                                    else -> "Phòng họp nhóm"
+                                                    else -> "Phòng họp"
                                                 }
                                             }
                                         },
@@ -1020,6 +1018,8 @@ class MainActivity : ComponentActivity() {
                                 )
                                 Button(
                                     onClick = {
+                                        preJoinMicWant.value = false
+                                        preJoinCamWant.value = false
                                         pendingPreJoinState.value = PendingPreJoin(
                                             coordUrl = coordUrl,
                                             title = roomTitle,
@@ -1033,7 +1033,6 @@ class MainActivity : ComponentActivity() {
                                 ) {
                                     Text(
                                         when (roomMode) {
-                                            "present" -> "📽 Tạo & Vào Phòng trình chiếu"
                                             "remote_control" -> "🖱 Tạo & Vào Phòng hỗ trợ"
                                             else -> "👥 Tạo & Vào Phòng họp"
                                         },
