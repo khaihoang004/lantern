@@ -23,6 +23,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -745,13 +746,13 @@ class MainActivity : ComponentActivity() {
                         selected = activeTab == ConsoleTab.CONNECT,
                         onClick = { activeTab = ConsoleTab.CONNECT },
                         icon = { Text("⚡", fontSize = 18.sp) },
-                        label = { Text("Kết nối") },
+                        label = { Text("Tham gia") },
                     )
                     NavigationBarItem(
                         selected = activeTab == ConsoleTab.ROOM,
                         onClick = { activeTab = ConsoleTab.ROOM },
                         icon = { Text("👥", fontSize = 18.sp) },
-                        label = { Text("Phòng họp") },
+                        label = { Text("Tạo phòng") },
                     )
                     NavigationBarItem(
                         selected = activeTab == ConsoleTab.SETTINGS,
@@ -801,7 +802,12 @@ class MainActivity : ComponentActivity() {
                     ConsoleTab.CONNECT -> {
                         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22))) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text("Vào máy PC hoặc Phòng họp (Không cần đăng nhập)", fontWeight = FontWeight.SemiBold)
+                                Text("Tham gia Kết nối 1-1 hoặc Phòng họp", fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "Tự nhận diện mã 9 số / QR của máy PC (1-1) hoặc Phòng họp & Trình chiếu nhiều người.",
+                                    fontSize = 12.sp,
+                                    color = Color(0xFF8B949E),
+                                )
                                 val digitCount = codeInput.count { it.isDigit() }
                                 val hasPartialCode = codeInput.isNotEmpty() && digitCount != 9
                                 OutlinedTextField(
@@ -914,11 +920,31 @@ class MainActivity : ComponentActivity() {
                                 Text(statusTextState.value, fontSize = 13.sp, color = Color(0xFF8B949E))
                             }
                         }
+                        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22))) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("Phân biệt 2 chế độ trên Lantern", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                Text(
+                                    "⚡ Kết nối 1-1: Xem hoặc điều khiển riêng 1 máy PC (cần PIN 6 số hoặc quét QR vé mời 1 lần).",
+                                    fontSize = 12.sp,
+                                    color = Color(0xFF8B949E),
+                                )
+                                Text(
+                                    "👥 Phòng họp & Trình chiếu: Nhiều người cùng vào — có Mic, Camera, Chat và chia sẻ màn hình.",
+                                    fontSize = 12.sp,
+                                    color = Color(0xFF8B949E),
+                                )
+                            }
+                        }
                     }
                     ConsoleTab.ROOM -> {
                         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22))) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text("Tạo Phòng họp mới từ Android", fontWeight = FontWeight.SemiBold)
+                                Text("Tạo Phòng nhiều người (Mic · Cam · Chat)", fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "Cả Phòng họp và Trình chiếu đều hỗ trợ nhiều người cùng vào qua P2P.",
+                                    fontSize = 12.sp,
+                                    color = Color(0xFF8B949E),
+                                )
                                 OutlinedTextField(
                                     value = roomTitle,
                                     onValueChange = { roomTitle = it.take(60) },
@@ -926,17 +952,63 @@ class MainActivity : ComponentActivity() {
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    listOf(
-                                        "meeting" to "Họp (Chỉ xem)",
-                                        "present" to "Trình chiếu",
-                                        "remote_control" to "Điều khiển",
-                                    ).forEach { (m, label) ->
-                                        FilterChip(
-                                            selected = roomMode == m,
-                                            onClick = { roomMode = m },
-                                            label = { Text(label, fontSize = 12.sp) },
-                                        )
+                                listOf(
+                                    Triple(
+                                        "meeting",
+                                        "👥 Phòng họp nhóm",
+                                        "Nhiều người nói chuyện (Mic/Cam/Chat), ai cũng có thể chia sẻ màn hình.",
+                                    ),
+                                    Triple(
+                                        "present",
+                                        "📽 Trình chiếu nhiều người",
+                                        "Nhiều người vào xem & trao đổi (Mic/Cam/Chat), mặc định chỉ Chủ phòng chia sẻ.",
+                                    ),
+                                    Triple(
+                                        "remote_control",
+                                        "🖱 Hỗ trợ kỹ thuật nhóm",
+                                        "Phòng nhiều người có thể cấp quyền điều khiển chuột/phím từ xa.",
+                                    ),
+                                ).forEach { (m, cardTitle, cardDesc) ->
+                                    val isSelected = roomMode == m
+                                    Surface(
+                                        onClick = {
+                                            roomMode = m
+                                            val isDefaultTitle = roomTitle.isBlank() ||
+                                                roomTitle == "Phòng họp nhóm" ||
+                                                roomTitle == "Phòng trình chiếu" ||
+                                                roomTitle == "Phòng hỗ trợ kỹ thuật"
+                                            if (isDefaultTitle) {
+                                                roomTitle = when (m) {
+                                                    "present" -> "Phòng trình chiếu"
+                                                    "remote_control" -> "Phòng hỗ trợ kỹ thuật"
+                                                    else -> "Phòng họp nhóm"
+                                                }
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (isSelected) Color(0xFF1F2D3D) else Color(0xFF1C2128),
+                                        border = BorderStroke(
+                                            width = if (isSelected) 1.5.dp else 1.dp,
+                                            color = if (isSelected) Color(0xFF58A6FF) else Color(0xFF30363D),
+                                        ),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                                        ) {
+                                            Text(
+                                                cardTitle,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontSize = 14.sp,
+                                                color = if (isSelected) Color(0xFF58A6FF) else Color(0xFFE6EDF3),
+                                            )
+                                            Text(
+                                                cardDesc,
+                                                fontSize = 12.sp,
+                                                color = Color(0xFF8B949E),
+                                            )
+                                        }
                                     }
                                 }
                                 OutlinedTextField(
@@ -959,7 +1031,14 @@ class MainActivity : ComponentActivity() {
                                     },
                                     modifier = Modifier.fillMaxWidth().height(48.dp),
                                 ) {
-                                    Text("Tạo & Vào Phòng ngay", fontWeight = FontWeight.Bold)
+                                    Text(
+                                        when (roomMode) {
+                                            "present" -> "📽 Tạo & Vào Phòng trình chiếu"
+                                            "remote_control" -> "🖱 Tạo & Vào Phòng hỗ trợ"
+                                            else -> "👥 Tạo & Vào Phòng họp"
+                                        },
+                                        fontWeight = FontWeight.Bold,
+                                    )
                                 }
                             }
                         }
