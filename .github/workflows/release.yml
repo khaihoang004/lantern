@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Install Linux media dependencies
@@ -54,20 +54,20 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
             git
-            mingw-w64-x86_64-rust
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-openssl
-            mingw-w64-x86_64-ffmpeg
-            mingw-w64-x86_64-SDL2
-            mingw-w64-x86_64-opus
+            mingw-w64-ucrt-x86_64-rust
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-ffmpeg
+            mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-opus
             zip
 
       - name: Fetch Moonlight C protocol sources
@@ -88,15 +88,15 @@ jobs:
             cp "target/release/${b}" dist/
           done
           # sdl2-compat's SDL2.dll calls LoadLibrary("SDL3.dll") in DllMain rather than static import,
-          # so copy SDL3.dll + core MinGW runtimes explicitly, then resolve all transitive DLL deps.
-          for extra_dll in /mingw64/bin/SDL3.dll /mingw64/bin/libwinpthread-1.dll /mingw64/bin/libgcc_s_seh-1.dll /mingw64/bin/libstdc++-6.dll; do
+          # so copy SDL3.dll + core UCRT64 runtimes explicitly, then resolve all transitive DLL deps.
+          for extra_dll in /ucrt64/bin/SDL3.dll /ucrt64/bin/libwinpthread-1.dll /ucrt64/bin/libgcc_s_seh-1.dll /ucrt64/bin/libstdc++-6.dll; do
             if [ -f "$extra_dll" ]; then
               cp -u "$extra_dll" dist/
             fi
           done
           for pass in 1 2 3 4; do
             before_cnt="$(ls -1 dist/*.dll 2>/dev/null | wc -l)"
-            ldd dist/*.exe dist/*.dll | awk '/\/mingw64\/bin\// {print $3}' | sort -u | xargs -r -I{} cp -u "{}" dist/
+            ldd dist/*.exe dist/*.dll | awk '/\/ucrt64\/bin\// {print $3}' | sort -u | xargs -r -I{} cp -u "{}" dist/
             after_cnt="$(ls -1 dist/*.dll 2>/dev/null | wc -l)"
             [ "$before_cnt" -eq "$after_cnt" ] && break
           done
@@ -106,7 +106,7 @@ jobs:
             echo "::error::SDL2.dll is sdl2-compat and requires SDL3.dll, but dist/SDL3.dll is missing!"
             exit 1
           fi
-          for ca in /mingw64/etc/ssl/cert.pem /mingw64/ssl/cert.pem /usr/ssl/cert.pem /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem; do
+          for ca in /ucrt64/etc/ssl/cert.pem /ucrt64/ssl/cert.pem /usr/ssl/cert.pem /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem; do
             if [ -f "$ca" ]; then
               cp -u "$ca" dist/cacert.pem
               break
@@ -165,8 +165,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -226,7 +226,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
