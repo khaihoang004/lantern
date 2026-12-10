@@ -225,10 +225,18 @@ class MainActivity : ComponentActivity() {
                 val tr = v.optString("transport")
                 val rtt = v.optInt("rtt_ms", 0)
                 Log.i("LanternMobile", "room_media_transport transport=$tr rtt=${rtt}ms")
-                transportState.value = if (tr == "p2p-udp") {
-                    "Phòng họp P2P UDP · ${rtt} ms"
-                } else {
-                    v.optString("error", "P2P thất bại")
+                when (tr) {
+                    "p2p-udp" -> {
+                        transportState.value = "Phòng họp P2P UDP · ${rtt} ms"
+                    }
+                    "p2p-connecting" -> {
+                        transportState.value = "Đang nối P2P UDP tới người chia sẻ..."
+                    }
+                    else -> {
+                        val err = v.optString("error", "P2P thất bại")
+                        transportState.value = err
+                        Toast.makeText(this, err, Toast.LENGTH_LONG).show()
+                    }
                 }
             }
             "room_chat" -> {

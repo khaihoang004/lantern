@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 
 use crate::{NetError, Result};
 
@@ -35,19 +35,16 @@ pub async fn punch_udp_candidates(
     session_token: &[u8; 16],
     overall_timeout: Duration,
 ) -> Result<PunchSuccess> {
-    if candidates.is_empty() {
-        return Err(NetError::NoReachableRoute);
-    }
-
     let deadline = Instant::now() + overall_timeout;
     let start = Instant::now();
     let mut backoff_ms = 20u64;
-    let mut buf = [0u8; 64];
+    let mut buf = [0u8; 256];
+    let mut learned_peers: Vec<SocketAddr> = Vec::new();
 
     while Instant::now() < deadline {
         let now_ms = start.elapsed().as_millis().min(u32::MAX as u128) as u32;
         let syn = build_punch_pkt(PUNCH_SYN, session_token, now_ms);
-        for &target in candidates {
+        for &target in candidates.iter().chain(learned_peers.iter()) {
             let _ = socket.send_to(&syn, target).await;
         }
 
@@ -55,7 +52,10 @@ pub async fn punch_udp_candidates(
         while Instant::now() < slice_end && Instant::now() < deadline {
             let rem = slice_end.saturating_duration_since(Instant::now());
             match timeout(rem, socket.recv_from(&mut buf)).await {
-                Ok(Ok((n, from))) if (n == 25 || n == 29) && &buf[..8] == PUNCH_MAGIC && &buf[9..25] == session_token => {
+                Ok(Ok((n, from))) => {
+                    if !((n == 25 || n == 29) && &buf[..8] == PUNCH_MAGIC && &buf[9..25] == session_token) {
+                        continue;
+                    }
                     let kind = buf[8];
                     let peer_tid = if n == 29 {
                         u32::from_be_bytes([buf[25], buf[26], buf[27], buf[28]])
@@ -63,6 +63,9 @@ pub async fn punch_udp_candidates(
                         0
                     };
                     if kind == PUNCH_SYN {
+                        if !candidates.contains(&from) && !learned_peers.contains(&from) && learned_peers.len() < 4 {
+                            learned_peers.push(from);
+                        }
                         let syn_ack = build_punch_pkt(PUNCH_SYN_ACK, session_token, peer_tid);
                         let _ = socket.send_to(&syn_ack, from).await;
                     } else if kind == PUNCH_SYN_ACK || kind == PUNCH_ACK {
@@ -83,7 +86,6 @@ pub async fn punch_udp_candidates(
                 _ => break,
             }
         }
-        sleep(Duration::from_millis(backoff_ms)).await;
         backoff_ms = (backoff_ms * 2).min(200);
     }
 
@@ -113,5 +115,29 @@ mod tests {
         assert_eq!(a.peer_addr, addr_b);
         assert_eq!(b.peer_addr, addr_a);
         assert!(a.rtt_ms < 250 && b.rtt_ms < 250);
+    }
+
+    #[tokio::test]
+    async fn punch_ignores_stray_packets_and_learns_asymmetric_peer_source() {
+        let sock_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock_noise = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+        let token = [0xCDu8; 16];
+
+        // Inject stray non-punch packet into sock_a right as punching starts.
+        sock_noise.send_to(b"STUN_LATE_REPLY", addr_a).await.unwrap();
+
+        // side B uses an asymmetric port not listed in side A's initial candidates.
+        let cand_a = [addr_a];
+        let (res_a, res_b) = tokio::join!(
+            punch_udp_candidates(&sock_a, &[], &token, Duration::from_secs(2)),
+            punch_udp_candidates(&sock_b, &cand_a, &token, Duration::from_secs(2)),
+        );
+        let a = res_a.expect("side A learns asymmetric peer from SYN");
+        let b = res_b.expect("side B completes punch");
+        assert_eq!(a.peer_addr, addr_b);
+        assert_eq!(b.peer_addr, addr_a);
     }
 }

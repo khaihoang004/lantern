@@ -286,8 +286,8 @@ pub(crate) async fn gather_udp_candidates(
         }
     }
     if consent.public_stun {
-        let stun = probe_stun_on_socket(sock, DEFAULT_STUN_SERVERS, Duration::from_millis(700)).await;
-        for sa in stun.mapped_addrs {
+        let stun = probe_stun_on_socket(sock, DEFAULT_STUN_SERVERS, Duration::from_millis(1000)).await;
+        for sa in stun.predicted_candidates() {
             if !cands.contains(&sa) {
                 cands.push(sa);
             }

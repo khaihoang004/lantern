@@ -605,70 +605,102 @@ fn spawn_room_viewer_p2p(
     let local_only = is_local_coord(&coord_url);
 
     tokio::spawn(async move {
-        let sock = match UdpSocket::bind("0.0.0.0:0").await {
-            Ok(s) => Arc::new(s),
-            Err(e) => {
-                emit_err(&*cb, &format!("Không mở được UDP P2P: {e}"));
+        cb.on_event_json(
+            &serde_json::json!({
+                "type": "room_media_transport",
+                "transport": "p2p-connecting",
+                "presenter_id": presenter_id,
+            })
+            .to_string(),
+        );
+
+        let mut connected: Option<(Arc<UdpSocket>, [u8; 16], String, lantern_net::punch::PunchSuccess)> = None;
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
                 return;
             }
-        };
-        let udp_candidates = gather_udp_candidates(&sock, local_only, public_stun).await;
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
+                    return;
+                }
+            }
 
-        let mut token = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut token);
-        let token_hex = hex::encode(token);
-        let key = derive_room_p2p_key(&room_code, &token_hex);
+            let sock = match UdpSocket::bind("0.0.0.0:0").await {
+                Ok(s) => Arc::new(s),
+                Err(e) => {
+                    last_err = format!("Không mở được UDP P2P: {e}");
+                    continue;
+                }
+            };
+            let udp_candidates = gather_udp_candidates(&sock, local_only, public_stun).await;
 
-        let (offer_tx, offer_rx) = oneshot::channel::<RoomP2pOffer>();
-        *pending_offer.lock().unwrap() = Some((token_hex.clone(), offer_tx));
+            let mut token = [0u8; 16];
+            rand::thread_rng().fill_bytes(&mut token);
+            let token_hex = hex::encode(token);
 
-        let hello = RoomP2pHello {
-            kind: "room_p2p_hello".to_string(),
-            target_id: presenter_id.clone(),
-            from_id: None,
-            session_token_hex: token_hex.clone(),
-            udp_candidates,
-        };
-        if to_peer_tx
-            .send(serde_json::to_string(&hello).unwrap())
+            let (offer_tx, offer_rx) = oneshot::channel::<RoomP2pOffer>();
+            *pending_offer.lock().unwrap() = Some((token_hex.clone(), offer_tx));
+
+            let hello = RoomP2pHello {
+                kind: "room_p2p_hello".to_string(),
+                target_id: presenter_id.clone(),
+                from_id: None,
+                session_token_hex: token_hex.clone(),
+                udp_candidates,
+            };
+            if to_peer_tx
+                .send(serde_json::to_string(&hello).unwrap())
+                .await
+                .is_err()
+            {
+                return;
+            }
+
+            let offer = match tokio::time::timeout(Duration::from_secs(8), offer_rx).await {
+                Ok(Ok(o)) => o,
+                _ => {
+                    *pending_offer.lock().unwrap() = None;
+                    last_err = "Hết thời gian chờ P2P từ người trình bày trong phòng.".to_string();
+                    continue;
+                }
+            };
+
+            if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
+                return;
+            }
+
+            match punch_udp_candidates(
+                &sock,
+                &offer.udp_candidates,
+                &token,
+                Duration::from_millis(5000),
+            )
             .await
-            .is_err()
-        {
-            return;
+            {
+                Ok(p) => {
+                    connected = Some((sock, token, token_hex, p));
+                    break;
+                }
+                Err(_) => {
+                    last_err = "Không kết nối được P2P UDP trực tiếp tới người trình bày (NAT/4G chặn).".to_string();
+                }
+            }
         }
 
-        let offer = match tokio::time::timeout(Duration::from_secs(5), offer_rx).await {
-            Ok(Ok(o)) => o,
-            _ => {
-                emit_err(
-                    &*cb,
-                    "Hết thời gian chờ P2P từ người trình bày trong phòng.",
-                );
-                return;
-            }
-        };
-
-        if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
+        let Some((sock, _token, token_hex, punch)) = connected else {
+            cb.on_event_json(
+                &serde_json::json!({
+                    "type": "room_media_transport",
+                    "transport": "p2p-failed",
+                    "error": last_err,
+                })
+                .to_string(),
+            );
             return;
-        }
-
-        let punch = match punch_udp_candidates(
-            &sock,
-            &offer.udp_candidates,
-            &token,
-            Duration::from_millis(3000),
-        )
-        .await
-        {
-            Ok(p) => p,
-            Err(_) => {
-                emit_err(
-                    &*cb,
-                    "Không kết nối được P2P UDP trực tiếp tới người trình bày (NAT/4G chặn).",
-                );
-                return;
-            }
         };
+        let key = derive_room_p2p_key(&room_code, &token_hex);
 
         if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
             return;
