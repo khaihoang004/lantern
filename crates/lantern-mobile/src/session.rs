@@ -4,10 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lantern_net::punch::{punch_dual_stack_candidates, punch_udp_candidates, DualPunchSuccess, PunchSockets};
+use lantern_net::punch::{punch_dual_stack_candidates, DualPunchSuccess, PunchSockets};
 use lantern_net::turn::{
-    probe_udp_path, should_prefer_turn, spawn_turn_udp_bridge, TurnAllocation, TurnConfig,
-    TurnCredentials, TurnResolveMode, SMART_PROBE_RTT_THRESHOLD_MS,
+    probe_udp_path, should_prefer_turn, TurnAllocation, TurnConfig, TurnCredentials,
+    TurnResolveMode, SMART_PROBE_RTT_THRESHOLD_MS,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -17,11 +17,12 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::net_io::{connect_ws, http_request, http_request_with_headers, WsMsg, WsReader};
 use crate::p2p_proto::{
-    agree_x25519_ephemeral, build_lp_packet, ct_eq_32, decrypt_ice_candidates,
-    decrypt_udp_packet, derive_room_p2p_key, derive_zk_material, encrypt_ice_candidates,
-    encrypt_udp_packet, gather_udp_candidates, generate_x25519_ephemeral, is_local_coord,
-    UdpFrameReassembler, DIR_CLIENT_TO_HOST, DIR_HOST_TO_CLIENT, LP_HEADER_LEN, LP_MAGIC,
-    PKT_CTRL, PKT_CTRL_ACK, PKT_FEC, PKT_KEEPALIVE, PKT_MEDIA,
+    agree_x25519_ephemeral, bind_and_verify_turn_relay, build_lp_packet, clamp_ctrl_json_bitrate,
+    ct_eq_32, decrypt_ice_candidates, decrypt_udp_packet, derive_room_p2p_key, derive_zk_material,
+    encrypt_ice_candidates, encrypt_udp_packet, gather_udp_candidates, generate_x25519_ephemeral,
+    is_local_coord, UdpFrameReassembler, WanReadyMsg, ZkChallengeMsg, ZkHelloMsg, ZkIceOfferMsg,
+    ZkTurnOfferMsg, ZkVerifyIceMsg, DIR_CLIENT_TO_HOST, DIR_HOST_TO_CLIENT, LP_HEADER_LEN,
+    LP_MAGIC, MAX_UDP_CHUNK_PAYLOAD, PKT_CTRL, PKT_CTRL_ACK, PKT_FEC, PKT_KEEPALIVE, PKT_MEDIA,
 };
 
 pub trait SessionCallback: Send + Sync + 'static {
@@ -70,47 +71,6 @@ pub struct CreateRoomParams {
 }
 
 #[derive(Serialize, Deserialize)]
-struct ZkHelloMsg {
-    #[serde(rename = "type")]
-    kind: String,
-    c_pub: String,
-    c_nonce: String,
-    #[serde(default)]
-    auth_mode: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct ZkChallengeMsg {
-    #[serde(rename = "type")]
-    kind: String,
-    h_pub: String,
-    h_nonce: String,
-    host_proof: String,
-}
-
-#[derive(Serialize, Deserialize)]
-struct ZkVerifyIceMsg {
-    #[serde(rename = "type")]
-    kind: String,
-    client_proof: String,
-    enc_ice_hex: String,
-}
-
-#[derive(Serialize, Deserialize)]
-struct ZkIceOfferMsg {
-    #[serde(rename = "type")]
-    kind: String,
-    enc_ice_hex: String,
-}
-
-#[derive(Serialize, Deserialize)]
-struct ZkTurnOfferMsg {
-    #[serde(rename = "type")]
-    kind: String,
-    enc_addr_hex: String,
-}
-
-#[derive(Serialize, Deserialize)]
 struct RoomP2pTurn {
     #[serde(rename = "type")]
     kind: String,
@@ -119,33 +79,6 @@ struct RoomP2pTurn {
     from_id: Option<String>,
     session_token_hex: String,
     relayed_addr: String,
-}
-
-fn clamp_ctrl_json_bitrate(txt: &str, max_kbps: u32) -> String {
-    let Ok(mut v) = serde_json::from_str::<Value>(txt) else {
-        return txt.to_string();
-    };
-    let t = v.get("t").and_then(|x| x.as_str()).unwrap_or("");
-    if t == "start" {
-        if let Some(br) = v.get("bitrate").and_then(|x| x.as_u64()) {
-            if br > max_kbps as u64 {
-                if let Some(obj) = v.as_object_mut() {
-                    obj.insert("bitrate".to_string(), Value::from(max_kbps));
-                }
-                return v.to_string();
-            }
-        }
-    } else if t == "abr" {
-        if let Some(br) = v.get("kbps").and_then(|x| x.as_u64()) {
-            if br > max_kbps as u64 {
-                if let Some(obj) = v.as_object_mut() {
-                    obj.insert("kbps".to_string(), Value::from(max_kbps));
-                }
-                return v.to_string();
-            }
-        }
-    }
-    txt.to_string()
 }
 
 async fn fetch_turn_credentials(cfg: &TurnConfig) -> Option<TurnCredentials> {
@@ -183,35 +116,6 @@ async fn fetch_turn_credentials(cfg: &TurnConfig) -> Option<TurnCredentials> {
             TurnCredentials::from_ice_servers_json(&raw)
         }
     }
-}
-
-async fn bind_and_verify_turn_relay(
-    mut alloc: TurnAllocation,
-    peer_relayed: SocketAddr,
-    punch_token: &[u8; 16],
-    cancel: Arc<AtomicBool>,
-) -> Option<(Arc<UdpSocket>, SocketAddr, u32)> {
-    if alloc
-        .bind_peer_channel(peer_relayed, 0x4000, Duration::from_secs(3))
-        .await
-        .is_err()
-    {
-        return None;
-    }
-    let bridge = spawn_turn_udp_bridge(alloc, peer_relayed, 0x4000, cancel).await.ok()?;
-    let cands = [bridge.bridge_addr];
-    let res = punch_udp_candidates(&bridge.app_sock, &cands, punch_token, Duration::from_secs(4))
-        .await
-        .ok()?;
-    Some((bridge.app_sock, bridge.bridge_addr, res.rtt_ms))
-}
-
-#[derive(Serialize, Deserialize)]
-struct WanReadyMsg {
-    #[serde(rename = "type")]
-    kind: String,
-    transport: String,
-    rtt_ms: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -256,8 +160,6 @@ pub struct OutboundMediaFrame {
     pub ts_us: u64,
     pub data: Arc<[u8]>,
 }
-
-const MAX_UDP_CHUNK_PAYLOAD: usize = 1160;
 
 struct ActiveSession {
     cancel: Arc<AtomicBool>,

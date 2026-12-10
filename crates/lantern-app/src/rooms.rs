@@ -1492,9 +1492,9 @@ fn spawn_room_mesh_peer(
                             }
                         } else if pt.len() >= LP_HEADER_LEN && &pt[..2] == LP_MAGIC && (pt[2] == PKT_MEDIA || pt[2] == PKT_FEC) {
                             let frame_opt = if pt[2] == PKT_MEDIA {
-                                reasm.push_media_chunk(&pt)
+                                reasm.push_media_chunk_wire(&pt)
                             } else {
-                                reasm.push_fec_chunk(&pt)
+                                reasm.push_fec_chunk_wire(&pt)
                             };
                             if let Some(frame_bytes) = frame_opt {
                                 if frame_bytes.len() > 12 {

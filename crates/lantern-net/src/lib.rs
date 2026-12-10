@@ -3,6 +3,7 @@ pub mod ctrl_arq;
 pub mod discovery;
 pub mod fec;
 pub mod interfaces;
+pub mod lp_proto;
 pub mod portmap;
 pub mod punch;
 pub mod race;
