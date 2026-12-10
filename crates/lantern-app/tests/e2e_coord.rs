@@ -88,9 +88,9 @@ async fn coordinator_9_digit_register_wrong_pin_and_connect_pair() {
     let access_pin = reg_json["accessPin"].as_str().unwrap().to_string();
     assert_eq!(device_code.len(), 9);
     assert!(device_code.chars().all(|c| c.is_ascii_digit()));
-    assert_eq!(access_pin.len(), 4);
+    assert_eq!(access_pin.len(), 6);
 
-    let wrong_pin = if access_pin == "0000" { "9999" } else { "0000" };
+    let wrong_pin = if access_pin == "000000" { "999999" } else { "000000" };
     let (st, err_json) = test_post_json(
         app_addr,
         "/api/connect-code",

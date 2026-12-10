@@ -58,6 +58,7 @@ struct WsQuery {
     role: Option<String>,
     secret: Option<String>,
     pin: Option<String>,
+    blind: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -187,7 +188,7 @@ async fn mock_coord_ws(
         if q.secret.as_deref() != Some(&t.host_secret) {
             return (StatusCode::FORBIDDEN, "Bad host secret").into_response();
         }
-    } else if q.pin.as_deref() != Some(&t.pin) {
+    } else if q.blind.as_deref() != Some("1") && q.pin.as_deref() != Some(&t.pin) {
         return (StatusCode::UNAUTHORIZED, "Invalid PIN").into_response();
     }
 
@@ -462,7 +463,7 @@ async fn wan_hybrid_p2p_udp_and_wss_relay_fallback_e2e() {
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     // 1. Wrong PIN must be rejected with 401
-    let wrong_pin = if access_pin == "0000" { "9999" } else { "0000" };
+    let wrong_pin = if access_pin == "000000" { "999999" } else { "000000" };
     let (st, _) = post_json(
         app_addr,
         "/api/connect-code",
