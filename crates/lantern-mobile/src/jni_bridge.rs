@@ -161,6 +161,26 @@ pub extern "system" fn Java_com_lanternstream_android_LanternNative_sendJson(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_lanternstream_android_LanternNative_sendMediaFrame(
+    env: JNIEnv,
+    _cls: JClass,
+    kind: jint,
+    flags: jint,
+    codec: jint,
+    ts_us: jni::sys::jlong,
+    data: JByteArray,
+) -> jni::sys::jboolean {
+    let Ok(bytes) = env.convert_byte_array(data) else {
+        return 0;
+    };
+    if engine().send_media_frame(kind as u8, flags as u8, codec as u8, ts_us as u64, &bytes) {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_lanternstream_android_LanternNative_disconnect(
     _env: JNIEnv,
     _cls: JClass,

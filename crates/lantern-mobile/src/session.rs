@@ -9,7 +9,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::net_io::{connect_ws, http_request, WsMsg, WsReader};
 use crate::p2p_proto::{
@@ -126,6 +126,17 @@ struct RoomP2pReady {
     rtt_ms: u32,
 }
 
+#[derive(Clone)]
+pub struct OutboundMediaFrame {
+    pub kind: u8,
+    pub flags: u8,
+    pub codec: u8,
+    pub ts_us: u64,
+    pub data: Arc<[u8]>,
+}
+
+const MAX_UDP_CHUNK_PAYLOAD: usize = 1160;
+
 struct ActiveSession {
     cancel: Arc<AtomicBool>,
     to_peer_tx: mpsc::Sender<String>,
@@ -134,6 +145,7 @@ struct ActiveSession {
 pub struct MobileEngine {
     rt: tokio::runtime::Runtime,
     active: Mutex<Option<ActiveSession>>,
+    local_media_tx: broadcast::Sender<OutboundMediaFrame>,
 }
 
 impl MobileEngine {
@@ -143,9 +155,11 @@ impl MobileEngine {
             .enable_all()
             .build()
             .map_err(|e| format!("Tokio runtime init failed: {e}"))?;
+        let (local_media_tx, _) = broadcast::channel(128);
         Ok(Self {
             rt,
             active: Mutex::new(None),
+            local_media_tx,
         })
     }
 
@@ -164,6 +178,27 @@ impl MobileEngine {
         }
     }
 
+    pub fn send_media_frame(
+        &self,
+        kind: u8,
+        flags: u8,
+        codec: u8,
+        ts_us: u64,
+        data: &[u8],
+    ) -> bool {
+        if self.active.lock().unwrap().is_none() || data.is_empty() {
+            return false;
+        }
+        let _ = self.local_media_tx.send(OutboundMediaFrame {
+            kind,
+            flags,
+            codec,
+            ts_us,
+            data: Arc::from(data),
+        });
+        true
+    }
+
     pub fn smart_join(&self, params: JoinParams, cb: Arc<dyn SessionCallback>) {
         self.disconnect();
         let clean_code: String = params.code.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -180,9 +215,10 @@ impl MobileEngine {
 
         let mut norm_params = params;
         norm_params.code = clean_code;
+        let local_media_tx = self.local_media_tx.clone();
 
         self.rt.spawn(async move {
-            run_smart_join(norm_params, cancel, to_peer_tx, to_peer_rx, cb).await;
+            run_smart_join(norm_params, cancel, to_peer_tx, to_peer_rx, local_media_tx, cb).await;
         });
     }
 
@@ -194,9 +230,10 @@ impl MobileEngine {
             cancel: Arc::clone(&cancel),
             to_peer_tx: to_peer_tx.clone(),
         });
+        let local_media_tx = self.local_media_tx.clone();
 
         self.rt.spawn(async move {
-            run_create_room(params, cancel, to_peer_tx, to_peer_rx, cb).await;
+            run_create_room(params, cancel, to_peer_tx, to_peer_rx, local_media_tx, cb).await;
         });
     }
 }
@@ -247,6 +284,7 @@ async fn run_smart_join(
     cancel: Arc<AtomicBool>,
     to_peer_tx: mpsc::Sender<String>,
     to_peer_rx: mpsc::Receiver<String>,
+    local_media_tx: broadcast::Sender<OutboundMediaFrame>,
     cb: Arc<dyn SessionCallback>,
 ) {
     let base = params.coord_url.trim().trim_end_matches('/');
@@ -269,6 +307,7 @@ async fn run_smart_join(
                         cancel,
                         to_peer_tx,
                         to_peer_rx,
+                        local_media_tx,
                         cb,
                     )
                     .await;
@@ -290,6 +329,7 @@ async fn run_create_room(
     cancel: Arc<AtomicBool>,
     to_peer_tx: mpsc::Sender<String>,
     to_peer_rx: mpsc::Receiver<String>,
+    local_media_tx: broadcast::Sender<OutboundMediaFrame>,
     cb: Arc<dyn SessionCallback>,
 ) {
     let base = params.coord_url.trim().trim_end_matches('/');
@@ -353,6 +393,7 @@ async fn run_create_room(
         cancel,
         to_peer_tx,
         to_peer_rx,
+        local_media_tx,
         cb,
     )
     .await;
@@ -911,6 +952,7 @@ fn spawn_mobile_room_mesh_peer(
     req_fps: u32,
     req_bitrate: u32,
     to_peer_tx: mpsc::Sender<String>,
+    local_media_tx: broadcast::Sender<OutboundMediaFrame>,
     pending_offers: &MobilePendingOffers,
     mesh_peers: &MobileMeshPeersMap,
     mesh_rtts: Arc<Mutex<HashMap<String, u32>>>,
@@ -1168,6 +1210,8 @@ fn spawn_mobile_room_mesh_peer(
         let mut abr = lantern_net::abr::AbrController::new(req_bitrate.clamp(800, 50_000));
         let ping_base = Instant::now();
         let mut pending_ping: Option<(u64, Instant)> = None;
+        let mut out_rx = local_media_tx.subscribe();
+        let mut out_frame_id = 1u32;
         let mut seq = 1u64;
         let mut buf = [0u8; 4096];
         let mut keepalive = tokio::time::interval(Duration::from_secs(2));
@@ -1241,11 +1285,46 @@ fn spawn_mobile_room_mesh_peer(
                                             &frame.payload,
                                         );
                                     }
+                                } else if frame.kind == 3 || frame.kind == 4 {
+                                    cb.on_media_frame(
+                                        frame.kind,
+                                        frame.flags,
+                                        frame.codec,
+                                        frame.ts_us,
+                                        &frame.payload,
+                                    );
                                 }
                             }
                         }
                     }
                 }
+                out_res = out_rx.recv() => match out_res {
+                    Ok(frame) => {
+                        let fid = out_frame_id;
+                        out_frame_id = out_frame_id.wrapping_add(1);
+                        let chunks: Vec<&[u8]> = frame.data.chunks(MAX_UDP_CHUNK_PAYLOAD).collect();
+                        let total = chunks.len().max(1) as u16;
+                        for (idx, chunk) in chunks.into_iter().enumerate() {
+                            let lp = build_lp_packet(
+                                PKT_MEDIA,
+                                frame.flags,
+                                fid,
+                                idx as u16,
+                                total,
+                                frame.kind,
+                                frame.codec,
+                                frame.ts_us,
+                                chunk,
+                            );
+                            if let Some(enc) = encrypt_udp_packet(&key, send_dir, seq, &lp) {
+                                seq += 1;
+                                let _ = sock.send_to(&enc, peer_addr).await;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
                 _ = abr_tick.tick() => {
                     let snap = reasm.take_loss_snapshot();
                     if active_presenter.lock().unwrap().as_deref() == Some(peer_id.as_str()) {
@@ -1298,6 +1377,7 @@ async fn run_room_client(
     cancel: Arc<AtomicBool>,
     to_peer_tx: mpsc::Sender<String>,
     mut to_peer_rx: mpsc::Receiver<String>,
+    local_media_tx: broadcast::Sender<OutboundMediaFrame>,
     cb: Arc<dyn SessionCallback>,
 ) {
     let name = if display_name.trim().is_empty() {
@@ -1369,6 +1449,7 @@ async fn run_room_client(
                                             req_fps,
                                             req_bitrate,
                                             to_peer_tx.clone(),
+                                            local_media_tx.clone(),
                                             &pending_mesh_offers,
                                             &mesh_peers,
                                             Arc::clone(&mesh_rtts),
@@ -1463,6 +1544,7 @@ async fn run_room_client(
                                                     req_fps,
                                                     req_bitrate,
                                                     to_peer_tx.clone(),
+                                                    local_media_tx.clone(),
                                                     &pending_mesh_offers,
                                                     &mesh_peers,
                                                     Arc::clone(&mesh_rtts),

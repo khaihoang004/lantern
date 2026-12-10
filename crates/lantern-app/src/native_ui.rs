@@ -818,6 +818,10 @@ impl LanternDesktopApp {
                                         *f_clone.toast.lock().unwrap() = Some(format!(
                                             "P2P UDP trực tiếp ({rtt} ms) — 0 media qua Coordinator"
                                         ));
+                                    } else if transport == "p2p-connecting" {
+                                        *f_clone.toast.lock().unwrap() = Some(
+                                            "Đang mở kênh P2P UDP phòng họp...".to_string(),
+                                        );
                                     } else {
                                         let err = v
                                             .get("error")
