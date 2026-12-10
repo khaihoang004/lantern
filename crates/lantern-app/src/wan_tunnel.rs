@@ -27,6 +27,7 @@ pub(crate) const LP_MAGIC: &[u8; 2] = b"LP";
 pub(crate) const PKT_MEDIA: u8 = 1;
 pub(crate) const PKT_CTRL: u8 = 2;
 pub(crate) const PKT_KEEPALIVE: u8 = 3;
+pub(crate) const PKT_CTRL_ACK: u8 = 4;
 pub(crate) const LP_HEADER_LEN: usize = 22;
 pub(crate) const MAX_UDP_CHUNK_PAYLOAD: usize = 1160;
 pub(crate) const DIR_HOST_TO_CLIENT: u32 = 1;
@@ -539,15 +540,20 @@ fn spawn_host_p2p_udp_pump(
     }
     let tx_seq = Arc::new(AtomicU64::new(1));
     let (reply_tx, mut reply_rx) = mpsc::channel::<String>(32);
+    let peer_addr_shared = Arc::new(Mutex::new(peer_addr));
 
-    // Control receiver + UDP keepalive + reply sender
+    // Control receiver + Selective Mini-ARQ + AEAD-verified roaming + UDP keepalive + reply sender
     let st_rx = state.clone();
     let sock_rx = Arc::clone(&sock);
     let seq_rx = Arc::clone(&tx_seq);
     let cancel_rx = Arc::clone(&session_cancel);
+    let peer_addr_rx = Arc::clone(&peer_addr_shared);
     tokio::spawn(async move {
         let mut buf = [0u8; 4096];
         let mut keepalive = tokio::time::interval(Duration::from_secs(2));
+        let mut arq_tick = tokio::time::interval(Duration::from_millis(25));
+        let mut ctrl_rx = lantern_net::ctrl_arq::CtrlArqReceiver::new();
+        let mut ctrl_tx = lantern_net::ctrl_arq::CtrlArqSender::new();
         let mut last_rx = Instant::now();
         while !cancel_rx.load(Ordering::Acquire) {
             tokio::select! {
@@ -564,28 +570,98 @@ fn spawn_host_p2p_udp_pump(
                     }
                     if let Some(pt) = decrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, pkt) {
                         last_rx = Instant::now();
-                        if pt.len() >= LP_HEADER_LEN && &pt[..2] == LP_MAGIC && pt[2] == PKT_CTRL {
-                            if let Ok(txt) = std::str::from_utf8(&pt[LP_HEADER_LEN..]) {
-                                if serde_json::from_str::<serde_json::Value>(txt)
-                                    .ok()
-                                    .and_then(|v| v.get("t").and_then(|x| x.as_str()).map(|s| s == "bye"))
-                                    .unwrap_or(false)
-                                {
-                                    cancel_rx.store(true, Ordering::Release);
-                                    break;
+                        {
+                            let mut cur = peer_addr_rx.lock().unwrap();
+                            if *cur != from {
+                                *cur = from;
+                            }
+                        }
+                        if pt.len() >= LP_HEADER_LEN && &pt[..2] == LP_MAGIC {
+                            match pt[2] {
+                                PKT_CTRL => {
+                                    let cseq = u32::from_be_bytes([pt[4], pt[5], pt[6], pt[7]]);
+                                    if let Ok(txt) = std::str::from_utf8(&pt[LP_HEADER_LEN..]) {
+                                        let (delivered, (cum_ack, sack_mask)) =
+                                            ctrl_rx.on_packet(cseq, txt.to_string(), Instant::now());
+                                        if cseq > 0 {
+                                            let lp_ack = build_lp_packet(
+                                                PKT_CTRL_ACK,
+                                                0,
+                                                cum_ack,
+                                                0,
+                                                1,
+                                                0,
+                                                0,
+                                                sack_mask,
+                                                &[],
+                                            );
+                                            let seq = seq_rx.fetch_add(1, Ordering::Relaxed);
+                                            if let Some(enc) = encrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, seq, &lp_ack) {
+                                                let _ = sock_rx.send_to(&enc, from).await;
+                                            }
+                                        }
+                                        let view_only = st_rx.policy.lock().unwrap().strict_mode;
+                                        let mut bye = false;
+                                        for item in delivered {
+                                            if serde_json::from_str::<serde_json::Value>(&item)
+                                                .ok()
+                                                .and_then(|v| v.get("t").and_then(|x| x.as_str()).map(|s| s == "bye"))
+                                                .unwrap_or(false)
+                                            {
+                                                bye = true;
+                                                break;
+                                            }
+                                            ws::handle_browser_cmd(&st_rx, &item, &reply_tx, view_only);
+                                        }
+                                        if bye {
+                                            cancel_rx.store(true, Ordering::Release);
+                                            break;
+                                        }
+                                    }
                                 }
-                                let view_only = st_rx.policy.lock().unwrap().strict_mode;
-                                ws::handle_browser_cmd(&st_rx, txt, &reply_tx, view_only);
+                                PKT_CTRL_ACK => {
+                                    let cum_ack = u32::from_be_bytes([pt[4], pt[5], pt[6], pt[7]]);
+                                    let sack_mask = u64::from_le_bytes(
+                                        pt[14..22].try_into().unwrap_or([0u8; 8]),
+                                    );
+                                    ctrl_tx.on_ack(cum_ack, sack_mask);
+                                }
+                                _ => {}
                             }
                         }
                     }
                 }
                 maybe_rep = reply_rx.recv() => {
                     let Some(txt) = maybe_rep else { break; };
-                    let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, txt.as_bytes());
+                    let now = Instant::now();
+                    let cseq = if lantern_net::ctrl_arq::is_reliable_ctrl_json(&txt) {
+                        ctrl_tx.enqueue(txt.clone(), now)
+                    } else {
+                        0
+                    };
+                    let lp = build_lp_packet(PKT_CTRL, 0, cseq, 0, 1, 0, 0, 0, txt.as_bytes());
                     let seq = seq_rx.fetch_add(1, Ordering::Relaxed);
+                    let cur_peer = *peer_addr_rx.lock().unwrap();
                     if let Some(enc) = encrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, seq, &lp) {
-                        let _ = sock_rx.send_to(&enc, peer_addr).await;
+                        let _ = sock_rx.send_to(&enc, cur_peer).await;
+                    }
+                }
+                _ = arq_tick.tick() => {
+                    let now = Instant::now();
+                    let cur_peer = *peer_addr_rx.lock().unwrap();
+                    for (cseq, payload) in ctrl_tx.poll_retransmits(now) {
+                        let lp = build_lp_packet(PKT_CTRL, 0, cseq, 0, 1, 0, 0, 0, payload.as_bytes());
+                        let seq = seq_rx.fetch_add(1, Ordering::Relaxed);
+                        if let Some(enc) = encrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, seq, &lp) {
+                            let _ = sock_rx.send_to(&enc, cur_peer).await;
+                        }
+                    }
+                    let flushed = ctrl_rx.flush_stale_gap(now);
+                    if !flushed.is_empty() {
+                        let view_only = st_rx.policy.lock().unwrap().strict_mode;
+                        for item in flushed {
+                            ws::handle_browser_cmd(&st_rx, &item, &reply_tx, view_only);
+                        }
                     }
                 }
                 _ = keepalive.tick() => {
@@ -595,8 +671,9 @@ fn spawn_host_p2p_udp_pump(
                     }
                     let lp = build_lp_packet(PKT_KEEPALIVE, 0, 0, 0, 1, 0, 0, 0, &[]);
                     let seq = seq_rx.fetch_add(1, Ordering::Relaxed);
+                    let cur_peer = *peer_addr_rx.lock().unwrap();
                     if let Some(enc) = encrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, seq, &lp) {
-                        let _ = sock_rx.send_to(&enc, peer_addr).await;
+                        let _ = sock_rx.send_to(&enc, cur_peer).await;
                     }
                 }
             }
@@ -604,12 +681,14 @@ fn spawn_host_p2p_udp_pump(
         // Best-effort goodbye packet on exit so remote peer stops cleanly without waiting 12s
         let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, br#"{"t":"bye"}"#);
         let seq = seq_rx.fetch_add(1, Ordering::Relaxed);
+        let cur_peer = *peer_addr_rx.lock().unwrap();
         if let Some(enc) = encrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, seq, &lp) {
-            let _ = sock_rx.send_to(&enc, peer_addr).await;
+            let _ = sock_rx.send_to(&enc, cur_peer).await;
         }
     });
 
     // Media sender over AES-128-GCM chunked UDP
+    let peer_addr_tx = Arc::clone(&peer_addr_shared);
     tokio::spawn(async move {
         let mut rx = state.web_tx.subscribe();
         let mut frame_id = 1u32;
@@ -633,6 +712,7 @@ fn spawn_host_p2p_udp_pump(
                         frame_id = frame_id.wrapping_add(1);
                         let chunks: Vec<&[u8]> = frame.data.chunks(MAX_UDP_CHUNK_PAYLOAD).collect();
                         let total = chunks.len().max(1) as u16;
+                        let cur_peer = *peer_addr_tx.lock().unwrap();
                         for (idx, chunk) in chunks.into_iter().enumerate() {
                             let lp = build_lp_packet(
                                 PKT_MEDIA,
@@ -647,7 +727,7 @@ fn spawn_host_p2p_udp_pump(
                             );
                             let seq = tx_seq.fetch_add(1, Ordering::Relaxed);
                             if let Some(enc) = encrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, seq, &lp) {
-                                let _ = sock.send_to(&enc, peer_addr).await;
+                                let _ = sock.send_to(&enc, cur_peer).await;
                             }
                         }
                     }
@@ -1316,15 +1396,18 @@ pub async fn connect_wan_hybrid(
 
     let from_tx = from_remote_tx.clone();
     let cancel_bg = Arc::clone(&cancel);
-    let peer_addr = punch.peer_addr;
+    let mut peer_addr = punch.peer_addr;
     tokio::spawn(async move {
         let mut reasm = UdpFrameReassembler::new();
         let mut abr = lantern_net::abr::AbrController::new(6_000);
+        let mut ctrl_tx = lantern_net::ctrl_arq::CtrlArqSender::new();
+        let mut ctrl_rx = lantern_net::ctrl_arq::CtrlArqReceiver::new();
         let ping_base = Instant::now();
         let mut pending_ping: Option<(u64, Instant)> = None;
         let mut seq = 1u64;
         let mut buf = [0u8; 4096];
         let mut keepalive = tokio::time::interval(Duration::from_secs(2));
+        let mut arq_tick = tokio::time::interval(Duration::from_millis(25));
         let mut abr_tick = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_millis(500),
             Duration::from_millis(500),
@@ -1345,6 +1428,9 @@ pub async fn connect_wan_hybrid(
                     }
                     if let Some(pt) = decrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, pkt) {
                         last_rx = Instant::now();
+                        if peer_addr != from {
+                            peer_addr = from;
+                        }
                         if pt.len() >= LP_HEADER_LEN && &pt[..2] == LP_MAGIC {
                             match pt[2] {
                                 PKT_MEDIA => {
@@ -1353,28 +1439,66 @@ pub async fn connect_wan_hybrid(
                                     }
                                 }
                                 PKT_CTRL => {
+                                    let cseq = u32::from_be_bytes([pt[4], pt[5], pt[6], pt[7]]);
                                     if let Ok(txt) = std::str::from_utf8(&pt[LP_HEADER_LEN..]) {
-                                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(txt) {
-                                            match v.get("t").and_then(|x| x.as_str()) {
-                                                Some("bye") => break,
-                                                Some("pong") => {
-                                                    if let Some(ts) = v.get("ts").and_then(|x| {
-                                                        x.as_u64().or_else(|| x.as_f64().map(|f| f as u64))
-                                                    }) {
-                                                        if let Some((exp_ts, sent_at)) = pending_ping {
-                                                            if ts == exp_ts {
-                                                                let rtt_ms = sent_at.elapsed().as_millis() as u32;
-                                                                abr.on_rtt_sample(rtt_ms, Instant::now());
-                                                                pending_ping = None;
+                                        let (delivered, (cum_ack, sack_mask)) =
+                                            ctrl_rx.on_packet(cseq, txt.to_string(), Instant::now());
+                                        if cseq > 0 {
+                                            let lp_ack = build_lp_packet(
+                                                PKT_CTRL_ACK,
+                                                0,
+                                                cum_ack,
+                                                0,
+                                                1,
+                                                0,
+                                                0,
+                                                sack_mask,
+                                                &[],
+                                            );
+                                            if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp_ack) {
+                                                seq += 1;
+                                                let _ = sock.send_to(&enc, peer_addr).await;
+                                            }
+                                        }
+                                        let mut bye = false;
+                                        for item in delivered {
+                                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&item) {
+                                                match v.get("t").and_then(|x| x.as_str()) {
+                                                    Some("bye") => {
+                                                        bye = true;
+                                                        break;
+                                                    }
+                                                    Some("pong") => {
+                                                        if let Some(ts) = v.get("ts").and_then(|x| {
+                                                            x.as_u64().or_else(|| x.as_f64().map(|f| f as u64))
+                                                        }) {
+                                                            if let Some((exp_ts, sent_at)) = pending_ping {
+                                                                if ts == exp_ts {
+                                                                    let now = Instant::now();
+                                                                    let rtt_ms = sent_at.elapsed().as_millis() as u32;
+                                                                    abr.on_rtt_sample(rtt_ms, now);
+                                                                    ctrl_tx.update_rtt(rtt_ms);
+                                                                    pending_ping = None;
+                                                                }
                                                             }
                                                         }
                                                     }
+                                                    _ => {}
                                                 }
-                                                _ => {}
                                             }
+                                            let _ = from_tx.send(RemoteWsMsg::Text(item));
                                         }
-                                        let _ = from_tx.send(RemoteWsMsg::Text(txt.to_string()));
+                                        if bye {
+                                            break;
+                                        }
                                     }
+                                }
+                                PKT_CTRL_ACK => {
+                                    let cum_ack = u32::from_be_bytes([pt[4], pt[5], pt[6], pt[7]]);
+                                    let sack_mask = u64::from_le_bytes(
+                                        pt[14..22].try_into().unwrap_or([0u8; 8]),
+                                    );
+                                    ctrl_tx.on_ack(cum_ack, sack_mask);
                                 }
                                 _ => {}
                             }
@@ -1390,10 +1514,28 @@ pub async fn connect_wan_hybrid(
                             }
                         }
                     }
-                    let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, txt.as_bytes());
+                    let cseq = if lantern_net::ctrl_arq::is_reliable_ctrl_json(&txt) {
+                        ctrl_tx.enqueue(txt.clone(), Instant::now())
+                    } else {
+                        0
+                    };
+                    let lp = build_lp_packet(PKT_CTRL, 0, cseq, 0, 1, 0, 0, 0, txt.as_bytes());
                     if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
                         seq += 1;
                         let _ = sock.send_to(&enc, peer_addr).await;
+                    }
+                }
+                _ = arq_tick.tick() => {
+                    let now = Instant::now();
+                    for (cseq, payload) in ctrl_tx.poll_retransmits(now) {
+                        let lp = build_lp_packet(PKT_CTRL, 0, cseq, 0, 1, 0, 0, 0, payload.as_bytes());
+                        if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
+                            seq += 1;
+                            let _ = sock.send_to(&enc, peer_addr).await;
+                        }
+                    }
+                    for item in ctrl_rx.flush_stale_gap(now) {
+                        let _ = from_tx.send(RemoteWsMsg::Text(item));
                     }
                 }
                 _ = abr_tick.tick() => {
@@ -1410,14 +1552,17 @@ pub async fn connect_wan_hybrid(
                     let dec = abr.on_interval(reasm.take_loss_snapshot(), now);
                     if let Some(kbps) = dec.new_bitrate_kbps {
                         let abr_txt = format!(r#"{{"t":"abr","kbps":{kbps}}}"#);
-                        let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, abr_txt.as_bytes());
+                        let cseq = ctrl_tx.enqueue(abr_txt.clone(), now);
+                        let lp = build_lp_packet(PKT_CTRL, 0, cseq, 0, 1, 0, 0, 0, abr_txt.as_bytes());
                         if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
                             seq += 1;
                             let _ = sock.send_to(&enc, peer_addr).await;
                         }
                     }
                     if dec.request_idr {
-                        let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, br#"{"t":"idr"}"#);
+                        let idr_txt = r#"{"t":"idr"}"#;
+                        let cseq = ctrl_tx.enqueue(idr_txt.to_string(), now);
+                        let lp = build_lp_packet(PKT_CTRL, 0, cseq, 0, 1, 0, 0, 0, idr_txt.as_bytes());
                         if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
                             seq += 1;
                             let _ = sock.send_to(&enc, peer_addr).await;
