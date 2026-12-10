@@ -5,9 +5,9 @@ use std::time::Duration;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Nonce};
 use lantern_net::interfaces::{list_ranked_interfaces, InterfaceKind};
+use lantern_net::punch::PunchSockets;
 use lantern_net::stun::{probe_stun_on_socket, DEFAULT_STUN_SERVERS};
 use sha2::{Digest, Sha256};
-use tokio::net::UdpSocket;
 
 pub const LP_MAGIC: &[u8; 2] = b"LP";
 pub const PKT_MEDIA: u8 = 1;
@@ -192,31 +192,46 @@ impl UdpFrameReassembler {
 }
 
 pub async fn gather_udp_candidates(
-    sock: &UdpSocket,
+    sockets: &PunchSockets,
     local_only: bool,
     public_stun: bool,
 ) -> Vec<SocketAddr> {
-    let Ok(local_addr) = sock.local_addr() else {
+    let Ok(local_v4) = sockets.v4.local_addr() else {
         return Vec::new();
     };
-    let port = local_addr.port();
+    let port_v4 = local_v4.port();
+    let port_v6 = sockets.v6.as_ref().and_then(|s| s.local_addr().ok()).map(|a| a.port());
     let mut cands = Vec::new();
     if local_only {
-        cands.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+        cands.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port_v4));
         return cands;
     }
     for iface in list_ranked_interfaces() {
-        if iface.kind == InterfaceKind::PhysicalLan {
-            if let IpAddr::V4(v4) = iface.ip {
-                let sa = SocketAddr::new(IpAddr::V4(v4), port);
+        if !matches!(
+            iface.kind,
+            InterfaceKind::PhysicalLan | InterfaceKind::PublicIpv4 | InterfaceKind::GlobalIpv6
+        ) {
+            continue;
+        }
+        match iface.ip {
+            IpAddr::V4(v4) => {
+                let sa = SocketAddr::new(IpAddr::V4(v4), port_v4);
                 if !cands.contains(&sa) {
                     cands.push(sa);
+                }
+            }
+            IpAddr::V6(v6) => {
+                if let Some(p6) = port_v6 {
+                    let sa = SocketAddr::new(IpAddr::V6(v6), p6);
+                    if !cands.contains(&sa) {
+                        cands.push(sa);
+                    }
                 }
             }
         }
     }
     if public_stun {
-        let stun = probe_stun_on_socket(sock, DEFAULT_STUN_SERVERS, Duration::from_millis(1000)).await;
+        let stun = probe_stun_on_socket(&sockets.v4, DEFAULT_STUN_SERVERS, Duration::from_millis(900)).await;
         for sa in stun.predicted_candidates() {
             if !cands.contains(&sa) {
                 cands.push(sa);

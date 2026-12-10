@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lantern_net::punch::punch_udp_candidates;
+use lantern_net::punch::{punch_dual_stack_candidates, DualPunchSuccess, PunchSockets};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -373,8 +373,9 @@ async fn run_wan_1on1_client(
     };
     let mut ws_in_rx = spawn_ws_reader_chan(reader);
 
-    let sock = match UdpSocket::bind("0.0.0.0:0").await {
-        Ok(s) => Arc::new(s),
+    let local_only = is_local_coord(&params.coord_url);
+    let sockets = match PunchSockets::bind(local_only).await {
+        Ok(s) => s,
         Err(e) => {
             emit_err(&*cb, &format!("Không mở được UDP socket: {e}"));
             return;
@@ -386,8 +387,7 @@ async fn run_wan_1on1_client(
     let token_hex = hex::encode(token);
     let key = derive_wan_key(&params.code, &params.pin, &token_hex);
 
-    let local_only = is_local_coord(&params.coord_url);
-    let udp_candidates = gather_udp_candidates(&sock, local_only, params.public_stun).await;
+    let udp_candidates = gather_udp_candidates(&sockets, local_only, params.public_stun).await;
 
     let hello = WanHelloMsg {
         kind: "wan_hello".to_string(),
@@ -433,11 +433,12 @@ async fn run_wan_1on1_client(
         return;
     };
 
-    let punch = match punch_udp_candidates(
-        &sock,
+    let punch = match punch_dual_stack_candidates(
+        sockets,
         &offer.udp_candidates,
         &token,
-        Duration::from_millis(3000),
+        Duration::from_millis(5500),
+        !local_only,
     )
     .await
     {
@@ -454,6 +455,7 @@ async fn run_wan_1on1_client(
             return;
         }
     };
+    let sock = punch.socket;
 
     let ready = WanReadyMsg {
         kind: "wan_ready".to_string(),
@@ -648,7 +650,7 @@ fn spawn_mobile_room_mesh_peer(
             );
         }
 
-        let mut connected: Option<(Arc<UdpSocket>, [u8; 16], String, lantern_net::punch::PunchSuccess)> = None;
+        let mut connected: Option<(Arc<UdpSocket>, String, u32, SocketAddr)> = None;
         let mut last_err = "Không kết nối được P2P UDP trực tiếp trong phòng (NAT/4G chặn).".to_string();
 
         if let Some(hello) = incoming_hello {
@@ -662,8 +664,8 @@ fn spawn_mobile_room_mesh_peer(
             }
             let mut tok = [0u8; 16];
             tok.copy_from_slice(&tb);
-            let sock = match UdpSocket::bind("0.0.0.0:0").await {
-                Ok(s) => Arc::new(s),
+            let sockets = match PunchSockets::bind(local_only).await {
+                Ok(s) => s,
                 Err(e) => {
                     last_err = format!("Không mở được UDP P2P: {e}");
                     if mesh_rtts.lock().unwrap().is_empty() {
@@ -683,7 +685,7 @@ fn spawn_mobile_room_mesh_peer(
             let cands = if hello.udp_candidates.is_empty() {
                 Vec::new()
             } else {
-                gather_udp_candidates(&sock, local_only, public_stun).await
+                gather_udp_candidates(&sockets, local_only, public_stun).await
             };
             let offer = RoomP2pOffer {
                 kind: "room_mesh_offer".to_string(),
@@ -696,15 +698,16 @@ fn spawn_mobile_room_mesh_peer(
                 let _ = to_peer_tx.send(txt).await;
             }
             if !peer_cancel_bg.load(Ordering::Acquire) && !session_cancel.load(Ordering::Acquire) {
-                if let Ok(p) = punch_udp_candidates(
-                    &sock,
+                if let Ok(DualPunchSuccess { socket, peer_addr, rtt_ms }) = punch_dual_stack_candidates(
+                    sockets,
                     &hello.udp_candidates,
                     &tok,
-                    Duration::from_millis(5000),
+                    Duration::from_millis(5500),
+                    !local_only,
                 )
                 .await
                 {
-                    connected = Some((sock, tok, hello.session_token_hex, p));
+                    connected = Some((socket, hello.session_token_hex, rtt_ms, peer_addr));
                 }
             }
         } else {
@@ -721,14 +724,14 @@ fn spawn_mobile_room_mesh_peer(
                     }
                 }
 
-                let sock = match UdpSocket::bind("0.0.0.0:0").await {
-                    Ok(s) => Arc::new(s),
+                let sockets = match PunchSockets::bind(local_only).await {
+                    Ok(s) => s,
                     Err(e) => {
                         last_err = format!("Không mở được UDP P2P: {e}");
                         continue;
                     }
                 };
-                let udp_candidates = gather_udp_candidates(&sock, local_only, public_stun).await;
+                let udp_candidates = gather_udp_candidates(&sockets, local_only, public_stun).await;
 
                 let mut token = [0u8; 16];
                 rand::thread_rng().fill_bytes(&mut token);
@@ -772,16 +775,17 @@ fn spawn_mobile_room_mesh_peer(
                     return;
                 }
 
-                match punch_udp_candidates(
-                    &sock,
+                match punch_dual_stack_candidates(
+                    sockets,
                     &offer.udp_candidates,
                     &token,
-                    Duration::from_millis(5000),
+                    Duration::from_millis(5500),
+                    !local_only,
                 )
                 .await
                 {
-                    Ok(p) => {
-                        connected = Some((sock, token, token_hex, p));
+                    Ok(DualPunchSuccess { socket, peer_addr, rtt_ms }) => {
+                        connected = Some((socket, token_hex, rtt_ms, peer_addr));
                         break;
                     }
                     Err(_) => {
@@ -791,7 +795,7 @@ fn spawn_mobile_room_mesh_peer(
             }
         }
 
-        let Some((sock, _token, token_hex, punch)) = connected else {
+        let Some((sock, token_hex, rtt_ms, peer_addr)) = connected else {
             if mesh_rtts.lock().unwrap().is_empty() {
                 cb.on_event_json(
                     &serde_json::json!({
@@ -812,21 +816,21 @@ fn spawn_mobile_room_mesh_peer(
         }
 
         let key = derive_room_p2p_key(&format!("mesh:{room_code}"), &token_hex);
-        mesh_rtts.lock().unwrap().insert(peer_id.clone(), punch.rtt_ms);
+        mesh_rtts.lock().unwrap().insert(peer_id.clone(), rtt_ms);
 
         let ready = RoomP2pReady {
             kind: "room_mesh_ready".to_string(),
             target_id: peer_id.clone(),
             session_token_hex: token_hex,
             transport: "p2p-udp".to_string(),
-            rtt_ms: punch.rtt_ms,
+            rtt_ms,
         };
         let _ = to_peer_tx.send(serde_json::to_string(&ready).unwrap()).await;
         cb.on_event_json(
             &serde_json::json!({
                 "type": "room_media_transport",
                 "transport": "p2p-udp",
-                "rtt_ms": punch.rtt_ms,
+                "rtt_ms": rtt_ms,
                 "peer_id": peer_id,
             })
             .to_string(),
@@ -895,7 +899,7 @@ fn spawn_mobile_room_mesh_peer(
                     let lp = build_lp_packet(PKT_KEEPALIVE, 0, 0, 0, 1, 0, 0, 0, &[]);
                     if let Some(enc) = encrypt_udp_packet(&key, send_dir, seq, &lp) {
                         seq += 1;
-                        let _ = sock.send_to(&enc, punch.peer_addr).await;
+                        let _ = sock.send_to(&enc, peer_addr).await;
                     }
                 }
             }
