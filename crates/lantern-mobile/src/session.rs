@@ -671,8 +671,15 @@ async fn run_wan_1on1_client(
     }
 
     let mut reasm = UdpFrameReassembler::new();
+    let mut abr = lantern_net::abr::AbrController::new(params.req_bitrate_kbps.clamp(800, 50_000));
+    let ping_base = Instant::now();
+    let mut pending_ping: Option<(u64, Instant)> = None;
     let mut buf = [0u8; 4096];
     let mut keepalive = tokio::time::interval(Duration::from_secs(2));
+    let mut abr_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(500),
+        Duration::from_millis(500),
+    );
     let mut last_rx = Instant::now();
 
     while !cancel.load(Ordering::Acquire) {
@@ -705,12 +712,24 @@ async fn run_wan_1on1_client(
                             }
                             PKT_CTRL => {
                                 if let Ok(txt) = std::str::from_utf8(&pt[LP_HEADER_LEN..]) {
-                                    if serde_json::from_str::<Value>(txt)
-                                        .ok()
-                                        .and_then(|v| v.get("t").and_then(|x| x.as_str()).map(|s| s == "bye"))
-                                        .unwrap_or(false)
-                                    {
-                                        break;
+                                    if let Ok(v) = serde_json::from_str::<Value>(txt) {
+                                        match v.get("t").and_then(|x| x.as_str()) {
+                                            Some("bye") => break,
+                                            Some("pong") => {
+                                                if let Some(ts) = v.get("ts").and_then(|x| {
+                                                    x.as_u64().or_else(|| x.as_f64().map(|f| f as u64))
+                                                }) {
+                                                    if let Some((exp_ts, sent_at)) = pending_ping {
+                                                        if ts == exp_ts {
+                                                            let rtt_ms = sent_at.elapsed().as_millis() as u32;
+                                                            abr.on_rtt_sample(rtt_ms, Instant::now());
+                                                            pending_ping = None;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
                                     }
                                     cb.on_event_json(txt);
                                 }
@@ -722,10 +741,45 @@ async fn run_wan_1on1_client(
             }
             maybe_cmd = to_peer_rx.recv() => {
                 let Some(txt) = maybe_cmd else { break; };
+                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                    if v.get("t").and_then(|x| x.as_str()) == Some("start") {
+                        if let Some(br) = v.get("bitrate").and_then(|x| x.as_u64()) {
+                            abr.set_user_cap(br as u32);
+                        }
+                    }
+                }
                 let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, txt.as_bytes());
                 if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
                     seq += 1;
                     let _ = sock.send_to(&enc, punch.peer_addr).await;
+                }
+            }
+            _ = abr_tick.tick() => {
+                let now = Instant::now();
+                let ts = ping_base.elapsed().as_millis() as u64;
+                let ping_txt = format!(r#"{{"t":"ping","ts":{ts}}}"#);
+                let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, ping_txt.as_bytes());
+                if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
+                    seq += 1;
+                    if sock.send_to(&enc, punch.peer_addr).await.is_ok() {
+                        pending_ping = Some((ts, now));
+                    }
+                }
+                let dec = abr.on_interval(reasm.take_loss_snapshot(), now);
+                if let Some(kbps) = dec.new_bitrate_kbps {
+                    let abr_txt = format!(r#"{{"t":"abr","kbps":{kbps}}}"#);
+                    let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, abr_txt.as_bytes());
+                    if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
+                        seq += 1;
+                        let _ = sock.send_to(&enc, punch.peer_addr).await;
+                    }
+                }
+                if dec.request_idr {
+                    let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, br#"{"t":"idr"}"#);
+                    if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
+                        seq += 1;
+                        let _ = sock.send_to(&enc, punch.peer_addr).await;
+                    }
                 }
             }
             _ = keepalive.tick() => {
@@ -1024,9 +1078,16 @@ fn spawn_mobile_room_mesh_peer(
             (DIR_HOST_TO_CLIENT, DIR_CLIENT_TO_HOST)
         };
         let mut reasm = UdpFrameReassembler::new();
+        let mut abr = lantern_net::abr::AbrController::new(req_bitrate.clamp(800, 50_000));
+        let ping_base = Instant::now();
+        let mut pending_ping: Option<(u64, Instant)> = None;
         let mut seq = 1u64;
         let mut buf = [0u8; 4096];
         let mut keepalive = tokio::time::interval(Duration::from_secs(2));
+        let mut abr_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_millis(500),
+            Duration::from_millis(500),
+        );
         while !peer_cancel_bg.load(Ordering::Acquire) && !session_cancel.load(Ordering::Acquire) {
             tokio::select! {
                 res = sock.recv_from(&mut buf) => {
@@ -1041,7 +1102,41 @@ fn spawn_mobile_room_mesh_peer(
                         continue;
                     }
                     if let Some(pt) = decrypt_udp_packet(&key, recv_dir, pkt) {
-                        if pt.len() >= LP_HEADER_LEN && &pt[..2] == LP_MAGIC && pt[2] == PKT_MEDIA {
+                        if pt.len() >= LP_HEADER_LEN && &pt[..2] == LP_MAGIC && pt[2] == PKT_CTRL {
+                            if let Ok(txt) = std::str::from_utf8(&pt[LP_HEADER_LEN..]) {
+                                if let Ok(v) = serde_json::from_str::<Value>(txt) {
+                                    match v.get("t").and_then(|x| x.as_str()) {
+                                        Some("ping") => {
+                                            if let Some(ts) = v.get("ts").and_then(|x| {
+                                                x.as_u64().or_else(|| x.as_f64().map(|f| f as u64))
+                                            }) {
+                                                let pong = format!(r#"{{"t":"pong","ts":{ts}}}"#);
+                                                let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, pong.as_bytes());
+                                                if let Some(enc) = encrypt_udp_packet(&key, send_dir, seq, &lp) {
+                                                    seq += 1;
+                                                    let _ = sock.send_to(&enc, peer_addr).await;
+                                                }
+                                            }
+                                        }
+                                        Some("pong") => {
+                                            if let Some(ts) = v.get("ts").and_then(|x| {
+                                                x.as_u64().or_else(|| x.as_f64().map(|f| f as u64))
+                                            }) {
+                                                if let Some((exp_ts, sent_at)) = pending_ping {
+                                                    if ts == exp_ts {
+                                                        let rtt_ms = sent_at.elapsed().as_millis() as u32;
+                                                        abr.on_rtt_sample(rtt_ms, Instant::now());
+                                                        mesh_rtts.lock().unwrap().insert(peer_id.clone(), rtt_ms);
+                                                        pending_ping = None;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        } else if pt.len() >= LP_HEADER_LEN && &pt[..2] == LP_MAGIC && pt[2] == PKT_MEDIA {
                             if let Some(frame) = reasm.push_media_chunk(&pt) {
                                 if frame.kind == 1 || frame.kind == 2 {
                                     let pres_match = active_presenter.lock().unwrap().as_deref() == Some(peer_id.as_str());
@@ -1056,6 +1151,28 @@ fn spawn_mobile_room_mesh_peer(
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+                _ = abr_tick.tick() => {
+                    let snap = reasm.take_loss_snapshot();
+                    if active_presenter.lock().unwrap().as_deref() == Some(peer_id.as_str()) {
+                        let now = Instant::now();
+                        let ts = ping_base.elapsed().as_millis() as u64;
+                        let ping_txt = format!(r#"{{"t":"ping","ts":{ts}}}"#);
+                        let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, ping_txt.as_bytes());
+                        if let Some(enc) = encrypt_udp_packet(&key, send_dir, seq, &lp) {
+                            seq += 1;
+                            if sock.send_to(&enc, peer_addr).await.is_ok() {
+                                pending_ping = Some((ts, now));
+                            }
+                        }
+                        let dec = abr.on_interval(snap, now);
+                        if let Some(kbps) = dec.new_bitrate_kbps {
+                            let _ = to_peer_tx.send(format!(r#"{{"t":"abr","kbps":{kbps}}}"#)).await;
+                        }
+                        if dec.request_idr {
+                            let _ = to_peer_tx.send(r#"{"t":"idr"}"#.to_string()).await;
                         }
                     }
                 }
