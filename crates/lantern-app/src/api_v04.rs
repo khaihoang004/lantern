@@ -163,6 +163,8 @@ pub async fn post_rooms_leave(
         }
         s.mesh.shutdown();
         s.cancel.store(true, Ordering::Release);
+        let st = state.clone();
+        let _ = tokio::task::spawn_blocking(move || rooms::stop_room_only_host(&st)).await;
     }
     Json(serde_json::json!({ "ok": true }))
 }
