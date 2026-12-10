@@ -50,6 +50,7 @@ private enum class QualityPreset(val label: String, val w: Int, val h: Int, val 
     MOBILE_4G("480p · 30fps · 2 Mbps (Tiết kiệm 4G)", 854, 480, 30, 2000),
     BALANCED("720p · 60fps · 6 Mbps (Khuyên dùng)", 1280, 720, 60, 6000),
     HIGH_WIFI("1080p · 60fps · 10 Mbps (Wi-Fi nhanh)", 1920, 1080, 60, 10000),
+    QUAD_HD_2K("2K · 60fps · 25 Mbps (Wi-Fi siêu nhanh)", 2560, 1440, 60, 25000),
 }
 
 class MainActivity : ComponentActivity() {
@@ -523,13 +524,14 @@ class MainActivity : ComponentActivity() {
                                 )
                                 Text("Chất lượng nhận:", fontSize = 12.sp, color = Color(0xFF8B949E))
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     listOf(
                                         QualityPreset.MOBILE_4G to "480p · 4G",
                                         QualityPreset.BALANCED to "720p · 60fps",
                                         QualityPreset.HIGH_WIFI to "1080p · 60fps",
+                                        QualityPreset.QUAD_HD_2K to "2K · 60fps",
                                     ).forEach { (p, shortLbl) ->
                                         FilterChip(
                                             selected = preset == p,

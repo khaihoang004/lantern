@@ -58,6 +58,7 @@ enum QuickQualityChoice {
     Balanced720,
     Sharp1080,
     Ultra1080,
+    QuadHd1440,
 }
 
 impl QuickQualityChoice {
@@ -68,6 +69,7 @@ impl QuickQualityChoice {
             Self::Balanced720 => "720p",
             Self::Sharp1080 => "1080p",
             Self::Ultra1080 => "1080p_hq",
+            Self::QuadHd1440 => "1440p",
         }
     }
 
@@ -78,6 +80,7 @@ impl QuickQualityChoice {
             Self::Balanced720 => "Cân bằng (720p · 60fps · 6 Mbps)",
             Self::Sharp1080 => "Sắc nét (1080p · 60fps · 10 Mbps)",
             Self::Ultra1080 => "Siêu nét LAN (1080p · 60fps · 20 Mbps)",
+            Self::QuadHd1440 => "2K Siêu nét (1440p · 60fps · 30 Mbps)",
         }
     }
 
@@ -88,6 +91,7 @@ impl QuickQualityChoice {
             Self::Balanced720 => (1280, 720, 60, 6000),
             Self::Sharp1080 => (1920, 1080, 60, 10000),
             Self::Ultra1080 => (1920, 1080, 60, 20000),
+            Self::QuadHd1440 => (2560, 1440, 60, 30000),
         }
     }
 }
@@ -1647,6 +1651,7 @@ impl LanternDesktopApp {
                                 QuickQualityChoice::Balanced720,
                                 QuickQualityChoice::Sharp1080,
                                 QuickQualityChoice::Ultra1080,
+                                QuickQualityChoice::QuadHd1440,
                             ] {
                                 ui.selectable_value(&mut self.host_quality, q, q.label_vi());
                             }
@@ -1849,6 +1854,7 @@ impl LanternDesktopApp {
                                 QuickQualityChoice::Balanced720,
                                 QuickQualityChoice::Sharp1080,
                                 QuickQualityChoice::Ultra1080,
+                                QuickQualityChoice::QuadHd1440,
                                 QuickQualityChoice::Auto,
                             ] {
                                 ui.selectable_value(&mut self.viewer_quality, q, q.label_vi());
@@ -2268,6 +2274,25 @@ impl LanternDesktopApp {
                 }
             });
             ui.horizontal(|ui| {
+                ui.label("Độ phân giải:");
+                let res_options = [
+                    ("1280x720", "720p (1280×720)"),
+                    ("1920x1080", "1080p (1920×1080)"),
+                    ("2560x1440", "2K (2560×1440)"),
+                    ("3840x2160", "4K (3840×2160)"),
+                ];
+                let selected_res_lbl = res_options
+                    .iter()
+                    .find(|(val, _)| *val == self.play_res.as_str())
+                    .map(|(_, lbl)| *lbl)
+                    .unwrap_or(self.play_res.as_str());
+                egui::ComboBox::from_id_salt("play_res_cb")
+                    .selected_text(selected_res_lbl)
+                    .show_ui(ui, |ui| {
+                        for (val, lbl) in res_options {
+                            ui.selectable_value(&mut self.play_res, val.to_string(), lbl);
+                        }
+                    });
                 ui.label("Bitrate (kbps):");
                 ui.add(egui::DragValue::new(&mut self.play_bitrate).range(2000..=150000));
                 ui.label("FPS:");
