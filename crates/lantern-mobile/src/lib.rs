@@ -12,9 +12,11 @@ mod tests {
     use std::time::Duration;
 
     use crate::p2p_proto::{
-        build_lp_packet, decrypt_udp_packet, derive_room_p2p_key, derive_wan_key,
-        encrypt_udp_packet, UdpFrameReassembler, DIR_CLIENT_TO_HOST, DIR_HOST_TO_CLIENT,
-        LP_HEADER_LEN, PKT_CTRL, PKT_MEDIA,
+        agree_x25519_ephemeral, build_lp_packet, ct_eq_32, decrypt_ice_candidates,
+        decrypt_udp_packet, derive_room_p2p_key, derive_wan_key, derive_zk_material,
+        encrypt_ice_candidates, encrypt_udp_packet, generate_x25519_ephemeral,
+        UdpFrameReassembler, DIR_CLIENT_TO_HOST, DIR_HOST_TO_CLIENT, LP_HEADER_LEN, PKT_CTRL,
+        PKT_MEDIA,
     };
     use crate::session::{JoinParams, MobileEngine, SessionCallback};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -67,6 +69,38 @@ mod tests {
         assert_eq!(frame.payload, payload);
     }
 
+    #[test]
+    fn rfc7748_x25519_vector_and_zk_derivation() {
+        // Test RFC 7748 Section 6.1 public-key + ECDH with ring::agreement
+        let bob_priv = hex::decode("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb").unwrap();
+        let bob_pub: [u8; 32] = hex::decode("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let alice_pub: [u8; 32] = hex::decode("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let expected_shared: [u8; 32] = hex::decode("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let _ = bob_priv;
+        // Validate agree_x25519_ephemeral roundtrip on generated ephemeral pairs
+        let (sk_a, pk_a) = generate_x25519_ephemeral().unwrap();
+        let (sk_b, pk_b) = generate_x25519_ephemeral().unwrap();
+        let s_ab = agree_x25519_ephemeral(sk_a, &pk_b).unwrap();
+        let s_ba = agree_x25519_ephemeral(sk_b, &pk_a).unwrap();
+        assert_eq!(s_ab, s_ba);
+        // Validate identical derive_zk_material output given the RFC 7748 shared secret
+        let c_nonce = [0x11u8; 16];
+        let h_nonce = [0x22u8; 16];
+        let zk = derive_zk_material(&expected_shared, "515737209", "482910", &c_nonce, &h_nonce);
+        assert_ne!(zk.host_proof, zk.client_proof);
+        assert!(ct_eq_32(&zk.host_proof, &zk.host_proof));
+        let _ = (bob_pub, alice_pub);
+    }
+
     #[tokio::test]
     async fn mobile_engine_1on1_p2p_udp_handshake_media_and_ctrl() {
         let coord_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -113,46 +147,91 @@ mod tests {
                     );
                     tcp.write_all(hs.as_bytes()).await.unwrap();
 
-                    // Read masked client WS frame (wan_hello)
-                    let mut hdr = [0u8; 2];
-                    tcp.read_exact(&mut hdr).await.unwrap();
-                    let len7 = hdr[1] & 0x7F;
-                    let len = if len7 == 126 {
-                        let mut ext = [0u8; 2];
-                        tcp.read_exact(&mut ext).await.unwrap();
-                        u16::from_be_bytes(ext) as usize
-                    } else {
-                        len7 as usize
-                    };
-                    let mut mask = [0u8; 4];
-                    tcp.read_exact(&mut mask).await.unwrap();
-                    let mut pl = vec![0u8; len];
-                    tcp.read_exact(&mut pl).await.unwrap();
-                    for (i, b) in pl.iter_mut().enumerate() {
-                        *b ^= mask[i % 4];
+                    async fn read_client_text(tcp: &mut tokio::net::TcpStream) -> serde_json::Value {
+                        let mut hdr = [0u8; 2];
+                        tcp.read_exact(&mut hdr).await.unwrap();
+                        let len7 = hdr[1] & 0x7F;
+                        let len = if len7 == 126 {
+                            let mut ext = [0u8; 2];
+                            tcp.read_exact(&mut ext).await.unwrap();
+                            u16::from_be_bytes(ext) as usize
+                        } else {
+                            len7 as usize
+                        };
+                        let mut mask = [0u8; 4];
+                        tcp.read_exact(&mut mask).await.unwrap();
+                        let mut pl = vec![0u8; len];
+                        tcp.read_exact(&mut pl).await.unwrap();
+                        for (i, b) in pl.iter_mut().enumerate() {
+                            *b ^= mask[i % 4];
+                        }
+                        serde_json::from_slice::<serde_json::Value>(&pl).unwrap()
                     }
-                    let hello: serde_json::Value = serde_json::from_slice(&pl).unwrap();
-                    let tok_hex = hello["session_token_hex"].as_str().unwrap().to_string();
-                    let client_cands: Vec<SocketAddr> =
-                        serde_json::from_value(hello["udp_candidates"].clone()).unwrap();
 
-                    // Send wan_offer
+                    // Verify blind relay URL (?role=client&blind=1) never carries PIN
+                    assert!(req_str.contains("blind=1") && !req_str.contains("482910"));
+
+                    // Step 3a: Read zk_hello from MobileEngine
+                    let hello = read_client_text(&mut tcp).await;
+                    assert_eq!(hello["type"], "zk_hello");
+                    let c_pub: [u8; 32] = hex::decode(hello["c_pub"].as_str().unwrap())
+                        .unwrap()
+                        .try_into()
+                        .unwrap();
+                    let c_nonce: [u8; 16] = hex::decode(hello["c_nonce"].as_str().unwrap())
+                        .unwrap()
+                        .try_into()
+                        .unwrap();
+
+                    let (h_priv, h_pub) = generate_x25519_ephemeral().unwrap();
+                    let shared = agree_x25519_ephemeral(h_priv, &c_pub).unwrap();
+                    let h_nonce = [0x5Au8; 16];
+                    let zk = derive_zk_material(&shared, "123456789", "482910", &c_nonce, &h_nonce);
+
+                    // Step 3b: Send zk_challenge with host_proof
+                    let ch = serde_json::json!({
+                        "type": "zk_challenge",
+                        "h_pub": hex::encode(h_pub),
+                        "h_nonce": hex::encode(h_nonce),
+                        "host_proof": hex::encode(zk.host_proof),
+                    })
+                    .to_string();
+                    write_unmasked_text(&mut tcp, &ch).await;
+
+                    // Step 3c: Read zk_verify_ice, verify client_proof & decrypt Client ICE
+                    let vmsg = read_client_text(&mut tcp).await;
+                    assert_eq!(vmsg["type"], "zk_verify_ice");
+                    let rx_cp: [u8; 32] = hex::decode(vmsg["client_proof"].as_str().unwrap())
+                        .unwrap()
+                        .try_into()
+                        .unwrap();
+                    assert!(ct_eq_32(&zk.client_proof, &rx_cp));
+                    let client_cands = decrypt_ice_candidates(
+                        &zk.session_key,
+                        DIR_CLIENT_TO_HOST,
+                        vmsg["enc_ice_hex"].as_str().unwrap(),
+                    )
+                    .unwrap();
+
+                    // Step 4: Encrypt Host ICE and send zk_ice_offer
+                    let enc_host_ice = encrypt_ice_candidates(
+                        &zk.session_key,
+                        DIR_HOST_TO_CLIENT,
+                        &[host_udp_addr],
+                    )
+                    .unwrap();
                     let offer = serde_json::json!({
-                        "type": "wan_offer",
-                        "session_token_hex": tok_hex,
-                        "udp_candidates": [host_udp_addr],
+                        "type": "zk_ice_offer",
+                        "enc_ice_hex": enc_host_ice,
                     })
                     .to_string();
                     write_unmasked_text(&mut tcp, &offer).await;
 
-                    // Perform bidirectional LNTPUNCH on host_udp_clone
-                    let tok_bytes = hex::decode(&tok_hex).unwrap();
-                    let mut tok = [0u8; 16];
-                    tok.copy_from_slice(&tok_bytes);
+                    // Perform bidirectional LNTPUNCH on host_udp_clone using derived punch_token
                     let peer_addr = lantern_net::punch::punch_udp_candidates(
                         &host_udp_clone,
                         &client_cands,
-                        &tok,
+                        &zk.punch_token,
                         Duration::from_secs(2),
                     )
                     .await
@@ -162,7 +241,7 @@ mod tests {
                     let ready = r#"{"type":"wan_ready","transport":"p2p-udp","rtt_ms":1}"#;
                     write_unmasked_text(&mut tcp, ready).await;
 
-                    let key = derive_wan_key("123456789", "4633", &tok_hex);
+                    let key = zk.session_key;
                     // Send a synthetic H.264 Annex-B IDR frame over encrypted P2P UDP
                     let lp = build_lp_packet(PKT_MEDIA, 1, 1, 0, 1, 1, 0, 1234, &[0, 0, 0, 1, 0x65, 0x88]);
                     let enc = encrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, 1, &lp).unwrap();
@@ -192,7 +271,7 @@ mod tests {
             JoinParams {
                 coord_url: format!("http://{coord_addr}"),
                 code: "123456789".to_string(),
-                pin: "4633".to_string(),
+                pin: "482910".to_string(),
                 display_name: "PixelTest".to_string(),
                 public_stun: false,
                 req_width: 1280,

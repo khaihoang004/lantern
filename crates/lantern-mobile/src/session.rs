@@ -13,9 +13,11 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::net_io::{connect_ws, http_request, WsMsg, WsReader};
 use crate::p2p_proto::{
-    build_lp_packet, decrypt_udp_packet, derive_room_p2p_key, derive_wan_key, encrypt_udp_packet,
-    gather_udp_candidates, is_local_coord, UdpFrameReassembler, DIR_CLIENT_TO_HOST,
-    DIR_HOST_TO_CLIENT, LP_HEADER_LEN, LP_MAGIC, PKT_CTRL, PKT_KEEPALIVE, PKT_MEDIA,
+    agree_x25519_ephemeral, build_lp_packet, ct_eq_32, decrypt_ice_candidates,
+    decrypt_udp_packet, derive_room_p2p_key, derive_zk_material, encrypt_ice_candidates,
+    encrypt_udp_packet, gather_udp_candidates, generate_x25519_ephemeral, is_local_coord,
+    UdpFrameReassembler, DIR_CLIENT_TO_HOST, DIR_HOST_TO_CLIENT, LP_HEADER_LEN, LP_MAGIC,
+    PKT_CTRL, PKT_KEEPALIVE, PKT_MEDIA,
 };
 
 pub trait SessionCallback: Send + Sync + 'static {
@@ -51,19 +53,37 @@ pub struct CreateRoomParams {
 }
 
 #[derive(Serialize, Deserialize)]
-struct WanHelloMsg {
+struct ZkHelloMsg {
     #[serde(rename = "type")]
     kind: String,
-    session_token_hex: String,
-    udp_candidates: Vec<SocketAddr>,
+    c_pub: String,
+    c_nonce: String,
+    #[serde(default)]
+    auth_mode: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct WanOfferMsg {
+struct ZkChallengeMsg {
     #[serde(rename = "type")]
     kind: String,
-    session_token_hex: String,
-    udp_candidates: Vec<SocketAddr>,
+    h_pub: String,
+    h_nonce: String,
+    host_proof: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ZkVerifyIceMsg {
+    #[serde(rename = "type")]
+    kind: String,
+    client_proof: String,
+    enc_ice_hex: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ZkIceOfferMsg {
+    #[serde(rename = "type")]
+    kind: String,
+    enc_ice_hex: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -358,11 +378,11 @@ async fn run_wan_1on1_client(
     mut to_peer_rx: mpsc::Receiver<String>,
     cb: Arc<dyn SessionCallback>,
 ) {
+    // Blind Relay upgrade: never leak PIN in query string
     let ws_url = format!(
-        "{}/v1/ws/{}?role=client&pin={}",
+        "{}/v1/ws/{}?role=client&blind=1",
         build_ws_base(&params.coord_url),
         params.code,
-        pct_encode(&params.pin)
     );
     let (reader, mut writer) = match connect_ws(&ws_url, Duration::from_secs(6)).await {
         Ok(c) => c,
@@ -373,48 +393,62 @@ async fn run_wan_1on1_client(
     };
     let mut ws_in_rx = spawn_ws_reader_chan(reader);
 
-    let local_only = is_local_coord(&params.coord_url);
-    let sockets = match PunchSockets::bind(local_only).await {
-        Ok(s) => s,
-        Err(e) => {
-            emit_err(&*cb, &format!("Không mở được UDP socket: {e}"));
-            return;
-        }
+    let Some((c_priv, c_pub)) = generate_x25519_ephemeral() else {
+        emit_err(&*cb, "Không khởi tạo được khóa X25519.");
+        return;
     };
+    let mut c_nonce = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut c_nonce);
+    let auth_mode = if params.pin.starts_with("ot:") { "ticket" } else { "pin" };
 
-    let mut token = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut token);
-    let token_hex = hex::encode(token);
-    let key = derive_wan_key(&params.code, &params.pin, &token_hex);
-
-    let udp_candidates = gather_udp_candidates(&sockets, local_only, params.public_stun).await;
-
-    let hello = WanHelloMsg {
-        kind: "wan_hello".to_string(),
-        session_token_hex: token_hex.clone(),
-        udp_candidates,
+    let hello = ZkHelloMsg {
+        kind: "zk_hello".to_string(),
+        c_pub: hex::encode(c_pub),
+        c_nonce: hex::encode(c_nonce),
+        auth_mode: Some(auth_mode.to_string()),
     };
-    if writer
-        .send_text(&serde_json::to_string(&hello).unwrap())
-        .await
-        .is_err()
-    {
-        emit_err(&*cb, "Không gửi được wan_hello tới Coordinator.");
+    let hello_json = serde_json::to_string(&hello).unwrap();
+    if writer.send_text(&hello_json).await.is_err() {
+        emit_err(&*cb, "Không gửi được zk_hello tới Coordinator.");
         return;
     }
 
-    let mut host_offer: Option<WanOfferMsg> = None;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut challenge_opt: Option<ZkChallengeMsg> = None;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let retry_at = Instant::now() + Duration::from_millis(3500);
+    let mut resent_hello = false;
     while Instant::now() < deadline && !cancel.load(Ordering::Acquire) {
-        let rem = deadline.saturating_duration_since(Instant::now());
+        if !resent_hello && Instant::now() >= retry_at {
+            resent_hello = true;
+            let _ = writer.send_text(&hello_json).await;
+        }
+        let next_tick = if !resent_hello && retry_at < deadline {
+            retry_at
+        } else {
+            deadline
+        };
+        let rem = next_tick.saturating_duration_since(Instant::now());
         match tokio::time::timeout(rem, ws_in_rx.recv()).await {
             Ok(Some(WsMsg::Ping(p))) => {
                 let _ = writer.send_pong(&p).await;
             }
             Ok(Some(WsMsg::Text(txt))) => {
-                if let Ok(offer) = serde_json::from_str::<WanOfferMsg>(&txt) {
-                    if offer.kind == "wan_offer" && offer.session_token_hex == token_hex {
-                        host_offer = Some(offer);
+                if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                    if val.get("type").and_then(|v| v.as_str()) == Some("zk_auth_failed") {
+                        emit_err(
+                            &*cb,
+                            if auth_mode == "ticket" {
+                                "Vé mời không hợp lệ hoặc đã hết hạn."
+                            } else {
+                                "Mã PIN không đúng hoặc bị từ chối."
+                            },
+                        );
+                        return;
+                    }
+                }
+                if let Ok(ch) = serde_json::from_str::<ZkChallengeMsg>(&txt) {
+                    if ch.kind == "zk_challenge" {
+                        challenge_opt = Some(ch);
                         break;
                     }
                 }
@@ -424,19 +458,142 @@ async fn run_wan_1on1_client(
                 emit_err(&*cb, "Máy phát ngắt kết nối trước khi bắt tay.");
                 return;
             }
+            Err(_) => {
+                if !resent_hello && Instant::now() >= retry_at {
+                    resent_hello = true;
+                    let _ = writer.send_text(&hello_json).await;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    let Some(ch) = challenge_opt else {
+        emit_err(&*cb, "Máy phát chưa sẵn sàng hoặc hết thời gian chờ P2P.");
+        return;
+    };
+
+    let (Ok(hp_vec), Ok(hn_vec), Ok(pr_vec)) = (
+        hex::decode(&ch.h_pub),
+        hex::decode(&ch.h_nonce),
+        hex::decode(&ch.host_proof),
+    ) else {
+        emit_err(&*cb, "Phản hồi mật mã từ Host không hợp lệ.");
+        return;
+    };
+    let (Ok(h_pub), Ok(h_nonce), Ok(rx_host_proof)) = (
+        <[u8; 32]>::try_from(hp_vec),
+        <[u8; 16]>::try_from(hn_vec),
+        <[u8; 32]>::try_from(pr_vec),
+    ) else {
+        emit_err(&*cb, "Kích thước khóa Host X25519 không hợp lệ.");
+        return;
+    };
+
+    let Some(shared) = agree_x25519_ephemeral(c_priv, &h_pub) else {
+        emit_err(&*cb, "Trao đổi khóa X25519 thất bại.");
+        return;
+    };
+    let zk = derive_zk_material(&shared, &params.code, &params.pin, &c_nonce, &h_nonce);
+
+    // Step 3b: Verify Host key-confirmation BEFORE gathering/sending any Client IP
+    if !ct_eq_32(&zk.host_proof, &rx_host_proof) {
+        let _ = writer.send_text(r#"{"type":"zk_auth_abort"}"#).await;
+        let _ = writer.close().await;
+        emit_err(
+            &*cb,
+            if auth_mode == "ticket" {
+                "Vé mời không hợp lệ hoặc đã được sử dụng / hết hạn."
+            } else {
+                "Mã PIN không đúng hoặc bị từ chối."
+            },
+        );
+        return;
+    }
+
+    let local_only = is_local_coord(&params.coord_url);
+    let sockets = match PunchSockets::bind(local_only).await {
+        Ok(s) => s,
+        Err(e) => {
+            emit_err(&*cb, &format!("Không mở được UDP socket: {e}"));
+            return;
+        }
+    };
+    let udp_candidates = gather_udp_candidates(&sockets, local_only, params.public_stun).await;
+
+    let Some(enc_ice_hex) = encrypt_ice_candidates(&zk.session_key, DIR_CLIENT_TO_HOST, &udp_candidates) else {
+        emit_err(&*cb, "Không mã hóa được danh sách ICE.");
+        return;
+    };
+    let verify = ZkVerifyIceMsg {
+        kind: "zk_verify_ice".to_string(),
+        client_proof: hex::encode(zk.client_proof),
+        enc_ice_hex,
+    };
+    if writer
+        .send_text(&serde_json::to_string(&verify).unwrap())
+        .await
+        .is_err()
+    {
+        emit_err(&*cb, "Không gửi được xác thực P2P.");
+        return;
+    }
+
+    let mut host_cands_opt: Option<Vec<SocketAddr>> = None;
+    let ice_deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < ice_deadline && !cancel.load(Ordering::Acquire) {
+        let rem = ice_deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(rem, ws_in_rx.recv()).await {
+            Ok(Some(WsMsg::Ping(p))) => {
+                let _ = writer.send_pong(&p).await;
+            }
+            Ok(Some(WsMsg::Text(txt))) => {
+                if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                    if val.get("type").and_then(|v| v.as_str()) == Some("zk_auth_failed") {
+                        let _ = writer.close().await;
+                        emit_err(
+                            &*cb,
+                            if auth_mode == "ticket" {
+                                "Vé mời không hợp lệ hoặc đã được sử dụng."
+                            } else {
+                                "Mã PIN không đúng hoặc bị từ chối."
+                            },
+                        );
+                        return;
+                    }
+                }
+                if let Ok(offer) = serde_json::from_str::<ZkIceOfferMsg>(&txt) {
+                    if offer.kind == "zk_ice_offer" {
+                        if let Some(cands) = decrypt_ice_candidates(
+                            &zk.session_key,
+                            DIR_HOST_TO_CLIENT,
+                            &offer.enc_ice_hex,
+                        ) {
+                            host_cands_opt = Some(cands);
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                emit_err(&*cb, "Mã PIN không đúng hoặc phiên đã bị ngắt.");
+                return;
+            }
             Err(_) => break,
         }
     }
 
-    let Some(offer) = host_offer else {
-        emit_err(&*cb, "Máy phát chưa sẵn sàng hoặc hết thời gian chờ P2P.");
+    let Some(host_cands) = host_cands_opt else {
+        emit_err(&*cb, "Hết thời gian chờ danh sách P2P đã mã hóa từ Host.");
         return;
     };
 
     let punch = match punch_dual_stack_candidates(
         sockets,
-        &offer.udp_candidates,
-        &token,
+        &host_cands,
+        &zk.punch_token,
         Duration::from_millis(5500),
         !local_only,
     )
@@ -456,6 +613,7 @@ async fn run_wan_1on1_client(
         }
     };
     let sock = punch.socket;
+    let key = zk.session_key;
 
     let ready = WanReadyMsg {
         kind: "wan_ready".to_string(),
@@ -464,7 +622,7 @@ async fn run_wan_1on1_client(
     };
     let _ = writer.send_text(&serde_json::to_string(&ready).unwrap()).await;
 
-    let ready_deadline = Instant::now() + Duration::from_millis(1200);
+    let ready_deadline = Instant::now() + Duration::from_millis(450);
     while Instant::now() < ready_deadline && !cancel.load(Ordering::Acquire) {
         let rem = ready_deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(rem, ws_in_rx.recv()).await {
@@ -482,6 +640,9 @@ async fn run_wan_1on1_client(
             _ => break,
         }
     }
+    // Close Cloudflare signaling WebSocket immediately once direct UDP P2P is up
+    let _ = writer.close().await;
+    drop(ws_in_rx);
 
     cb.on_event_json(
         &serde_json::json!({
@@ -512,7 +673,7 @@ async fn run_wan_1on1_client(
     let mut reasm = UdpFrameReassembler::new();
     let mut buf = [0u8; 4096];
     let mut keepalive = tokio::time::interval(Duration::from_secs(2));
-    let mut last_ws_ping = Instant::now();
+    let mut last_rx = Instant::now();
 
     while !cancel.load(Ordering::Acquire) {
         tokio::select! {
@@ -528,6 +689,7 @@ async fn run_wan_1on1_client(
                     continue;
                 }
                 if let Some(pt) = decrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, pkt) {
+                    last_rx = Instant::now();
                     if pt.len() >= LP_HEADER_LEN && &pt[..2] == LP_MAGIC {
                         match pt[2] {
                             PKT_MEDIA => {
@@ -543,6 +705,13 @@ async fn run_wan_1on1_client(
                             }
                             PKT_CTRL => {
                                 if let Ok(txt) = std::str::from_utf8(&pt[LP_HEADER_LEN..]) {
+                                    if serde_json::from_str::<Value>(txt)
+                                        .ok()
+                                        .and_then(|v| v.get("t").and_then(|x| x.as_str()).map(|s| s == "bye"))
+                                        .unwrap_or(false)
+                                    {
+                                        break;
+                                    }
                                     cb.on_event_json(txt);
                                 }
                             }
@@ -559,28 +728,23 @@ async fn run_wan_1on1_client(
                     let _ = sock.send_to(&enc, punch.peer_addr).await;
                 }
             }
-            ws_evt = ws_in_rx.recv() => match ws_evt {
-                Some(WsMsg::Ping(p)) => {
-                    let _ = writer.send_pong(&p).await;
-                }
-                None => break,
-                _ => {}
-            },
             _ = keepalive.tick() => {
+                if last_rx.elapsed() >= Duration::from_secs(12) {
+                    break;
+                }
                 let lp = build_lp_packet(PKT_KEEPALIVE, 0, 0, 0, 1, 0, 0, 0, &[]);
                 if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
                     seq += 1;
                     let _ = sock.send_to(&enc, punch.peer_addr).await;
                 }
-                if last_ws_ping.elapsed() >= Duration::from_secs(20) {
-                    last_ws_ping = Instant::now();
-                    let _ = writer.send_text(r#"{"type":"keepalive"}"#).await;
-                }
             }
         }
     }
 
-    let _ = writer.close().await;
+    let lp_bye = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, br#"{"t":"bye"}"#);
+    if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp_bye) {
+        let _ = sock.send_to(&enc, punch.peer_addr).await;
+    }
     cb.on_event_json(r#"{"type":"disconnected"}"#);
 }
 

@@ -151,6 +151,7 @@ pub struct AppState {
     pub host: Arc<Mutex<Option<LanternHostService>>>,
     pub host_pin: Arc<Mutex<Option<String>>>,
     pub host_device_code: Arc<Mutex<Option<String>>>,
+    pub host_one_time_ticket: Arc<Mutex<Option<(String, std::time::Instant)>>>,
     pub host_secret: Arc<Mutex<Option<String>>>,
     pub viewer_token: Arc<String>,
     pub require_viewer_token: bool,
@@ -261,6 +262,7 @@ impl Default for AppState {
             host: Arc::new(Mutex::new(None)),
             host_pin: Arc::new(Mutex::new(None)),
             host_device_code: Arc::new(Mutex::new(None)),
+            host_one_time_ticket: Arc::new(Mutex::new(None)),
             host_secret: Arc::new(Mutex::new(None)),
             viewer_token: Arc::new(hex::encode(tok)),
             require_viewer_token: false,
@@ -291,6 +293,7 @@ pub struct StateResp {
     pub host_running: bool,
     pub host_pin: Option<String>,
     pub host_device_code: Option<String>,
+    pub host_one_time_ticket: Option<String>,
     pub viewer_token: String,
     pub host_telemetry: HostTelemetry,
     pub policy: SecurityPolicy,
@@ -359,6 +362,8 @@ struct CoordRegisterReq {
     candidates: Vec<SocketAddr>,
     vpn_ips: Vec<String>,
     access_pin: String,
+    blind_mode: bool,
+    ttl_secs: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -575,13 +580,22 @@ async fn get_state(State(state): State<AppState>) -> Json<StateResp> {
             None => (false, HostTelemetry::default()),
         }
     };
-    let (host_pin, host_device_code) = if host_running {
+    let (host_pin, host_device_code, host_one_time_ticket) = if host_running {
+        let mut ticket_guard = state.host_one_time_ticket.lock().unwrap();
+        let ticket = ticket_guard
+            .as_ref()
+            .filter(|(_, created)| created.elapsed() < std::time::Duration::from_secs(300))
+            .map(|(t, _)| t.clone());
+        if ticket.is_none() {
+            *ticket_guard = None;
+        }
         (
             state.host_pin.lock().unwrap().clone(),
             state.host_device_code.lock().unwrap().clone(),
+            ticket,
         )
     } else {
-        (None, None)
+        (None, None, None)
     };
     let policy = state.policy.lock().unwrap().clone();
     let now_ms = unix_ms_now();
@@ -626,6 +640,7 @@ async fn get_state(State(state): State<AppState>) -> Json<StateResp> {
         host_running,
         host_pin,
         host_device_code,
+        host_one_time_ticket,
         viewer_token: state.viewer_token.as_ref().clone(),
         host_telemetry,
         policy,
@@ -736,6 +751,7 @@ async fn post_host_stop(State(state): State<AppState>) -> Json<serde_json::Value
     };
     *state.host_pin.lock().unwrap() = None;
     *state.host_device_code.lock().unwrap() = None;
+    *state.host_one_time_ticket.lock().unwrap() = None;
     if let Some(host) = old_host {
         let _ = tokio::task::spawn_blocking(move || drop(host)).await;
     }
@@ -749,7 +765,7 @@ async fn post_host_pin(
     let Some(host) = guard.as_ref() else {
         return Err(json_err(StatusCode::CONFLICT, "Hãy bật Máy phát trước."));
     };
-    let pin = format!("{:04}", rand::thread_rng().gen_range(0..10_000u32));
+    let pin = format!("{:06}", rand::thread_rng().gen_range(0..1_000_000u32));
     host.set_pin(pin.clone(), 120);
     *state.host_pin.lock().unwrap() = Some(pin.clone());
     Ok(Json(serde_json::json!({ "pin": pin, "ttlSecs": 120 })))
@@ -772,7 +788,7 @@ async fn post_host_register_code(
                 .lock()
                 .unwrap()
                 .clone()
-                .unwrap_or_else(|| format!("{:04}", rand::thread_rng().gen_range(0..10_000u32))),
+                .unwrap_or_else(|| format!("{:06}", rand::thread_rng().gen_range(0..1_000_000u32))),
         };
         host.set_pin(pin.clone(), 900);
         *state.host_pin.lock().unwrap() = Some(pin.clone());
@@ -804,9 +820,15 @@ async fn post_host_register_code(
         candidates.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), http_port));
     }
 
+    let coord_url = req
+        .coord_url
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(default_coord_url);
+    let blind_mode = !wan_tunnel::is_local_coord(&coord_url);
+
     let mut stun_mapped = Vec::new();
     let mut symmetric_nat = false;
-    if consent.public_stun && req.probe_stun.unwrap_or(true) {
+    if !blind_mode && consent.public_stun && req.probe_stun.unwrap_or(true) {
         if let Ok(stun) = tokio::time::timeout(
             Duration::from_millis(350),
             probe_stun_v4(DEFAULT_STUN_SERVERS, Duration::from_millis(300)),
@@ -824,26 +846,24 @@ async fn post_host_register_code(
         }
     }
 
-    let coord_url = req
-        .coord_url
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(default_coord_url);
-
     let coord_req = CoordRegisterReq {
         host_secret: existing_secret,
         device_code: existing_code,
         device_name: hostname,
         http_port,
         https_port,
-        candidates: candidates.clone(),
-        vpn_ips: vpn_ips.clone(),
+        candidates: if blind_mode { Vec::new() } else { candidates.clone() },
+        vpn_ips: if blind_mode { Vec::new() } else { vpn_ips.clone() },
         access_pin: pin.clone(),
+        blind_mode,
+        ttl_secs: Some(900),
     };
     let resp: CoordRegisterResp = http_post_json(&coord_url, "/v1/register", &coord_req)
         .await
         .map_err(|(st, msg)| json_err(st, msg))?;
 
     let mut registered_secret = String::new();
+    let mut one_time_ticket = String::new();
     if state.host.lock().unwrap().is_some() {
         *state.host_device_code.lock().unwrap() = Some(resp.device_code.clone());
         if !resp.host_secret.is_empty() {
@@ -852,6 +872,20 @@ async fn post_host_register_code(
         } else if let Some(s) = state.host_secret.lock().unwrap().as_ref() {
             registered_secret = s.clone();
         }
+        let mut t_guard = state.host_one_time_ticket.lock().unwrap();
+        let existing_t = t_guard
+            .as_ref()
+            .filter(|(_, created)| created.elapsed() < std::time::Duration::from_secs(240))
+            .map(|(t, _)| t.clone());
+        one_time_ticket = if let Some(t) = existing_t {
+            t
+        } else {
+            let mut tb = [0u8; 16];
+            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut tb);
+            let t = hex::encode(tb);
+            *t_guard = Some((t.clone(), std::time::Instant::now()));
+            t
+        };
     }
     if !registered_secret.is_empty() {
         if let Some(prev) = state.wan_agent_cancel.lock().unwrap().take() {
@@ -870,6 +904,7 @@ async fn post_host_register_code(
     Ok(Json(serde_json::json!({
         "deviceCode": resp.device_code,
         "accessPin": pin,
+        "oneTimeTicket": one_time_ticket,
         "expiresInSecs": resp.expires_in_secs,
         "candidates": candidates,
         "vpnIps": vpn_ips,
@@ -988,7 +1023,7 @@ async fn post_host_quick_share(
         if let Some(p) = g.clone() {
             p
         } else {
-            let p = format!("{:04}", rand::thread_rng().gen_range(0..10_000u32));
+            let p = format!("{:06}", rand::thread_rng().gen_range(0..1_000_000u32));
             if let Some(cancel) = state.wan_agent_cancel.lock().unwrap().take() {
         cancel.store(true, Ordering::Release);
     }
@@ -1007,6 +1042,7 @@ async fn post_host_quick_share(
             "inviteUrl": invite_url,
             "deviceCode": v["deviceCode"],
             "accessPin": v["accessPin"],
+            "oneTimeTicket": v["oneTimeTicket"],
             "portMapping": mapped,
             "coordRegistered": true,
         }))),

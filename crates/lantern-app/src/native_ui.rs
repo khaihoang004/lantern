@@ -1816,7 +1816,8 @@ impl LanternDesktopApp {
     fn ui_tab_connect(&mut self, ui: &mut egui::Ui, snap: &Value) {
         let host_running = snap.get("host_running").and_then(|x| x.as_bool()).unwrap_or(false);
         let host_code = snap.get("host_device_code").and_then(|x| x.as_str()).unwrap_or("");
-        let host_pin = snap.get("host_pin").and_then(|x| x.as_str()).unwrap_or("----");
+        let host_pin = snap.get("host_pin").and_then(|x| x.as_str()).unwrap_or("------");
+        let host_ticket = snap.get("host_one_time_ticket").and_then(|x| x.as_str()).unwrap_or("");
 
         ui.columns(2, |cols| {
             // Left: Share / Host
@@ -1909,7 +1910,7 @@ impl LanternDesktopApp {
                                         Ok(v) => format!(
                                             "Sẵn sàng · Mã P2P: {} · PIN: {}",
                                             v["deviceCode"].as_str().unwrap_or("---"),
-                                            v["accessPin"].as_str().unwrap_or("----")
+                                            v["accessPin"].as_str().unwrap_or("------")
                                         ),
                                         Err(e) => e,
                                     };
@@ -1932,16 +1933,28 @@ impl LanternDesktopApp {
                     });
                     ui.add_space(6.0);
                     ui.group(|ui| {
-                        let invite_line = crate::qr::build_join_qr_payload(
-                            host_code,
-                            host_pin,
-                            self.coord_url_input.trim(),
-                            crate::DEFAULT_COORD_URL,
-                        );
+                        let invite_line = if !host_ticket.is_empty() {
+                            crate::qr::build_one_time_invite_payload(
+                                host_code,
+                                host_ticket,
+                                self.coord_url_input.trim(),
+                                crate::DEFAULT_COORD_URL,
+                            )
+                        } else {
+                            crate::qr::build_join_qr_payload(
+                                host_code,
+                                host_pin,
+                                self.coord_url_input.trim(),
+                                crate::DEFAULT_COORD_URL,
+                            )
+                        };
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.label(format!("Mã phòng P2P:  {}", format_9_code(host_code)));
-                                ui.label(format!("PIN:  {host_pin}"));
+                                ui.label(format!("PIN 6 số:  {host_pin}"));
+                                if !host_ticket.is_empty() {
+                                    ui.small("Vé mời 1 lần (QR / Link · 5 phút, không lộ PIN)");
+                                }
                                 ui.add_space(4.0);
                                 ui.horizontal_wrapped(|ui| {
                                     if ui.button("📋 Copy dòng mời").clicked() && !host_code.is_empty() {

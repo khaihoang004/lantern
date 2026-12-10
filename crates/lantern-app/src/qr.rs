@@ -29,6 +29,30 @@ pub fn build_join_qr_payload(code: &str, pin: &str, coord_url: &str, default_coo
     s
 }
 
+/// Builds a Zero-Knowledge one-time invite link (`lantern://join?c=<9digits>&t=<32hex>`)
+/// with a 128-bit single-use ticket instead of exposing a PIN in URL/QR history.
+pub fn build_one_time_invite_payload(
+    code: &str,
+    ticket_hex: &str,
+    coord_url: &str,
+    default_coord_url: &str,
+) -> String {
+    let digits: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
+    let t_clean = ticket_hex.trim();
+    let mut s = if t_clean.is_empty() {
+        format!("lantern://join?c={digits}")
+    } else {
+        format!("lantern://join?c={digits}&t={}", pct_encode_qr(t_clean))
+    };
+    let cu = coord_url.trim().trim_end_matches('/');
+    let def = default_coord_url.trim().trim_end_matches('/');
+    if !cu.is_empty() && cu != def {
+        s.push_str("&u=");
+        s.push_str(&pct_encode_qr(cu));
+    }
+    s
+}
+
 fn pct_encode_qr(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for b in raw.as_bytes() {
@@ -106,6 +130,12 @@ pub fn parse_join_invite(raw: &str) -> Option<ParsedJoinInvite> {
                     }
                     "p" => {
                         pin = pct_decode_qr(v).trim().to_string();
+                    }
+                    "t" => {
+                        let t = pct_decode_qr(v).trim().to_string();
+                        if !t.is_empty() {
+                            pin = format!("ot:{t}");
+                        }
                     }
                     "u" => {
                         let u = pct_decode_qr(v).trim().to_string();
@@ -709,5 +739,17 @@ mod tests {
 
         assert_eq!(parse_join_invite("192.168.1.5"), None);
         assert_eq!(parse_join_invite("192.168.1.5:7000"), None);
+
+        let ot_uri = build_one_time_invite_payload("515737209", "0123456789abcdef0123456789abcdef", def, def);
+        assert_eq!(ot_uri, "lantern://join?c=515737209&t=0123456789abcdef0123456789abcdef");
+        assert_eq!(
+            parse_join_invite(&ot_uri),
+            Some(ParsedJoinInvite {
+                code: "515737209".into(),
+                pin: "ot:0123456789abcdef0123456789abcdef".into(),
+                coord_url: None,
+                structured: true,
+            })
+        );
     }
 }
