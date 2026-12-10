@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,7 @@ pub(crate) const PKT_MEDIA: u8 = 1;
 pub(crate) const PKT_CTRL: u8 = 2;
 pub(crate) const PKT_KEEPALIVE: u8 = 3;
 pub(crate) const PKT_CTRL_ACK: u8 = 4;
+pub(crate) const PKT_FEC: u8 = 5;
 pub(crate) const LP_HEADER_LEN: usize = 22;
 pub(crate) const MAX_UDP_CHUNK_PAYLOAD: usize = 1160;
 pub(crate) const DIR_HOST_TO_CLIENT: u32 = 1;
@@ -297,10 +298,15 @@ struct PartialFrame {
     total_chunks: u16,
     received: u16,
     chunks: Vec<Option<Vec<u8>>>,
+    fec_m: u8,
+    orig_len: Option<u32>,
+    parity_received: u16,
+    parity_chunks: Vec<Option<Vec<u8>>>,
 }
 
 pub(crate) struct UdpFrameReassembler {
     frames: BTreeMap<u32, PartialFrame>,
+    completed_frames: BTreeSet<u32>,
     newest_id: u32,
     chunks_received: u32,
     chunks_lost: u32,
@@ -312,6 +318,7 @@ impl UdpFrameReassembler {
     pub(crate) fn new() -> Self {
         Self {
             frames: BTreeMap::new(),
+            completed_frames: BTreeSet::new(),
             newest_id: 0,
             chunks_received: 0,
             chunks_lost: 0,
@@ -334,6 +341,93 @@ impl UdpFrameReassembler {
         snap
     }
 
+    fn accept_frame_id(&mut self, frame_id: u32, kind: u8) -> bool {
+        if frame_id > self.newest_id {
+            if self.newest_id > 0 && frame_id > self.newest_id + 1 {
+                let skipped = (frame_id - self.newest_id - 1).min(32);
+                self.chunks_lost = self.chunks_lost.saturating_add(skipped);
+                if kind == 1 {
+                    self.video_frames_dropped = self.video_frames_dropped.saturating_add(skipped);
+                }
+            }
+            self.newest_id = frame_id;
+        }
+        if self.completed_frames.contains(&frame_id) || frame_id.saturating_add(4) < self.newest_id {
+            return false;
+        }
+        let newest = self.newest_id;
+        let mut evicted_lost = 0u32;
+        let mut evicted_vdrop = 0u32;
+        self.frames.retain(|&fid, pf| {
+            if fid.saturating_add(4) >= newest {
+                true
+            } else {
+                let missing = pf.total_chunks.saturating_sub(pf.received) as u32;
+                evicted_lost = evicted_lost.saturating_add(missing.max(1));
+                if pf.kind == 1 {
+                    evicted_vdrop = evicted_vdrop.saturating_add(1);
+                }
+                false
+            }
+        });
+        self.chunks_lost = self.chunks_lost.saturating_add(evicted_lost);
+        self.video_frames_dropped = self.video_frames_dropped.saturating_add(evicted_vdrop);
+        self.completed_frames
+            .retain(|&fid| fid.saturating_add(16) >= newest);
+        true
+    }
+
+    fn try_finish_partial(&mut self, frame_id: u32) -> Option<Vec<u8>> {
+        let can_complete = self
+            .frames
+            .get(&frame_id)
+            .map(|e| {
+                e.received == e.total_chunks
+                    || (e.orig_len.is_some()
+                        && e.received.saturating_add(e.parity_received) >= e.total_chunks)
+            })
+            .unwrap_or(false);
+        if !can_complete {
+            return None;
+        }
+        let done = self.frames.remove(&frame_id)?;
+        let merged = if done.received == done.total_chunks {
+            let total_len: usize = done.chunks.iter().flatten().map(|c| c.len()).sum();
+            let mut m = Vec::with_capacity(total_len);
+            for ch in done.chunks.into_iter().flatten() {
+                m.extend_from_slice(&ch);
+            }
+            m
+        } else {
+            let orig_len = done.orig_len? as usize;
+            let k = done.total_chunks as usize;
+            let m = done.fec_m as usize;
+            let recovered = lantern_net::fec::rs_recover_frame(
+                &done.chunks,
+                &done.parity_chunks,
+                k,
+                m,
+                orig_len,
+            )?;
+            let lost_data = done.total_chunks.saturating_sub(done.received) as u32;
+            self.chunks_lost = self.chunks_lost.saturating_add(lost_data);
+            recovered
+        };
+
+        self.completed_frames.insert(frame_id);
+        if done.kind == 1 {
+            self.video_frames_completed = self.video_frames_completed.saturating_add(1);
+        }
+        let mut pkt = Vec::with_capacity(12 + merged.len());
+        pkt.push(done.kind);
+        pkt.push(done.flags);
+        pkt.push(done.codec);
+        pkt.push(0);
+        pkt.extend_from_slice(&done.ts_us.to_le_bytes());
+        pkt.extend_from_slice(&merged);
+        Some(pkt)
+    }
+
     pub(crate) fn push_media_chunk(&mut self, pt: &[u8]) -> Option<Vec<u8>> {
         if pt.len() < LP_HEADER_LEN || &pt[..2] != LP_MAGIC || pt[2] != PKT_MEDIA {
             return None;
@@ -352,39 +446,14 @@ impl UdpFrameReassembler {
         if total_chunks == 0 || total_chunks > 2048 || chunk_idx >= total_chunks {
             return None;
         }
-        if frame_id > self.newest_id {
-            if self.newest_id > 0 && frame_id > self.newest_id + 1 {
-                let skipped = (frame_id - self.newest_id - 1).min(32);
-                self.chunks_lost = self.chunks_lost.saturating_add(skipped);
-                if kind == 1 {
-                    self.video_frames_dropped = self.video_frames_dropped.saturating_add(skipped);
-                }
-            }
-            self.newest_id = frame_id;
-        }
-        if frame_id.saturating_add(4) < self.newest_id {
+        if !self.accept_frame_id(frame_id, kind) {
             return None;
         }
         self.chunks_received = self.chunks_received.saturating_add(1);
-        let newest = self.newest_id;
-        let mut evicted_lost = 0u32;
-        let mut evicted_vdrop = 0u32;
-        self.frames.retain(|&fid, pf| {
-            if fid.saturating_add(4) >= newest {
-                true
-            } else {
-                let missing = pf.total_chunks.saturating_sub(pf.received) as u32;
-                evicted_lost = evicted_lost.saturating_add(missing.max(1));
-                if pf.kind == 1 {
-                    evicted_vdrop = evicted_vdrop.saturating_add(1);
-                }
-                false
-            }
-        });
-        self.chunks_lost = self.chunks_lost.saturating_add(evicted_lost);
-        self.video_frames_dropped = self.video_frames_dropped.saturating_add(evicted_vdrop);
 
         if total_chunks == 1 {
+            self.frames.remove(&frame_id);
+            self.completed_frames.insert(frame_id);
             if kind == 1 {
                 self.video_frames_completed = self.video_frames_completed.saturating_add(1);
             }
@@ -406,6 +475,10 @@ impl UdpFrameReassembler {
             total_chunks,
             received: 0,
             chunks: vec![None; total_chunks as usize],
+            fec_m: 0,
+            orig_len: None,
+            parity_received: 0,
+            parity_chunks: Vec::new(),
         });
         if entry.total_chunks != total_chunks {
             return None;
@@ -415,24 +488,74 @@ impl UdpFrameReassembler {
             entry.chunks[idx] = Some(payload.to_vec());
             entry.received += 1;
         }
-        if entry.received == entry.total_chunks {
-            let done = self.frames.remove(&frame_id)?;
-            if done.kind == 1 {
-                self.video_frames_completed = self.video_frames_completed.saturating_add(1);
-            }
-            let total_len: usize = done.chunks.iter().flatten().map(|c| c.len()).sum();
-            let mut pkt = Vec::with_capacity(12 + total_len);
-            pkt.push(done.kind);
-            pkt.push(done.flags);
-            pkt.push(done.codec);
-            pkt.push(0);
-            pkt.extend_from_slice(&done.ts_us.to_le_bytes());
-            for ch in done.chunks.into_iter().flatten() {
-                pkt.extend_from_slice(&ch);
-            }
-            return Some(pkt);
+        self.try_finish_partial(frame_id)
+    }
+
+    pub(crate) fn push_fec_chunk(&mut self, pt: &[u8]) -> Option<Vec<u8>> {
+        if pt.len() < LP_HEADER_LEN + lantern_net::fec::FEC_SUBHDR_LEN
+            || &pt[..2] != LP_MAGIC
+            || pt[2] != PKT_FEC
+        {
+            return None;
         }
-        None
+        let flags = pt[3];
+        let frame_id = u32::from_be_bytes([pt[4], pt[5], pt[6], pt[7]]);
+        let parity_idx = u16::from_be_bytes([pt[8], pt[9]]);
+        let k = u16::from_be_bytes([pt[10], pt[11]]);
+        let kind = pt[12];
+        let codec = pt[13];
+        let ts_us = u64::from_le_bytes([
+            pt[14], pt[15], pt[16], pt[17], pt[18], pt[19], pt[20], pt[21],
+        ]);
+        let sub = &pt[LP_HEADER_LEN..];
+        let m = sub[0];
+        let orig_len = u32::from_le_bytes([sub[2], sub[3], sub[4], sub[5]]);
+        let parity_payload = &sub[lantern_net::fec::FEC_SUBHDR_LEN..];
+
+        if k == 0
+            || k as usize > lantern_net::fec::MAX_DATA_SHARDS
+            || m == 0
+            || m as usize > lantern_net::fec::MAX_PARITY_SHARDS
+            || parity_idx >= m as u16
+            || orig_len == 0
+            || parity_payload.is_empty()
+        {
+            return None;
+        }
+        if !self.accept_frame_id(frame_id, kind) {
+            return None;
+        }
+        self.chunks_received = self.chunks_received.saturating_add(1);
+
+        let entry = self.frames.entry(frame_id).or_insert_with(|| PartialFrame {
+            flags,
+            kind,
+            codec,
+            ts_us,
+            total_chunks: k,
+            received: 0,
+            chunks: vec![None; k as usize],
+            fec_m: m,
+            orig_len: Some(orig_len),
+            parity_received: 0,
+            parity_chunks: vec![None; m as usize],
+        });
+        if entry.total_chunks != k {
+            return None;
+        }
+        if entry.fec_m == 0 {
+            entry.fec_m = m;
+            entry.orig_len = Some(orig_len);
+            entry.parity_chunks = vec![None; m as usize];
+        } else if entry.fec_m != m {
+            return None;
+        }
+        let pidx = parity_idx as usize;
+        if entry.parity_chunks[pidx].is_none() {
+            entry.parity_chunks[pidx] = Some(parity_payload.to_vec());
+            entry.parity_received += 1;
+        }
+        self.try_finish_partial(frame_id)
     }
 }
 
@@ -541,6 +664,7 @@ fn spawn_host_p2p_udp_pump(
     let tx_seq = Arc::new(AtomicU64::new(1));
     let (reply_tx, mut reply_rx) = mpsc::channel::<String>(32);
     let peer_addr_shared = Arc::new(Mutex::new(peer_addr));
+    let fec_pct_shared = Arc::new(AtomicU8::new(0));
 
     // Control receiver + Selective Mini-ARQ + AEAD-verified roaming + UDP keepalive + reply sender
     let st_rx = state.clone();
@@ -548,6 +672,7 @@ fn spawn_host_p2p_udp_pump(
     let seq_rx = Arc::clone(&tx_seq);
     let cancel_rx = Arc::clone(&session_cancel);
     let peer_addr_rx = Arc::clone(&peer_addr_shared);
+    let fec_pct_rx = Arc::clone(&fec_pct_shared);
     tokio::spawn(async move {
         let mut buf = [0u8; 4096];
         let mut keepalive = tokio::time::interval(Duration::from_secs(2));
@@ -603,13 +728,20 @@ fn spawn_host_p2p_udp_pump(
                                         let view_only = st_rx.policy.lock().unwrap().strict_mode;
                                         let mut bye = false;
                                         for item in delivered {
-                                            if serde_json::from_str::<serde_json::Value>(&item)
-                                                .ok()
-                                                .and_then(|v| v.get("t").and_then(|x| x.as_str()).map(|s| s == "bye"))
-                                                .unwrap_or(false)
-                                            {
-                                                bye = true;
-                                                break;
+                                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&item) {
+                                                match v.get("t").and_then(|x| x.as_str()) {
+                                                    Some("bye") => {
+                                                        bye = true;
+                                                        break;
+                                                    }
+                                                    Some("fec") => {
+                                                        if let Some(pct) = v.get("pct").and_then(|x| x.as_u64()) {
+                                                            fec_pct_rx.store(pct.min(35) as u8, Ordering::Release);
+                                                        }
+                                                        continue;
+                                                    }
+                                                    _ => {}
+                                                }
                                             }
                                             ws::handle_browser_cmd(&st_rx, &item, &reply_tx, view_only);
                                         }
@@ -687,8 +819,9 @@ fn spawn_host_p2p_udp_pump(
         }
     });
 
-    // Media sender over AES-128-GCM chunked UDP
+    // Media sender over AES-128-GCM chunked UDP + Adaptive RS FEC
     let peer_addr_tx = Arc::clone(&peer_addr_shared);
+    let fec_pct_tx = Arc::clone(&fec_pct_shared);
     tokio::spawn(async move {
         let mut rx = state.web_tx.subscribe();
         let mut frame_id = 1u32;
@@ -713,7 +846,7 @@ fn spawn_host_p2p_udp_pump(
                         let chunks: Vec<&[u8]> = frame.data.chunks(MAX_UDP_CHUNK_PAYLOAD).collect();
                         let total = chunks.len().max(1) as u16;
                         let cur_peer = *peer_addr_tx.lock().unwrap();
-                        for (idx, chunk) in chunks.into_iter().enumerate() {
+                        for (idx, chunk) in chunks.iter().enumerate() {
                             let lp = build_lp_packet(
                                 PKT_MEDIA,
                                 frame.flags,
@@ -728,6 +861,42 @@ fn spawn_host_p2p_udp_pump(
                             let seq = tx_seq.fetch_add(1, Ordering::Relaxed);
                             if let Some(enc) = encrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, seq, &lp) {
                                 let _ = sock.send_to(&enc, cur_peer).await;
+                            }
+                        }
+                        let fec_pct = fec_pct_tx.load(Ordering::Acquire);
+                        let m = lantern_net::fec::parity_count_for_frame(
+                            chunks.len(),
+                            fec_pct,
+                            frame.kind == 1 && (frame.flags & 1) != 0,
+                            frame.kind == 2,
+                        );
+                        if m > 0 {
+                            let shard_len = chunks.iter().map(|c| c.len()).max().unwrap_or(0);
+                            let parities = lantern_net::fec::rs_encode_parity(&chunks, shard_len, m);
+                            let orig_len_le = (frame.data.len() as u32).to_le_bytes();
+                            for (p_idx, parity) in parities.into_iter().enumerate() {
+                                let mut fec_pl = Vec::with_capacity(
+                                    lantern_net::fec::FEC_SUBHDR_LEN + parity.len(),
+                                );
+                                fec_pl.push(m as u8);
+                                fec_pl.push(0);
+                                fec_pl.extend_from_slice(&orig_len_le);
+                                fec_pl.extend_from_slice(&parity);
+                                let lp = build_lp_packet(
+                                    PKT_FEC,
+                                    frame.flags,
+                                    fid,
+                                    p_idx as u16,
+                                    total,
+                                    frame.kind,
+                                    frame.codec,
+                                    frame.ts_us,
+                                    &fec_pl,
+                                );
+                                let seq = tx_seq.fetch_add(1, Ordering::Relaxed);
+                                if let Some(enc) = encrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, seq, &lp) {
+                                    let _ = sock.send_to(&enc, cur_peer).await;
+                                }
                             }
                         }
                     }
@@ -1438,6 +1607,11 @@ pub async fn connect_wan_hybrid(
                                         let _ = from_tx.send(RemoteWsMsg::Binary(frame_bytes));
                                     }
                                 }
+                                PKT_FEC => {
+                                    if let Some(frame_bytes) = reasm.push_fec_chunk(&pt) {
+                                        let _ = from_tx.send(RemoteWsMsg::Binary(frame_bytes));
+                                    }
+                                }
                                 PKT_CTRL => {
                                     let cseq = u32::from_be_bytes([pt[4], pt[5], pt[6], pt[7]]);
                                     if let Ok(txt) = std::str::from_utf8(&pt[LP_HEADER_LEN..]) {
@@ -1568,6 +1742,15 @@ pub async fn connect_wan_hybrid(
                             let _ = sock.send_to(&enc, peer_addr).await;
                         }
                     }
+                    if let Some(fec_pct) = dec.new_fec_pct {
+                        let fec_txt = format!(r#"{{"t":"fec","pct":{fec_pct}}}"#);
+                        let cseq = ctrl_tx.enqueue(fec_txt.clone(), now);
+                        let lp = build_lp_packet(PKT_CTRL, 0, cseq, 0, 1, 0, 0, 0, fec_txt.as_bytes());
+                        if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
+                            seq += 1;
+                            let _ = sock.send_to(&enc, peer_addr).await;
+                        }
+                    }
                 }
                 _ = keepalive.tick() => {
                     if last_rx.elapsed() >= Duration::from_secs(12) {
@@ -1653,5 +1836,50 @@ mod tests {
 
         let wrong_zk = derive_zk_material(&s1, "515737209", "482911", &c_nonce, &h_nonce);
         assert!(decrypt_ice_candidates(&wrong_zk.session_key, DIR_HOST_TO_CLIENT, &enc).is_none());
+    }
+
+    #[test]
+    fn udp_reassembler_recovers_dropped_chunk_via_rs_fec_without_duplicate() {
+        let payload: Vec<u8> = (0..5000).map(|i| ((i * 29 + 3) % 251) as u8).collect();
+        let chunks: Vec<&[u8]> = payload.chunks(MAX_UDP_CHUNK_PAYLOAD).collect();
+        let k = chunks.len() as u16;
+        assert_eq!(k, 5);
+        let m = lantern_net::fec::parity_count_for_frame(chunks.len(), 25, true, false);
+        assert_eq!(m, 2);
+        let parities = lantern_net::fec::rs_encode_parity(&chunks, MAX_UDP_CHUNK_PAYLOAD, m);
+        let orig_len_le = (payload.len() as u32).to_le_bytes();
+
+        let mut reasm = UdpFrameReassembler::new();
+        // Drop data chunks 1 and 4 (last short chunk), feed remaining chunks 0, 2, 3
+        for idx in [0usize, 2, 3] {
+            let pkt = build_lp_packet(PKT_MEDIA, 1, 42, idx as u16, k, 1, 0, 99_000, chunks[idx]);
+            assert!(reasm.push_media_chunk(&pkt).is_none());
+        }
+        // First parity shard is enough to cover 1 missing? No, 2 missing -> still None after p=0
+        let mut p0 = vec![m as u8, 0];
+        p0.extend_from_slice(&orig_len_le);
+        p0.extend_from_slice(&parities[0]);
+        assert!(reasm
+            .push_fec_chunk(&build_lp_packet(PKT_FEC, 1, 42, 0, k, 1, 0, 99_000, &p0))
+            .is_none());
+
+        // Second parity shard p=1 triggers immediate 0-RTT recovery
+        let mut p1 = vec![m as u8, 0];
+        p1.extend_from_slice(&orig_len_le);
+        p1.extend_from_slice(&parities[1]);
+        let recovered = reasm
+            .push_fec_chunk(&build_lp_packet(PKT_FEC, 1, 42, 1, k, 1, 0, 99_000, &p1))
+            .expect("should recover frame 42 via RS FEC");
+        assert_eq!(recovered[0], 1);
+        assert_eq!(&recovered[12..], payload.as_slice());
+
+        // Trailing late data chunk 1 must be ignored without emitting a duplicate frame
+        let late = build_lp_packet(PKT_MEDIA, 1, 42, 1, k, 1, 0, 99_000, chunks[1]);
+        assert!(reasm.push_media_chunk(&late).is_none());
+
+        let snap = reasm.take_loss_snapshot();
+        assert_eq!(snap.video_frames_completed, 1);
+        assert_eq!(snap.video_frames_dropped, 0);
+        assert_eq!(snap.chunks_lost, 2);
     }
 }

@@ -18,6 +18,8 @@ pub enum AbrState {
 #[derive(Clone, Copy, Debug)]
 pub struct AbrDecision {
     pub new_bitrate_kbps: Option<u32>,
+    pub new_fec_pct: Option<u8>,
+    pub fec_pct: u8,
     pub request_idr: bool,
     pub loss_pct: f32,
     pub rtt_ms: u32,
@@ -25,7 +27,7 @@ pub struct AbrDecision {
     pub state: AbrState,
 }
 
-/// Delay + Loss Adaptive Bitrate (GCC-lite AIMD) controller for real-time UDP video streams.
+/// Delay + Loss Adaptive Bitrate (GCC-lite AIMD) controller with Adaptive FEC control.
 pub struct AbrController {
     min_kbps: u32,
     max_kbps: u32,
@@ -35,6 +37,10 @@ pub struct AbrController {
     min_rtt_seen_at: Option<Instant>,
     ewma_rtt_ms: Option<f32>,
     last_rtt_ms: u32,
+    ewma_loss_pct: f32,
+    fec_pct: u8,
+    last_sent_fec_pct: u8,
+    fec_clean_ticks: u32,
     clean_ticks: u32,
     last_idr_at: Option<Instant>,
     state: AbrState,
@@ -54,6 +60,10 @@ impl AbrController {
             min_rtt_seen_at: None,
             ewma_rtt_ms: None,
             last_rtt_ms: 0,
+            ewma_loss_pct: 0.0,
+            fec_pct: 0,
+            last_sent_fec_pct: 0,
+            fec_clean_ticks: 0,
             clean_ticks: 0,
             last_idr_at: None,
             state: AbrState::Normal,
@@ -165,8 +175,43 @@ impl AbrController {
             }
         }
 
+        if total > 0 {
+            self.ewma_loss_pct = self.ewma_loss_pct * 0.65 + loss_pct * 0.35;
+        } else {
+            self.ewma_loss_pct *= 0.85;
+        }
+        let target_fec: u8 = if loss_pct >= 8.0 || self.ewma_loss_pct >= 7.0 {
+            30
+        } else if loss_pct >= 3.0 || self.ewma_loss_pct >= 2.5 {
+            25
+        } else if loss_pct >= 0.5 || self.ewma_loss_pct >= 0.5 || snap.video_frames_dropped >= 1 {
+            15
+        } else {
+            0
+        };
+        if target_fec > self.fec_pct {
+            self.fec_pct = target_fec;
+            self.fec_clean_ticks = 0;
+        } else if target_fec < self.fec_pct {
+            self.fec_clean_ticks = self.fec_clean_ticks.saturating_add(1);
+            if self.fec_clean_ticks >= 6 {
+                self.fec_pct = target_fec;
+                self.fec_clean_ticks = 0;
+            }
+        } else {
+            self.fec_clean_ticks = 0;
+        }
+        let new_fec_pct = if self.fec_pct != self.last_sent_fec_pct {
+            self.last_sent_fec_pct = self.fec_pct;
+            Some(self.fec_pct)
+        } else {
+            None
+        };
+
         AbrDecision {
             new_bitrate_kbps,
+            new_fec_pct,
+            fec_pct: self.fec_pct,
             request_idr,
             loss_pct,
             rtt_ms: self.last_rtt_ms,
@@ -289,5 +334,44 @@ mod tests {
         );
         assert_eq!(d2.new_bitrate_kbps, None);
         assert_eq!(d2.state, AbrState::Normal);
+    }
+
+    #[test]
+    fn abr_enables_adaptive_fec_on_loss_and_turns_off_when_clean() {
+        let mut abr = AbrController::new(8_000);
+        let t0 = Instant::now();
+        abr.on_rtt_sample(20, t0);
+
+        let clean = FrameLossSnapshot {
+            chunks_received: 100,
+            chunks_lost: 0,
+            video_frames_completed: 30,
+            video_frames_dropped: 0,
+        };
+        let d0 = abr.on_interval(clean, t0 + Duration::from_millis(500));
+        assert_eq!(d0.fec_pct, 0);
+        assert_eq!(d0.new_fec_pct, None);
+
+        // Loss 4% -> turns on 25% FEC immediately
+        let loss4 = FrameLossSnapshot {
+            chunks_received: 96,
+            chunks_lost: 4,
+            video_frames_completed: 30,
+            video_frames_dropped: 0,
+        };
+        let d1 = abr.on_interval(loss4, t0 + Duration::from_millis(1000));
+        assert_eq!(d1.fec_pct, 25);
+        assert_eq!(d1.new_fec_pct, Some(25));
+
+        // Clean network holds FEC on during 6-tick hysteresis, then turns off
+        let mut off_tick = None;
+        for step in 1..=10u64 {
+            let d = abr.on_interval(clean, t0 + Duration::from_millis(1000 + step * 500));
+            if d.new_fec_pct == Some(0) {
+                off_tick = Some(step);
+                break;
+            }
+        }
+        assert!(off_tick.is_some());
     }
 }

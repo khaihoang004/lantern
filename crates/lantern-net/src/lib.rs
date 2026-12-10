@@ -1,6 +1,7 @@
 pub mod abr;
 pub mod ctrl_arq;
 pub mod discovery;
+pub mod fec;
 pub mod interfaces;
 pub mod portmap;
 pub mod punch;

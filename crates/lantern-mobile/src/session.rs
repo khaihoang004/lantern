@@ -17,7 +17,7 @@ use crate::p2p_proto::{
     decrypt_udp_packet, derive_room_p2p_key, derive_zk_material, encrypt_ice_candidates,
     encrypt_udp_packet, gather_udp_candidates, generate_x25519_ephemeral, is_local_coord,
     UdpFrameReassembler, DIR_CLIENT_TO_HOST, DIR_HOST_TO_CLIENT, LP_HEADER_LEN, LP_MAGIC,
-    PKT_CTRL, PKT_CTRL_ACK, PKT_KEEPALIVE, PKT_MEDIA,
+    PKT_CTRL, PKT_CTRL_ACK, PKT_FEC, PKT_KEEPALIVE, PKT_MEDIA,
 };
 
 pub trait SessionCallback: Send + Sync + 'static {
@@ -718,6 +718,17 @@ async fn run_wan_1on1_client(
                                     );
                                 }
                             }
+                            PKT_FEC => {
+                                if let Some(frame) = reasm.push_fec_chunk(&pt) {
+                                    cb.on_media_frame(
+                                        frame.kind,
+                                        frame.flags,
+                                        frame.codec,
+                                        frame.ts_us,
+                                        &frame.payload,
+                                    );
+                                }
+                            }
                             PKT_CTRL => {
                                 let cseq = u32::from_be_bytes([pt[4], pt[5], pt[6], pt[7]]);
                                 if let Ok(txt) = std::str::from_utf8(&pt[LP_HEADER_LEN..]) {
@@ -843,6 +854,15 @@ async fn run_wan_1on1_client(
                     let idr_txt = r#"{"t":"idr"}"#;
                     let cseq = ctrl_tx.enqueue(idr_txt.to_string(), now);
                     let lp = build_lp_packet(PKT_CTRL, 0, cseq, 0, 1, 0, 0, 0, idr_txt.as_bytes());
+                    if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
+                        seq += 1;
+                        let _ = sock.send_to(&enc, peer_addr).await;
+                    }
+                }
+                if let Some(fec_pct) = dec.new_fec_pct {
+                    let fec_txt = format!(r#"{{"t":"fec","pct":{fec_pct}}}"#);
+                    let cseq = ctrl_tx.enqueue(fec_txt.clone(), now);
+                    let lp = build_lp_packet(PKT_CTRL, 0, cseq, 0, 1, 0, 0, 0, fec_txt.as_bytes());
                     if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
                         seq += 1;
                         let _ = sock.send_to(&enc, peer_addr).await;
@@ -1203,8 +1223,13 @@ fn spawn_mobile_room_mesh_peer(
                                     }
                                 }
                             }
-                        } else if pt.len() >= LP_HEADER_LEN && &pt[..2] == LP_MAGIC && pt[2] == PKT_MEDIA {
-                            if let Some(frame) = reasm.push_media_chunk(&pt) {
+                        } else if pt.len() >= LP_HEADER_LEN && &pt[..2] == LP_MAGIC && (pt[2] == PKT_MEDIA || pt[2] == PKT_FEC) {
+                            let frame_opt = if pt[2] == PKT_MEDIA {
+                                reasm.push_media_chunk(&pt)
+                            } else {
+                                reasm.push_fec_chunk(&pt)
+                            };
+                            if let Some(frame) = frame_opt {
                                 if frame.kind == 1 || frame.kind == 2 {
                                     let pres_match = active_presenter.lock().unwrap().as_deref() == Some(peer_id.as_str());
                                     if pres_match {
