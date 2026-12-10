@@ -1272,6 +1272,26 @@ fn extract_room_member_id(m: &serde_json::Value) -> Option<&str> {
     m.get("id").or_else(|| m.get("member_id")).and_then(|id| id.as_str())
 }
 
+pub(crate) fn stop_room_only_host(state: &AppState) {
+    let wan_active = state
+        .wan_agent_cancel
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|c| !c.load(Ordering::Acquire));
+    if wan_active || state.host_device_code.lock().unwrap().is_some() {
+        return;
+    }
+    if !state.room_sessions.lock().unwrap().is_empty() {
+        return;
+    }
+    let taken = state.host.lock().unwrap().take();
+    if let Some(host) = taken {
+        host.stop_session();
+        drop(host);
+    }
+}
+
 fn ensure_host_started_for_room(state: &AppState, synthetic: bool) {
     let cap_src = match state.host_capture_source.lock().unwrap().as_str() {
         "window" => 1,
@@ -1886,6 +1906,7 @@ pub async fn join_room_session(
         mesh.shutdown();
         let _ = writer.close().await;
         bg_state.room_sessions.lock().unwrap().remove(&bg_session_id);
+        stop_room_only_host(&bg_state);
     });
 
     Ok(serde_json::json!({

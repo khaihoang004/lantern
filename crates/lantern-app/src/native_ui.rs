@@ -1246,6 +1246,9 @@ impl LanternDesktopApp {
                     auto_share,
                 } => {
                     self.active_room_pin = room_pin;
+                    self.host_status = "Sẵn sàng chia sẻ với độ trễ phần cứng.".into();
+                    self.room_create_status.clear();
+                    self.room_join_status.clear();
                     self.start_room_feed(ctx.clone(), &session_id);
                     if !self.room_devices_loaded {
                         self.refresh_room_devices();
@@ -1281,7 +1284,10 @@ impl LanternDesktopApp {
                     self.stop_feed();
                     self.stage = ActiveStage::Console;
                     if is_room {
+                        self.host_status = "Sẵn sàng chia sẻ với độ trễ phần cứng.".into();
+                        self.room_create_status.clear();
                         self.room_join_status = reason;
+                        need_state_refresh = true;
                     } else {
                         self.quick_status = reason;
                     }
@@ -2575,11 +2581,20 @@ impl LanternDesktopApp {
                         self.send_room_json(session_id, serde_json::json!({"type": "end_room"}));
                     }
                     self.stop_feed();
+                    let done_msg = if is_owner {
+                        "Đã kết thúc phòng họp.".to_string()
+                    } else {
+                        "Đã rời phòng họp.".to_string()
+                    };
+                    self.host_status = done_msg.clone();
+                    self.room_create_status.clear();
                     self.call_api(
                         "POST",
                         "/api/rooms/leave".into(),
                         Some(serde_json::json!({"session_id": session_id, "end_room": is_owner})),
-                        |_, _| {},
+                        move |_, tx| {
+                            let _ = tx.send(UiEvent::StatusMsg("host".into(), done_msg));
+                        },
                     );
                     self.stage = ActiveStage::Console;
                     return;
