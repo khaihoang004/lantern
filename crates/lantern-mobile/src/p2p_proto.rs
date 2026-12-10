@@ -7,6 +7,9 @@ use aes_gcm::{Aes128Gcm, Nonce};
 use lantern_net::interfaces::{list_ranked_interfaces, InterfaceKind};
 use lantern_net::punch::PunchSockets;
 use lantern_net::stun::{probe_stun_on_socket, DEFAULT_STUN_SERVERS};
+use ring::agreement::{self, EphemeralPrivateKey, UnparsedPublicKey, X25519};
+use ring::rand::SystemRandom;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const LP_MAGIC: &[u8; 2] = b"LP";
@@ -34,6 +37,97 @@ pub fn derive_room_p2p_key(room_code: &str, token_hex: &str) -> [u8; 16] {
     let mut key = [0u8; 16];
     key.copy_from_slice(&digest[..16]);
     key
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkMaterial {
+    pub session_key: [u8; 16],
+    pub punch_token: [u8; 16],
+    pub host_proof: [u8; 32],
+    pub client_proof: [u8; 32],
+}
+
+pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+pub fn generate_x25519_ephemeral() -> Option<(EphemeralPrivateKey, [u8; 32])> {
+    let rng = SystemRandom::new();
+    let priv_key = EphemeralPrivateKey::generate(&X25519, &rng).ok()?;
+    let pub_key = priv_key.compute_public_key().ok()?;
+    let pub_arr: [u8; 32] = pub_key.as_ref().try_into().ok()?;
+    Some((priv_key, pub_arr))
+}
+
+pub fn agree_x25519_ephemeral(priv_key: EphemeralPrivateKey, peer_pub: &[u8; 32]) -> Option<[u8; 32]> {
+    let peer = UnparsedPublicKey::new(&X25519, peer_pub);
+    agreement::agree_ephemeral(priv_key, &peer, |shared| -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(shared);
+        out
+    })
+    .ok()
+}
+
+pub fn derive_zk_material(
+    shared: &[u8; 32],
+    code: &str,
+    secret: &str,
+    c_nonce: &[u8; 16],
+    h_nonce: &[u8; 16],
+) -> ZkMaterial {
+    let mut master_in = Vec::with_capacity(64 + code.len() + secret.len());
+    master_in.extend_from_slice(b"lantern-zk-v1:");
+    master_in.extend_from_slice(shared);
+    master_in.extend_from_slice(code.as_bytes());
+    master_in.push(b':');
+    master_in.extend_from_slice(secret.as_bytes());
+    master_in.extend_from_slice(c_nonce);
+    master_in.extend_from_slice(h_nonce);
+    let master: [u8; 32] = Sha256::digest(&master_in).into();
+
+    let sub = |label: &[u8]| -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(label);
+        h.update(master);
+        h.finalize().into()
+    };
+    let aes_full = sub(b"lantern-zk-aes:");
+    let punch_full = sub(b"lantern-zk-punch:");
+    let mut session_key = [0u8; 16];
+    let mut punch_token = [0u8; 16];
+    session_key.copy_from_slice(&aes_full[..16]);
+    punch_token.copy_from_slice(&punch_full[..16]);
+    ZkMaterial {
+        session_key,
+        punch_token,
+        host_proof: sub(b"lantern-zk-host-proof:"),
+        client_proof: sub(b"lantern-zk-client-proof:"),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct EncryptedIcePayload {
+    udp_candidates: Vec<SocketAddr>,
+}
+
+pub fn encrypt_ice_candidates(key: &[u8; 16], dir: u32, cands: &[SocketAddr]) -> Option<String> {
+    let raw = serde_json::to_vec(&EncryptedIcePayload {
+        udp_candidates: cands.to_vec(),
+    })
+    .ok()?;
+    encrypt_udp_packet(key, dir, 0, &raw).map(hex::encode)
+}
+
+pub fn decrypt_ice_candidates(key: &[u8; 16], dir: u32, enc_hex: &str) -> Option<Vec<SocketAddr>> {
+    let raw = hex::decode(enc_hex.trim()).ok()?;
+    let pt = decrypt_udp_packet(key, dir, &raw)?;
+    let parsed: EncryptedIcePayload = serde_json::from_slice(&pt).ok()?;
+    Some(parsed.udp_candidates)
 }
 
 pub fn encrypt_udp_packet(key: &[u8; 16], dir: u32, seq: u64, plaintext: &[u8]) -> Option<Vec<u8>> {

@@ -645,6 +645,9 @@ pub(crate) async fn room_inspect(
     if let Some(room) = guard.rooms.get(&norm) {
         if now.saturating_sub(room.updated_at_ms) <= ROOM_TTL_MS {
             let mut v = room_state_json(room);
+            if room.requires_pin {
+                v["members"] = serde_json::json!([]);
+            }
             v["kind"] = serde_json::json!("room");
             return Ok(Json(v));
         }

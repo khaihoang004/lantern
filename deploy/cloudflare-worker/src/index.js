@@ -4,7 +4,8 @@ const TTL_MS = 15 * 60 * 1000;
 const ROOM_TTL_MS = 6 * 60 * 60 * 1000;
 const ACCOUNT_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const LOCKOUT_MS = 5 * 60 * 1000;
-const MAX_FAILS = 5;
+const MAX_FAILS = 3;
+const MAX_GLOBAL_FAILS = 10;
 const PBKDF2_ITERS = 100_000;
 const INPUT_CMDS = new Set(["abs", "rel", "btn", "wheel", "key", "pad", "text"]);
 const PRESENTER_CTRL_CMDS = new Set(["start", "abr", "idr", "ping"]);
@@ -174,6 +175,15 @@ function buildRoomStateMsg(room, members) {
 }
 
 export class RoomCoordinator extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    if (typeof WebSocketRequestResponsePair === "function" && typeof ctx?.setWebSocketAutoResponse === "function") {
+      ctx.setWebSocketAutoResponse(
+        new WebSocketRequestResponsePair('{"type":"keepalive"}', '{"type":"pong"}')
+      );
+    }
+  }
+
   async issueAccountToken(acct) {
     const expiresAtMs = Date.now() + ACCOUNT_TOKEN_TTL_MS;
     const payload = `${acct.username}.${expiresAtMs}`;
@@ -426,7 +436,7 @@ export class RoomCoordinator extends DurableObject {
     if (request.method === "GET" && inspectMatch) {
       const room = await this.ctx.storage.get("room");
       if (room && now - room.updatedAtMs <= ROOM_TTL_MS) {
-        const members = (await this.ctx.storage.get("members")) || {};
+        const members = room.requiresPin ? {} : (await this.ctx.storage.get("members")) || {};
         const state = buildRoomStateMsg(room, members);
         return json({ kind: "room", ...state });
       }
@@ -558,7 +568,7 @@ export class RoomCoordinator extends DurableObject {
     if (request.method === "POST" && url.pathname === "/v1/register") {
       const body = await request.json();
       const existing = await this.ctx.storage.get("ticket");
-      if (existing && now - existing.updatedAtMs < TTL_MS) {
+      if (existing && now - existing.updatedAtMs < (existing.ttlMs || TTL_MS)) {
         if (!body.host_secret || existing.hostSecret !== body.host_secret) {
           return json({ error: "host_secret mismatch for active room" }, 403);
         }
@@ -566,28 +576,34 @@ export class RoomCoordinator extends DurableObject {
       const code = url.searchParams.get("code") || body.device_code;
       const hostSecret = existing?.hostSecret || body.host_secret || randomHex(16);
       const pinHash = await sha256Hex(`${code}:${body.access_pin || ""}`);
+      const blindMode = !!body.blind_mode;
+      const ttlMs = body.ttl_secs
+        ? Math.min(Math.max(Number(body.ttl_secs), 60), 900) * 1000
+        : TTL_MS;
       const ticket = {
         deviceCode: code,
         hostSecret,
         deviceName: body.device_name || "Lantern Host",
         httpPort: body.http_port || 47989,
         httpsPort: body.https_port || 47984,
-        candidates: body.candidates || [],
-        vpnIps: body.vpn_ips || [],
+        candidates: blindMode ? [] : (body.candidates || []),
+        vpnIps: blindMode ? [] : (body.vpn_ips || []),
+        blindMode,
+        ttlMs,
         pinHash,
         updatedAtMs: now,
       };
       await this.ctx.storage.put("ticket", ticket);
-      await this.ctx.storage.setAlarm(now + TTL_MS);
+      await this.ctx.storage.setAlarm(now + ttlMs);
       return json({
         device_code: code,
         host_secret: hostSecret,
-        expires_in_secs: Math.floor(TTL_MS / 1000),
+        expires_in_secs: Math.floor(ttlMs / 1000),
       });
     }
 
     const ticket = await this.ctx.storage.get("ticket");
-    if (!ticket || now - ticket.updatedAtMs > TTL_MS) {
+    if (!ticket || now - ticket.updatedAtMs > (ticket.ttlMs || TTL_MS)) {
       return json({ error: "Device code expired or not found" }, 404);
     }
 
@@ -613,8 +629,28 @@ export class RoomCoordinator extends DurableObject {
     const clientIp = request.headers.get("CF-Connecting-IP") || "unknown";
     const failKey = `fail:${clientIp}`;
     const failState = (await this.ctx.storage.get(failKey)) || { count: 0, lockedUntilMs: 0 };
-    if (failState.lockedUntilMs > now) {
+    const gFailState = (await this.ctx.storage.get("gfail")) || { count: 0, lockedUntilMs: 0 };
+    if (failState.lockedUntilMs > now || gFailState.lockedUntilMs > now) {
       return json({ error: "Too many wrong PIN attempts; temporarily locked" }, 429);
+    }
+
+    if (
+      request.headers.get("Upgrade") === "websocket" &&
+      url.pathname.startsWith("/v1/ws/") &&
+      url.searchParams.get("blind") === "1"
+    ) {
+      const cid = randomHex(6);
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      // Zero-Knowledge Blind Relay: defer auth to X25519 challenge-response between peers
+      this.ctx.acceptWebSocket(server, ["client", cid, clientIp]);
+      const notice = JSON.stringify({ type: "client_connected", clientId: cid, blind: true });
+      for (const h of this.ctx.getWebSockets("host")) {
+        try {
+          h.send(notice);
+        } catch {}
+      }
+      return new Response(null, { status: 101, webSocket: client });
     }
 
     const pinAttempt = url.searchParams.get("pin") ?? (request.method === "POST" ? (await request.clone().json()).access_pin : "");
@@ -624,6 +660,11 @@ export class RoomCoordinator extends DurableObject {
       await this.ctx.storage.put(failKey, {
         count: nextCount,
         lockedUntilMs: nextCount >= MAX_FAILS ? now + LOCKOUT_MS : 0,
+      });
+      const nextGlobal = gFailState.count + 1;
+      await this.ctx.storage.put("gfail", {
+        count: nextGlobal,
+        lockedUntilMs: nextGlobal >= MAX_GLOBAL_FAILS ? now + LOCKOUT_MS : 0,
       });
       return json({ error: "Invalid PIN" }, 401);
     }
@@ -990,6 +1031,39 @@ export class RoomCoordinator extends DurableObject {
     if (typeof message !== "string") {
       // Zero-Media Coordinator: never relay binary video/audio frames over 1-1 signaling WS.
       return;
+    }
+    if (tags.includes("host") && message.includes('"zk_auth_failed"')) {
+      try {
+        const parsed = JSON.parse(message);
+        if (parsed.type === "zk_auth_failed") {
+          const now = Date.now();
+          const gFailState = (await this.ctx.storage.get("gfail")) || { count: 0, lockedUntilMs: 0 };
+          let globalCount = gFailState.count;
+          for (const c of this.ctx.getWebSockets("client")) {
+            const cTags = this.ctx.getTags(c);
+            const cid = cTags[1];
+            const cip = cTags[2] || "unknown";
+            if (parsed.clientId && parsed.clientId !== cid) continue;
+            const failKey = `fail:${cip}`;
+            const failState = (await this.ctx.storage.get(failKey)) || { count: 0, lockedUntilMs: 0 };
+            const nextCount = failState.count + 1;
+            await this.ctx.storage.put(failKey, {
+              count: nextCount,
+              lockedUntilMs: nextCount >= MAX_FAILS ? now + LOCKOUT_MS : 0,
+            });
+            globalCount += 1;
+            try {
+              c.send(JSON.stringify({ type: "zk_auth_failed", reason: parsed.reason || "Invalid proof" }));
+              c.close(4001, "Auth failed");
+            } catch {}
+          }
+          await this.ctx.storage.put("gfail", {
+            count: globalCount,
+            lockedUntilMs: globalCount >= MAX_GLOBAL_FAILS ? now + LOCKOUT_MS : gFailState.lockedUntilMs,
+          });
+          return;
+        }
+      } catch {}
     }
     const targets = tags.includes("host")
       ? this.ctx.getWebSockets("client")

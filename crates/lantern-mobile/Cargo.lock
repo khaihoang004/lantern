@@ -366,6 +366,7 @@ dependencies = [
  "log",
  "once_cell",
  "rand",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

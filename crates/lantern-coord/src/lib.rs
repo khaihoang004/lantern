@@ -20,7 +20,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::RwLock;
 
 const TTL_MS: u64 = 15 * 60 * 1000;
-const MAX_FAILS_PER_CODE: u32 = 5;
+const MAX_FAILS_PER_CODE: u32 = 3;
 const LOCKOUT_MS: u64 = 5 * 60 * 1000;
 const RELAY_WINDOW_MAX_PKTS: u32 = 32; // Tailscale DERP burst / reflection guard per 10ms window
 const RELAY_WINDOW_MS: u64 = 10;
@@ -35,6 +35,7 @@ struct HostTicket {
     candidates: Vec<SocketAddr>,
     vpn_ips: Vec<String>,
     pin_hash_hex: String,
+    ttl_ms: u64,
     updated_at_ms: u64,
 }
 
@@ -74,6 +75,10 @@ pub struct RegisterReq {
     pub candidates: Vec<SocketAddr>,
     pub vpn_ips: Vec<String>,
     pub access_pin: String,
+    #[serde(default)]
+    pub blind_mode: bool,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -233,7 +238,7 @@ async fn register(
 
     let (code, host_secret) = if let Some(req_code) = requested {
         if let Some(existing) = guard.hosts.get(&req_code) {
-            if existing.updated_at_ms >= cutoff {
+            if now.saturating_sub(existing.updated_at_ms) <= existing.ttl_ms {
                 let secret_ok = req.host_secret.as_deref() == Some(existing.host_secret.as_str());
                 let pin_ok = hash_pin(&req_code, &req.access_pin) == existing.pin_hash_hex;
                 if !secret_ok && !pin_ok {
@@ -259,8 +264,9 @@ async fn register(
         (random_9_digit_code(&guard.hosts), hex::encode(sec))
     };
 
-    let mut candidates = req.candidates;
-    if !peer.ip().is_loopback() && !candidates.iter().any(|c| c.ip() == peer.ip()) {
+    let ttl_ms = req.ttl_secs.map(|s| s.clamp(60, 900) * 1000).unwrap_or(TTL_MS);
+    let mut candidates = if req.blind_mode { Vec::new() } else { req.candidates };
+    if !req.blind_mode && !peer.ip().is_loopback() && !candidates.iter().any(|c| c.ip() == peer.ip()) {
         candidates.push(SocketAddr::new(peer.ip(), req.http_port));
     }
 
@@ -271,8 +277,9 @@ async fn register(
         http_port: req.http_port,
         https_port: req.https_port,
         candidates,
-        vpn_ips: req.vpn_ips,
+        vpn_ips: if req.blind_mode { Vec::new() } else { req.vpn_ips },
         pin_hash_hex: hash_pin(&code, &req.access_pin),
+        ttl_ms,
         updated_at_ms: now,
     };
     guard.hosts.insert(code.clone(), ticket);
@@ -280,7 +287,7 @@ async fn register(
     Ok(Json(RegisterResp {
         device_code: code,
         host_secret,
-        expires_in_secs: TTL_MS / 1000,
+        expires_in_secs: ttl_ms / 1000,
     }))
 }
 

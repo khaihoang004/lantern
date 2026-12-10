@@ -78,7 +78,12 @@ fun parseLanternQr(raw: String): ParsedQrJoin? {
             val uri = Uri.parse(token)
             val code = (uri.getQueryParameter("c") ?: "").filter { it.isDigit() }
             if (code.length == 9) {
-                val pin = (uri.getQueryParameter("p") ?: "").trim()
+                val ticket = (uri.getQueryParameter("t") ?: "").trim()
+                val pin = if (ticket.isNotEmpty()) {
+                    "ot:$ticket"
+                } else {
+                    (uri.getQueryParameter("p") ?: "").trim()
+                }
                 val coord = uri.getQueryParameter("u")?.trim()?.takeIf {
                     it.startsWith("http://") || it.startsWith("https://")
                 }
