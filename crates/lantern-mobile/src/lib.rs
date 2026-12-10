@@ -24,13 +24,13 @@ mod tests {
 
     #[derive(Default)]
     struct TestSink {
-        frames: Mutex<Vec<(u8, u8, Vec<u8>)>>,
+        frames: Mutex<Vec<(u32, u8, u8, Vec<u8>)>>,
         events: Mutex<Vec<String>>,
     }
 
     impl SessionCallback for TestSink {
-        fn on_media_frame(&self, kind: u8, flags: u8, _codec: u8, _ts_us: u64, data: &[u8]) {
-            self.frames.lock().unwrap().push((kind, flags, data.to_vec()));
+        fn on_media_frame(&self, peer_tag: u32, kind: u8, flags: u8, _codec: u8, _ts_us: u64, data: &[u8]) {
+            self.frames.lock().unwrap().push((peer_tag, kind, flags, data.to_vec()));
         }
 
         fn on_event_json(&self, json: &str) {
@@ -330,9 +330,10 @@ mod tests {
 
         let frames = sink.frames.lock().unwrap();
         assert!(!frames.is_empty(), "MobileEngine must receive decrypted H.264 frame over P2P UDP");
-        assert_eq!(frames[0].0, 1);
+        assert_eq!(frames[0].0, 0);
         assert_eq!(frames[0].1, 1);
-        assert_eq!(frames[0].2, vec![0, 0, 0, 1, 0x65, 0x88]);
+        assert_eq!(frames[0].2, 1);
+        assert_eq!(frames[0].3, vec![0, 0, 0, 1, 0x65, 0x88]);
         assert!(got_btn, "Host must receive mobile mouse button event over encrypted UDP");
     }
 
@@ -536,9 +537,10 @@ mod tests {
 
         let frames = sink.frames.lock().unwrap();
         assert!(!frames.is_empty(), "Mobile must receive late screen share over already-open mesh");
-        assert_eq!(frames[0].0, 1);
+        assert_ne!(frames[0].0, 0, "room mesh frames must carry a non-zero peer_tag");
         assert_eq!(frames[0].1, 1);
-        assert_eq!(frames[0].2, vec![0, 0, 0, 1, 0x65, 0x99]);
+        assert_eq!(frames[0].2, 1);
+        assert_eq!(frames[0].3, vec![0, 0, 0, 1, 0x65, 0x99]);
         assert_eq!(hello_count.load(std::sync::atomic::Ordering::SeqCst), 1, "must open mesh only once on join");
         assert!(saw_start.load(std::sync::atomic::Ordering::SeqCst), "must send start command on late share");
         let events = sink.events.lock().unwrap();

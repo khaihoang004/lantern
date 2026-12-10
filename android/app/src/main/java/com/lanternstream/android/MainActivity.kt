@@ -83,7 +83,7 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var videoDecoder: HardwareVideoDecoder
     private lateinit var audioPlayer: OpusAudioPlayer
-    private lateinit var voicePlayer: OpusAudioPlayer
+    private lateinit var voiceMixer: VoiceMixerPlayer
     private val micCapturer = AndroidMicCapturer()
     private val cameraCapturer = AndroidCameraCapturer()
     private val screenCapturer = AndroidScreenCapturer()
@@ -259,7 +259,7 @@ class MainActivity : ComponentActivity() {
         loadAndSyncTurnConfig()
 
         audioPlayer = OpusAudioPlayer(2)
-        voicePlayer = OpusAudioPlayer(1)
+        voiceMixer = VoiceMixerPlayer()
         videoDecoder = HardwareVideoDecoder(
             onStats = { fps, w, h ->
                 val kbps = ((bytesCounter.getAndSet(0) * 8L) / 1000L).toInt()
@@ -358,7 +358,7 @@ class MainActivity : ComponentActivity() {
         LanternNative.disconnect()
         videoDecoder.stop()
         audioPlayer.stop()
-        voicePlayer.stop()
+        voiceMixer.stop()
         super.onDestroy()
     }
 
@@ -447,12 +447,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun makeCallback(): LanternCallback = object : LanternCallback {
-        override fun onMediaFrame(kind: Int, flags: Int, codec: Int, tsUs: Long, data: ByteArray) {
+        override fun onMediaFrame(peerTag: Int, kind: Int, flags: Int, codec: Int, tsUs: Long, data: ByteArray) {
             bytesCounter.addAndGet(data.size.toLong())
             when (kind) {
                 1 -> videoDecoder.pushPacket(codec, flags, tsUs, data)
                 2 -> audioPlayer.pushPacket(tsUs, data)
-                4 -> voicePlayer.pushPacket(tsUs, data)
+                4 -> voiceMixer.pushPacket(peerTag, tsUs, data)
                 3 -> {
                     if (activePresenterIdState.value.isNullOrEmpty() && !screenShareOnState.value) {
                         if (!remoteCamActiveState.value) {
@@ -695,9 +695,9 @@ class MainActivity : ComponentActivity() {
         statusTextState.value = "Đang kết nối tới $digits..."
         videoDecoder.start()
         audioPlayer.start()
-        voicePlayer.start()
+        voiceMixer.start()
         audioPlayer.setMuted(audioMutedState.value)
-        voicePlayer.setMuted(audioMutedState.value)
+        voiceMixer.setMuted(audioMutedState.value)
         isStreamingState.value = true
         LanternNative.smartJoin(
             coordUrl,
@@ -734,9 +734,9 @@ class MainActivity : ComponentActivity() {
         transportState.value = "Đang tạo phòng họp P2P..."
         videoDecoder.start()
         audioPlayer.start()
-        voicePlayer.start()
+        voiceMixer.start()
         audioPlayer.setMuted(audioMutedState.value)
-        voicePlayer.setMuted(audioMutedState.value)
+        voiceMixer.setMuted(audioMutedState.value)
         isStreamingState.value = true
         LanternNative.createRoom(
             coordUrl,
@@ -770,7 +770,7 @@ class MainActivity : ComponentActivity() {
         stopLocalMediaTracks()
         videoDecoder.stop()
         audioPlayer.stop()
-        voicePlayer.stop()
+        voiceMixer.stop()
         isStreamingState.value = false
         roomCodeState.value = null
         myRoomRoleState.value = "viewer"
@@ -1525,7 +1525,7 @@ class MainActivity : ComponentActivity() {
                                 val next = !audioMutedState.value
                                 audioMutedState.value = next
                                 audioPlayer.setMuted(next)
-                                voicePlayer.setMuted(next)
+                                voiceMixer.setMuted(next)
                             },
                             label = { Text(if (audioMutedState.value) "🔇 Loa tắt" else "🔊 Loa", fontSize = 11.sp) },
                         )

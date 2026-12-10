@@ -25,8 +25,21 @@ use crate::p2p_proto::{
 };
 
 pub trait SessionCallback: Send + Sync + 'static {
-    fn on_media_frame(&self, kind: u8, flags: u8, codec: u8, ts_us: u64, data: &[u8]);
+    fn on_media_frame(&self, peer_tag: u32, kind: u8, flags: u8, codec: u8, ts_us: u64, data: &[u8]);
     fn on_event_json(&self, json: &str);
+}
+
+fn peer_id_tag(peer_id: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in peer_id.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    if h == 0 {
+        1
+    } else {
+        h
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1056,6 +1069,7 @@ async fn run_wan_1on1_client(
                             PKT_MEDIA => {
                                 if let Some(frame) = reasm.push_media_chunk(&pt) {
                                     cb.on_media_frame(
+                                        0,
                                         frame.kind,
                                         frame.flags,
                                         frame.codec,
@@ -1067,6 +1081,7 @@ async fn run_wan_1on1_client(
                             PKT_FEC => {
                                 if let Some(frame) = reasm.push_fec_chunk(&pt) {
                                     cb.on_media_frame(
+                                        0,
                                         frame.kind,
                                         frame.flags,
                                         frame.codec,
@@ -1896,10 +1911,12 @@ fn spawn_mobile_room_mesh_peer(
                                 reasm.push_fec_chunk(&pt)
                             };
                             if let Some(frame) = frame_opt {
+                                let peer_tag = peer_id_tag(&peer_id);
                                 if frame.kind == 1 || frame.kind == 2 {
                                     let pres_match = active_presenter.lock().unwrap().as_deref() == Some(peer_id.as_str());
                                     if pres_match {
                                         cb.on_media_frame(
+                                            peer_tag,
                                             frame.kind,
                                             frame.flags,
                                             frame.codec,
@@ -1909,6 +1926,7 @@ fn spawn_mobile_room_mesh_peer(
                                     }
                                 } else if frame.kind == 3 || frame.kind == 4 {
                                     cb.on_media_frame(
+                                        peer_tag,
                                         frame.kind,
                                         frame.flags,
                                         frame.codec,

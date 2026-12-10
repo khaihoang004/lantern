@@ -1,7 +1,7 @@
 package com.lanternstream.android
 
 interface LanternCallback {
-    fun onMediaFrame(kind: Int, flags: Int, codec: Int, tsUs: Long, data: ByteArray)
+    fun onMediaFrame(peerTag: Int, kind: Int, flags: Int, codec: Int, tsUs: Long, data: ByteArray)
     fun onEventJson(json: String)
 }
 
