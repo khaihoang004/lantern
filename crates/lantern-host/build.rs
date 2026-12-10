@@ -184,5 +184,9 @@ fn main() {
     println!("cargo:rerun-if-changed=../../csrc/lantern_cuda_dl.h");
     println!("cargo:rerun-if-changed=csrc/lantern_host_media.h");
     println!("cargo:rerun-if-changed=csrc/lantern_host_media.c");
+    println!("cargo:rerun-if-changed=csrc/lantern_host_pw_capture.inc");
+    println!("cargo:rerun-if-changed=csrc/lantern_host_cuda_egl.inc");
+    println!("cargo:rerun-if-changed=csrc/lantern_host_vaapi_egl.inc");
+    println!("cargo:rerun-if-changed=csrc/lantern_host_selftests.inc");
     println!("cargo:rerun-if-changed=csrc/lantern_host_media_win.c");
 }
