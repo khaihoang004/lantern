@@ -32,6 +32,7 @@ fn end_to_end_host_pair_and_stream_1080p60() {
         synthetic: true,
         fec_percentage: 20,
         advertise_mdns: false,
+        capture_source: 0,
     })
     .expect("start LanternHostService");
     host.set_pin("4242".into(), 60);
@@ -138,6 +139,7 @@ fn end_to_end_host_pair_and_stream_1080p120_hevc() {
         synthetic: true,
         fec_percentage: 20,
         advertise_mdns: false,
+        capture_source: 0,
     })
     .expect("start LanternHostService");
     host.set_pin("7373".into(), 60);
@@ -238,6 +240,7 @@ fn end_to_end_host_pair_and_stream_1080p180_hevc() {
         synthetic: true,
         fec_percentage: 20,
         advertise_mdns: false,
+        capture_source: 0,
     })
     .expect("start LanternHostService");
     host.set_pin("8484".into(), 60);
