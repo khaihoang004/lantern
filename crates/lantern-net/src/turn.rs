@@ -43,6 +43,20 @@ const ATTR_REQUESTED_TRANSPORT: u16 = 0x0019;
 
 const TRANSPORT_UDP: [u8; 4] = [17, 0, 0, 0];
 
+pub const SMART_PROBE_RTT_THRESHOLD_MS: u32 = 60;
+const PROBE_MAGIC: &[u8; 6] = b"LNTPRB";
+const PROBE_REQ: u8 = 0x01;
+const PROBE_RESP: u8 = 0x02;
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct PathProbeStats {
+    pub sent: u8,
+    pub received: u8,
+    pub loss_pct: f32,
+    pub avg_rtt_ms: u32,
+    pub jitter_ms: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnCredentials {
     #[serde(default)]
@@ -779,6 +793,142 @@ pub async fn spawn_turn_udp_bridge(
     Ok(TurnBridgeHandle { app_sock, bridge_addr })
 }
 
+fn build_probe_pkt(kind: u8, seq: u8, token: &[u8; 16], echo_id: u16) -> [u8; 26] {
+    let mut pkt = [0u8; 26];
+    pkt[..6].copy_from_slice(PROBE_MAGIC);
+    pkt[6] = kind;
+    pkt[7] = seq;
+    pkt[8..24].copy_from_slice(token);
+    pkt[24..26].copy_from_slice(&echo_id.to_be_bytes());
+    pkt
+}
+
+/// Probes an active UDP path (Direct P2P or TURN bridge) by sending `count` lightweight
+/// echo packets while simultaneously answering incoming probes from the remote peer.
+pub async fn probe_udp_path(
+    sock: &UdpSocket,
+    peer_addr: SocketAddr,
+    token: &[u8; 16],
+    count: u8,
+    spacing: Duration,
+    tail_wait: Duration,
+) -> PathProbeStats {
+    let count = count.max(1);
+    let mut rnd = [0u8; 2];
+    rand::thread_rng().fill_bytes(&mut rnd);
+    let echo_id = u16::from_be_bytes(rnd);
+
+    let mut sent_at: Vec<Option<Instant>> = vec![None; count as usize];
+    let mut rtts: Vec<Option<u32>> = vec![None; count as usize];
+    let mut next_seq = 0u8;
+    let mut next_send = Instant::now();
+    let mut finish_at = Instant::now() + tail_wait;
+    let mut buf = [0u8; 256];
+
+    loop {
+        let now = Instant::now();
+        if next_seq < count && now >= next_send {
+            let pkt = build_probe_pkt(PROBE_REQ, next_seq, token, echo_id);
+            let _ = sock.send_to(&pkt, peer_addr).await;
+            sent_at[next_seq as usize] = Some(now);
+            next_seq += 1;
+            if next_seq < count {
+                next_send = now + spacing;
+            } else {
+                finish_at = now + tail_wait;
+            }
+        }
+
+        let wait_until = if next_seq < count {
+            next_send.min(finish_at)
+        } else {
+            finish_at
+        };
+        let now2 = Instant::now();
+        if next_seq >= count && now2 >= finish_at {
+            break;
+        }
+        let rem = wait_until.saturating_duration_since(now2);
+        match timeout(rem, sock.recv_from(&mut buf)).await {
+            Ok(Ok((n, from))) => {
+                if n == 26 && &buf[..6] == PROBE_MAGIC && &buf[8..24] == token {
+                    let kind = buf[6];
+                    let seq = buf[7];
+                    let pkt_id = u16::from_be_bytes([buf[24], buf[25]]);
+                    if kind == PROBE_REQ {
+                        let resp = build_probe_pkt(PROBE_RESP, seq, token, pkt_id);
+                        let _ = sock.send_to(&resp, from).await;
+                    } else if kind == PROBE_RESP
+                        && pkt_id == echo_id
+                        && (seq as usize) < (count as usize)
+                    {
+                        if let Some(t0) = sent_at[seq as usize] {
+                            if rtts[seq as usize].is_none() {
+                                let rtt = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                                rtts[seq as usize] = Some(rtt);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut samples: Vec<u32> = Vec::with_capacity(count as usize);
+    for r in rtts.into_iter().flatten() {
+        samples.push(r);
+    }
+    let received = samples.len() as u8;
+    let loss_pct = ((count.saturating_sub(received)) as f32 / count as f32) * 100.0;
+    let avg_rtt_ms = if samples.is_empty() {
+        0
+    } else {
+        (samples.iter().map(|&x| x as u64).sum::<u64>() / samples.len() as u64) as u32
+    };
+    let jitter_ms = if samples.len() < 2 {
+        0
+    } else {
+        let mut diffs = 0u64;
+        for w in samples.windows(2) {
+            diffs += w[0].abs_diff(w[1]) as u64;
+        }
+        (diffs / (samples.len() - 1) as u64) as u32
+    };
+
+    PathProbeStats {
+        sent: count,
+        received,
+        loss_pct,
+        avg_rtt_ms,
+        jitter_ms,
+    }
+}
+
+/// Decides whether Cloudflare TURN Relay should replace Direct P2P for cross-region paths.
+pub fn should_prefer_turn(p2p: &PathProbeStats, turn: &PathProbeStats) -> bool {
+    if turn.received == 0 {
+        return false;
+    }
+    if p2p.received == 0 {
+        return true;
+    }
+    if p2p.loss_pct > 2.0 && turn.loss_pct + 1.0 < p2p.loss_pct {
+        return true;
+    }
+    if turn.avg_rtt_ms + 12 <= p2p.avg_rtt_ms && turn.loss_pct <= p2p.loss_pct + 1.0 {
+        return true;
+    }
+    if p2p.jitter_ms > 30
+        && turn.jitter_ms.saturating_mul(2) < p2p.jitter_ms
+        && turn.avg_rtt_ms <= p2p.avg_rtt_ms + 25
+        && turn.loss_pct <= p2p.loss_pct + 1.0
+    {
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1033,5 +1183,94 @@ mod tests {
         cancel.store(true, Ordering::Release);
         stop_server.store(true, Ordering::Release);
         let _ = srv_task.await;
+    }
+
+    #[test]
+    fn smart_probe_decision_prefers_turn_on_loss_rtt_or_jitter() {
+        let clean_p2p = PathProbeStats {
+            sent: 5,
+            received: 5,
+            loss_pct: 0.0,
+            avg_rtt_ms: 190,
+            jitter_ms: 8,
+        };
+        let slightly_slower_turn = PathProbeStats {
+            sent: 5,
+            received: 5,
+            loss_pct: 0.0,
+            avg_rtt_ms: 198,
+            jitter_ms: 5,
+        };
+        assert!(!should_prefer_turn(&clean_p2p, &slightly_slower_turn));
+
+        let lossy_p2p = PathProbeStats {
+            sent: 5,
+            received: 4,
+            loss_pct: 20.0,
+            avg_rtt_ms: 185,
+            jitter_ms: 12,
+        };
+        assert!(should_prefer_turn(&lossy_p2p, &slightly_slower_turn));
+
+        let slow_p2p = PathProbeStats {
+            sent: 5,
+            received: 5,
+            loss_pct: 0.0,
+            avg_rtt_ms: 235,
+            jitter_ms: 10,
+        };
+        let faster_turn = PathProbeStats {
+            sent: 5,
+            received: 5,
+            loss_pct: 0.0,
+            avg_rtt_ms: 175,
+            jitter_ms: 5,
+        };
+        assert!(should_prefer_turn(&slow_p2p, &faster_turn));
+
+        let jittery_p2p = PathProbeStats {
+            sent: 5,
+            received: 5,
+            loss_pct: 0.0,
+            avg_rtt_ms: 190,
+            jitter_ms: 48,
+        };
+        let steady_turn = PathProbeStats {
+            sent: 5,
+            received: 5,
+            loss_pct: 0.0,
+            avg_rtt_ms: 205,
+            jitter_ms: 6,
+        };
+        assert!(should_prefer_turn(&jittery_p2p, &steady_turn));
+
+        let dead_turn = PathProbeStats {
+            sent: 5,
+            received: 0,
+            loss_pct: 100.0,
+            avg_rtt_ms: 0,
+            jitter_ms: 0,
+        };
+        assert!(!should_prefer_turn(&lossy_p2p, &dead_turn));
+    }
+
+    #[tokio::test]
+    async fn probe_udp_path_measures_rtt_and_zero_loss_on_loopback() {
+        let sa = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sb = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = sa.local_addr().unwrap();
+        let addr_b = sb.local_addr().unwrap();
+        let token = [0x33u8; 16];
+
+        let (ra, rb) = tokio::join!(
+            probe_udp_path(&sa, addr_b, &token, 5, Duration::from_millis(20), Duration::from_millis(120)),
+            probe_udp_path(&sb, addr_a, &token, 5, Duration::from_millis(20), Duration::from_millis(120)),
+        );
+        assert_eq!(ra.sent, 5);
+        assert_eq!(ra.received, 5);
+        assert_eq!(ra.loss_pct, 0.0);
+        assert!(ra.avg_rtt_ms < 50);
+        assert_eq!(rb.received, 5);
+        assert_eq!(rb.loss_pct, 0.0);
     }
 }

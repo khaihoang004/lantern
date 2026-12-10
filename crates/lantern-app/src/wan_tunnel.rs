@@ -9,7 +9,10 @@ use lantern_net::interfaces::{list_ranked_interfaces, InterfaceKind};
 use lantern_net::portmap::try_map_udp_port;
 use lantern_net::punch::{punch_dual_stack_candidates, punch_udp_candidates, PunchSockets};
 use lantern_net::stun::{probe_stun_on_socket, DEFAULT_STUN_SERVERS};
-use lantern_net::turn::{spawn_turn_udp_bridge, TurnAllocation, TurnCredentials};
+use lantern_net::turn::{
+    probe_udp_path, should_prefer_turn, spawn_turn_udp_bridge, TurnAllocation, TurnCredentials,
+    SMART_PROBE_RTT_THRESHOLD_MS,
+};
 use openssl::derive::Deriver;
 use openssl::pkey::{Id, PKey, Private};
 use openssl::sha::sha256;
@@ -17,7 +20,7 @@ use openssl::symm::{decrypt_aead, encrypt_aead, Cipher};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc};
 
 use crate::consent::ExternalConsent;
 use crate::ws;
@@ -865,6 +868,7 @@ fn spawn_host_p2p_udp_pump(
         if let Some(enc) = encrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, seq, &lp) {
             let _ = sock_rx.send_to(&enc, cur_peer).await;
         }
+        cancel_rx.store(true, Ordering::Release);
     });
 
     // Media sender over AES-128-GCM chunked UDP + Adaptive RS FEC
@@ -962,6 +966,7 @@ fn spawn_host_p2p_udp_pump(
                 _ = tokio::time::sleep(Duration::from_millis(200)) => {}
             }
         }
+        session_cancel.store(true, Ordering::Release);
     });
 }
 
@@ -971,13 +976,28 @@ struct PendingZkAuth {
     created_at: Instant,
 }
 
+enum HostPeerSignal {
+    ProbeStart,
+    TurnAddr(SocketAddr),
+    WanReady(String),
+}
+
+fn link_turn_cancel_to_session(turn_cancel: Arc<AtomicBool>, session_cancel: Arc<AtomicBool>) {
+    tokio::spawn(async move {
+        while !session_cancel.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        turn_cancel.store(true, Ordering::Release);
+    });
+}
+
 async fn handle_host_zk_verified(
     state: AppState,
     coord_url: String,
     zk: ZkMaterial,
     client_cands: Vec<SocketAddr>,
     ws_tx: mpsc::Sender<WsOut>,
-    peer_turn_rx: oneshot::Receiver<SocketAddr>,
+    mut peer_sig_rx: mpsc::Receiver<HostPeerSignal>,
     session_cancel: Arc<AtomicBool>,
     p2p_established: Arc<AtomicBool>,
 ) {
@@ -1023,16 +1043,129 @@ async fn handle_host_zk_verified(
     }
 
     if let Some(punch) = punch_res {
+        let mut final_sock = punch.socket;
+        let mut final_addr = punch.peer_addr;
+        let mut final_transport = "p2p-udp".to_string();
+        let final_rtt = punch.rtt_ms;
+        let mut winning_turn_cancel: Option<Arc<AtomicBool>> = None;
+
+        // Wait briefly for client signal: WanReady (domestic <60ms) or ProbeStart (cross-region).
+        if !local_only && consent.public_stun {
+            if let Ok(Some(HostPeerSignal::ProbeStart)) =
+                tokio::time::timeout(Duration::from_millis(450), peer_sig_rx.recv()).await
+            {
+                let mut turn_bridge_opt: Option<(Arc<UdpSocket>, SocketAddr, Arc<AtomicBool>)> = None;
+                if let Some(creds) = fetch_turn_credentials(&coord_url).await {
+                    if let Ok(alloc) = TurnAllocation::allocate(
+                        &creds.udp_urls,
+                        &creds.username,
+                        &creds.credential,
+                        Duration::from_secs(3),
+                    )
+                    .await
+                    {
+                        if let Some(enc_addr_hex) = encrypt_ice_candidates(
+                            &zk.session_key,
+                            DIR_HOST_TO_CLIENT,
+                            &[alloc.relayed_addr],
+                        ) {
+                            let msg = ZkTurnOfferMsg {
+                                kind: "zk_turn_offer".to_string(),
+                                enc_addr_hex,
+                            };
+                            if let Ok(txt) = serde_json::to_string(&msg) {
+                                let _ = ws_tx.send(WsOut::Text(txt)).await;
+                            }
+                            let td = Instant::now() + Duration::from_secs(5);
+                            let mut client_relayed: Option<SocketAddr> = None;
+                            while Instant::now() < td && !session_cancel.load(Ordering::Acquire) {
+                                let rem = td.saturating_duration_since(Instant::now());
+                                match tokio::time::timeout(rem, peer_sig_rx.recv()).await {
+                                    Ok(Some(HostPeerSignal::TurnAddr(addr))) => {
+                                        client_relayed = Some(addr);
+                                        break;
+                                    }
+                                    Ok(Some(HostPeerSignal::WanReady(_))) | Ok(None) => break,
+                                    _ => break,
+                                }
+                            }
+                            if let Some(cr) = client_relayed {
+                                let tc = Arc::new(AtomicBool::new(false));
+                                if let Some((ts, ta, _)) = bind_and_verify_turn_relay(
+                                    alloc,
+                                    cr,
+                                    &zk.punch_token,
+                                    Arc::clone(&tc),
+                                )
+                                .await
+                                {
+                                    turn_bridge_opt = Some((ts, ta, tc));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((turn_sock, turn_addr, turn_cancel)) = turn_bridge_opt {
+                    let _ = tokio::join!(
+                        probe_udp_path(
+                            &final_sock,
+                            final_addr,
+                            &zk.punch_token,
+                            5,
+                            Duration::from_millis(60),
+                            Duration::from_millis(420),
+                        ),
+                        probe_udp_path(
+                            &turn_sock,
+                            turn_addr,
+                            &zk.punch_token,
+                            5,
+                            Duration::from_millis(60),
+                            Duration::from_millis(420),
+                        ),
+                    );
+                    if let Ok(Some(HostPeerSignal::WanReady(chosen))) =
+                        tokio::time::timeout(Duration::from_secs(3), peer_sig_rx.recv()).await
+                    {
+                        if chosen == "turn-relay" {
+                            final_sock = turn_sock;
+                            final_addr = turn_addr;
+                            final_transport = "turn-relay".to_string();
+                            winning_turn_cancel = Some(turn_cancel);
+                        } else {
+                            turn_cancel.store(true, Ordering::Release);
+                        }
+                    } else {
+                        turn_cancel.store(true, Ordering::Release);
+                    }
+                } else {
+                    let _ = ws_tx
+                        .send(WsOut::Text(r#"{"type":"zk_probe_abort"}"#.to_string()))
+                        .await;
+                }
+            }
+        }
+
+        if session_cancel.load(Ordering::Acquire) {
+            if let Some(tc) = winning_turn_cancel {
+                tc.store(true, Ordering::Release);
+            }
+            return;
+        }
+        if let Some(tc) = winning_turn_cancel {
+            link_turn_cancel_to_session(tc, Arc::clone(&session_cancel));
+        }
+
         p2p_established.store(true, Ordering::Release);
         let ready = WanReadyMsg {
             kind: "wan_ready".to_string(),
-            transport: "p2p-udp".to_string(),
-            rtt_ms: punch.rtt_ms,
+            transport: final_transport,
+            rtt_ms: final_rtt,
         };
         if let Ok(txt) = serde_json::to_string(&ready) {
             let _ = ws_tx.send(WsOut::Text(txt)).await;
         }
-        spawn_host_p2p_udp_pump(state, punch.socket, punch.peer_addr, zk.session_key, session_cancel);
+        spawn_host_p2p_udp_pump(state, final_sock, final_addr, zk.session_key, session_cancel);
         return;
     }
 
@@ -1059,12 +1192,23 @@ async fn handle_host_zk_verified(
                     if let Ok(txt) = serde_json::to_string(&msg) {
                         let _ = ws_tx.send(WsOut::Text(txt)).await;
                     }
-                    if let Ok(Ok(peer_relayed)) =
-                        tokio::time::timeout(Duration::from_secs(6), peer_turn_rx).await
-                    {
+                    let mut peer_relayed: Option<SocketAddr> = None;
+                    let td = Instant::now() + Duration::from_secs(6);
+                    while Instant::now() < td && !session_cancel.load(Ordering::Acquire) {
+                        let rem = td.saturating_duration_since(Instant::now());
+                        match tokio::time::timeout(rem, peer_sig_rx.recv()).await {
+                            Ok(Some(HostPeerSignal::TurnAddr(addr))) => {
+                                peer_relayed = Some(addr);
+                                break;
+                            }
+                            Ok(Some(_)) => continue,
+                            _ => break,
+                        }
+                    }
+                    if let Some(pr) = peer_relayed {
                         if let Some((sock, bridge_addr, rtt_ms)) = bind_and_verify_turn_relay(
                             alloc,
-                            peer_relayed,
+                            pr,
                             &zk.punch_token,
                             Arc::clone(&session_cancel),
                         )
@@ -1198,7 +1342,7 @@ pub fn spawn_host_wan_agent(
         let mut active_session: Option<Arc<AtomicBool>> = None;
         let p2p_established = Arc::new(AtomicBool::new(false));
         let mut pending_zk: Option<PendingZkAuth> = None;
-        let mut pending_turn_peer: Option<([u8; 16], oneshot::Sender<SocketAddr>)> = None;
+        let mut pending_sig_peer: Option<([u8; 16], mpsc::Sender<HostPeerSignal>)> = None;
         while !cancel_bg.load(Ordering::Acquire) {
             if state.host.lock().unwrap().is_none() {
                 break;
@@ -1284,7 +1428,7 @@ pub fn spawn_host_wan_agent(
                                         continue;
                                     } else if kind == "zk_auth_abort" {
                                         pending_zk = None;
-                                        pending_turn_peer = None;
+                                        pending_sig_peer = None;
                                         let _ = ws_tx.send(WsOut::Text(r#"{"type":"zk_auth_failed","reason":"Proof aborted"}"#.to_string())).await;
                                         continue;
                                     } else if kind == "zk_verify_ice" {
@@ -1314,15 +1458,15 @@ pub fn spawn_host_wan_agent(
                                             p2p_established.store(false, Ordering::Release);
                                             let sc = Arc::new(AtomicBool::new(false));
                                             active_session = Some(Arc::clone(&sc));
-                                            let (turn_tx, turn_rx) = oneshot::channel::<SocketAddr>();
-                                            pending_turn_peer = Some((pending.zk.session_key, turn_tx));
+                                            let (sig_tx, sig_rx) = mpsc::channel::<HostPeerSignal>(8);
+                                            pending_sig_peer = Some((pending.zk.session_key, sig_tx));
                                             tokio::spawn(handle_host_zk_verified(
                                                 state.clone(),
                                                 coord_url.clone(),
                                                 pending.zk,
                                                 client_cands,
                                                 ws_tx.clone(),
-                                                turn_rx,
+                                                sig_rx,
                                                 sc,
                                                 Arc::clone(&p2p_established),
                                             ));
@@ -1330,18 +1474,30 @@ pub fn spawn_host_wan_agent(
                                             let _ = ws_tx.send(WsOut::Text(r#"{"type":"zk_auth_failed","reason":"Invalid PIN or invite proof"}"#.to_string())).await;
                                         }
                                         continue;
+                                    } else if kind == "zk_probe_start" {
+                                        if let Some((_, ref tx)) = pending_sig_peer {
+                                            let _ = tx.try_send(HostPeerSignal::ProbeStart);
+                                        }
+                                        continue;
                                     } else if kind == "zk_turn_offer" {
                                         if let Ok(tmsg) = serde_json::from_value::<ZkTurnOfferMsg>(val) {
-                                            if let Some((sess_key, tx)) = pending_turn_peer.take() {
+                                            if let Some((sess_key, ref tx)) = pending_sig_peer {
                                                 if let Some(addrs) = decrypt_ice_candidates(
                                                     &sess_key,
                                                     DIR_CLIENT_TO_HOST,
                                                     &tmsg.enc_addr_hex,
                                                 ) {
                                                     if let Some(&addr) = addrs.first() {
-                                                        let _ = tx.send(addr);
+                                                        let _ = tx.try_send(HostPeerSignal::TurnAddr(addr));
                                                     }
                                                 }
+                                            }
+                                        }
+                                        continue;
+                                    } else if kind == "wan_ready" {
+                                        if let Ok(rmsg) = serde_json::from_value::<WanReadyMsg>(val) {
+                                            if let Some((_, ref tx)) = pending_sig_peer {
+                                                let _ = tx.try_send(HostPeerSignal::WanReady(rmsg.transport));
                                             }
                                         }
                                         continue;
@@ -1368,7 +1524,7 @@ pub fn spawn_host_wan_agent(
                                         continue;
                                     } else if kind == "client_disconnected" {
                                         pending_zk = None;
-                                        pending_turn_peer = None;
+                                        pending_sig_peer = None;
                                         if !p2p_established.load(Ordering::Acquire) {
                                             if let Some(prev) = active_session.take() {
                                                 prev.store(true, Ordering::Release);
@@ -1643,8 +1799,113 @@ pub async fn connect_wan_hybrid(
 
     let cancel = Arc::new(AtomicBool::new(false));
     let mut active_transport = "p2p-udp".to_string();
+    let mut active_turn_cancel: Option<Arc<AtomicBool>> = None;
     let (sock, mut peer_addr, rtt_ms) = if let Some(punch) = punch_res {
-        (punch.socket, punch.peer_addr, punch.rtt_ms)
+        let mut chosen_sock = punch.socket;
+        let mut chosen_addr = punch.peer_addr;
+        let mut chosen_rtt = punch.rtt_ms;
+
+        if punch.rtt_ms >= SMART_PROBE_RTT_THRESHOLD_MS && !local_only && consent.public_stun {
+            let _ = writer.send_text(r#"{"type":"zk_probe_start"}"#).await;
+            let mut turn_opt: Option<(Arc<UdpSocket>, SocketAddr, Arc<AtomicBool>)> = None;
+            if let Some(creds) = fetch_turn_credentials(coord_url).await {
+                if let Ok(alloc) = TurnAllocation::allocate(
+                    &creds.udp_urls,
+                    &creds.username,
+                    &creds.credential,
+                    Duration::from_secs(3),
+                )
+                .await
+                {
+                    if let Some(enc_addr_hex) = encrypt_ice_candidates(
+                        &zk.session_key,
+                        DIR_CLIENT_TO_HOST,
+                        &[alloc.relayed_addr],
+                    ) {
+                        let offer = ZkTurnOfferMsg {
+                            kind: "zk_turn_offer".to_string(),
+                            enc_addr_hex,
+                        };
+                        let _ = writer.send_text(&serde_json::to_string(&offer).unwrap()).await;
+                        let mut host_relayed: Option<SocketAddr> = None;
+                        let td = Instant::now() + Duration::from_secs(5);
+                        while Instant::now() < td {
+                            let rem = td.saturating_duration_since(Instant::now());
+                            match tokio::time::timeout(rem, ws_in_rx.recv()).await {
+                                Ok(Some(WsMsg::Ping(p))) => {
+                                    let _ = writer.send_pong(&p).await;
+                                }
+                                Ok(Some(WsMsg::Text(txt))) => {
+                                    if txt.contains("zk_probe_abort") {
+                                        break;
+                                    }
+                                    if let Ok(tmsg) = serde_json::from_str::<ZkTurnOfferMsg>(&txt) {
+                                        if tmsg.kind == "zk_turn_offer" {
+                                            if let Some(addrs) = decrypt_ice_candidates(
+                                                &zk.session_key,
+                                                DIR_HOST_TO_CLIENT,
+                                                &tmsg.enc_addr_hex,
+                                            ) {
+                                                host_relayed = addrs.into_iter().next();
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(Some(_)) => {}
+                                _ => break,
+                            }
+                        }
+                        if let Some(pr) = host_relayed {
+                            let tc = Arc::new(AtomicBool::new(false));
+                            if let Some((ts, ta, _)) = bind_and_verify_turn_relay(
+                                alloc,
+                                pr,
+                                &zk.punch_token,
+                                Arc::clone(&tc),
+                            )
+                            .await
+                            {
+                                turn_opt = Some((ts, ta, tc));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((turn_sock, turn_addr, turn_cancel)) = turn_opt {
+                let (p2p_stats, turn_stats) = tokio::join!(
+                    probe_udp_path(
+                        &chosen_sock,
+                        chosen_addr,
+                        &zk.punch_token,
+                        5,
+                        Duration::from_millis(60),
+                        Duration::from_millis(420),
+                    ),
+                    probe_udp_path(
+                        &turn_sock,
+                        turn_addr,
+                        &zk.punch_token,
+                        5,
+                        Duration::from_millis(60),
+                        Duration::from_millis(420),
+                    ),
+                );
+                if should_prefer_turn(&p2p_stats, &turn_stats) {
+                    active_transport = "turn-relay".to_string();
+                    chosen_sock = turn_sock;
+                    chosen_addr = turn_addr;
+                    chosen_rtt = turn_stats.avg_rtt_ms;
+                    active_turn_cancel = Some(turn_cancel);
+                } else {
+                    turn_cancel.store(true, Ordering::Release);
+                    if p2p_stats.received > 0 {
+                        chosen_rtt = p2p_stats.avg_rtt_ms.max(1);
+                    }
+                }
+            }
+        }
+        (chosen_sock, chosen_addr, chosen_rtt)
     } else {
         let mut turn_connected: Option<(Arc<UdpSocket>, SocketAddr, u32)> = None;
         if !local_only && consent.public_stun {
@@ -1962,6 +2223,9 @@ pub async fn connect_wan_hybrid(
             }
         }
         cancel_bg.store(true, Ordering::Release);
+        if let Some(tc) = active_turn_cancel {
+            tc.store(true, Ordering::Release);
+        }
         let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, br#"{"t":"bye"}"#);
         if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
             let _ = sock.send_to(&enc, peer_addr).await;

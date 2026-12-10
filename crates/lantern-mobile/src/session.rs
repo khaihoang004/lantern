@@ -1,11 +1,14 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lantern_net::punch::{punch_dual_stack_candidates, punch_udp_candidates, DualPunchSuccess, PunchSockets};
-use lantern_net::turn::{spawn_turn_udp_bridge, TurnAllocation, TurnCredentials};
+use lantern_net::turn::{
+    probe_udp_path, should_prefer_turn, spawn_turn_udp_bridge, TurnAllocation, TurnCredentials,
+    SMART_PROBE_RTT_THRESHOLD_MS,
+};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -173,11 +176,13 @@ struct RoomP2pOffer {
     udp_candidates: Vec<SocketAddr>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct RoomP2pReady {
     #[serde(rename = "type")]
     kind: String,
     target_id: String,
+    #[serde(default)]
+    from_id: Option<String>,
     session_token_hex: String,
     transport: String,
     rtt_ms: u32,
@@ -699,8 +704,117 @@ async fn run_wan_1on1_client(
     .ok();
 
     let mut active_transport = "p2p-udp".to_string();
+    let mut active_turn_cancel: Option<Arc<AtomicBool>> = None;
     let (sock, mut peer_addr, rtt_ms) = if let Some(punch) = punch_res {
-        (punch.socket, punch.peer_addr, punch.rtt_ms)
+        let mut chosen_sock = punch.socket;
+        let mut chosen_addr = punch.peer_addr;
+        let mut chosen_rtt = punch.rtt_ms;
+
+        if punch.rtt_ms >= SMART_PROBE_RTT_THRESHOLD_MS
+            && !local_only
+            && params.public_stun
+            && !cancel.load(Ordering::Acquire)
+        {
+            let _ = writer.send_text(r#"{"type":"zk_probe_start"}"#).await;
+            let mut turn_opt: Option<(Arc<UdpSocket>, SocketAddr, Arc<AtomicBool>)> = None;
+            if let Some(creds) = fetch_turn_credentials(&params.coord_url).await {
+                if let Ok(alloc) = TurnAllocation::allocate(
+                    &creds.udp_urls,
+                    &creds.username,
+                    &creds.credential,
+                    Duration::from_secs(3),
+                )
+                .await
+                {
+                    if let Some(enc_addr_hex) = encrypt_ice_candidates(
+                        &zk.session_key,
+                        DIR_CLIENT_TO_HOST,
+                        &[alloc.relayed_addr],
+                    ) {
+                        let offer = ZkTurnOfferMsg {
+                            kind: "zk_turn_offer".to_string(),
+                            enc_addr_hex,
+                        };
+                        let _ = writer.send_text(&serde_json::to_string(&offer).unwrap()).await;
+                        let mut host_relayed: Option<SocketAddr> = None;
+                        let td = Instant::now() + Duration::from_secs(5);
+                        while Instant::now() < td && !cancel.load(Ordering::Acquire) {
+                            let rem = td.saturating_duration_since(Instant::now());
+                            match tokio::time::timeout(rem, ws_in_rx.recv()).await {
+                                Ok(Some(WsMsg::Ping(p))) => {
+                                    let _ = writer.send_pong(&p).await;
+                                }
+                                Ok(Some(WsMsg::Text(txt))) => {
+                                    if txt.contains("zk_probe_abort") {
+                                        break;
+                                    }
+                                    if let Ok(tmsg) = serde_json::from_str::<ZkTurnOfferMsg>(&txt) {
+                                        if tmsg.kind == "zk_turn_offer" {
+                                            if let Some(addrs) = decrypt_ice_candidates(
+                                                &zk.session_key,
+                                                DIR_HOST_TO_CLIENT,
+                                                &tmsg.enc_addr_hex,
+                                            ) {
+                                                host_relayed = addrs.into_iter().next();
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(Some(_)) => {}
+                                _ => break,
+                            }
+                        }
+                        if let Some(pr) = host_relayed {
+                            let tc = Arc::new(AtomicBool::new(false));
+                            if let Some((ts, ta, _)) = bind_and_verify_turn_relay(
+                                alloc,
+                                pr,
+                                &zk.punch_token,
+                                Arc::clone(&tc),
+                            )
+                            .await
+                            {
+                                turn_opt = Some((ts, ta, tc));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((turn_sock, turn_addr, turn_cancel)) = turn_opt {
+                let (p2p_stats, turn_stats) = tokio::join!(
+                    probe_udp_path(
+                        &chosen_sock,
+                        chosen_addr,
+                        &zk.punch_token,
+                        5,
+                        Duration::from_millis(60),
+                        Duration::from_millis(420),
+                    ),
+                    probe_udp_path(
+                        &turn_sock,
+                        turn_addr,
+                        &zk.punch_token,
+                        5,
+                        Duration::from_millis(60),
+                        Duration::from_millis(420),
+                    ),
+                );
+                if should_prefer_turn(&p2p_stats, &turn_stats) {
+                    active_transport = "turn-relay".to_string();
+                    chosen_sock = turn_sock;
+                    chosen_addr = turn_addr;
+                    chosen_rtt = turn_stats.avg_rtt_ms;
+                    active_turn_cancel = Some(turn_cancel);
+                } else {
+                    turn_cancel.store(true, Ordering::Release);
+                    if p2p_stats.received > 0 {
+                        chosen_rtt = p2p_stats.avg_rtt_ms.max(1);
+                    }
+                }
+            }
+        }
+        (chosen_sock, chosen_addr, chosen_rtt)
     } else {
         let mut turn_connected: Option<(Arc<UdpSocket>, SocketAddr, u32)> = None;
         if !local_only && params.public_stun && !cancel.load(Ordering::Acquire) {
@@ -1049,6 +1163,9 @@ async fn run_wan_1on1_client(
     if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp_bye) {
         let _ = sock.send_to(&enc, peer_addr).await;
     }
+    if let Some(tc) = active_turn_cancel {
+        tc.store(true, Ordering::Release);
+    }
     cb.on_event_json(r#"{"type":"disconnected"}"#);
 }
 
@@ -1059,10 +1176,46 @@ fn extract_room_member_id(m: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+#[derive(Default)]
+struct MobileSignalSlot {
+    buffered: VecDeque<String>,
+    tx: Option<mpsc::UnboundedSender<String>>,
+}
+
 type MobilePendingOffers = Arc<Mutex<HashMap<String, (String, oneshot::Sender<RoomP2pOffer>)>>>;
-type MobilePendingTurns = Arc<Mutex<HashMap<String, (String, oneshot::Sender<SocketAddr>)>>>;
-type MobileEarlyTurns = Arc<Mutex<HashMap<String, (String, SocketAddr)>>>;
+type MobileSignalMap = Arc<Mutex<HashMap<(String, String), MobileSignalSlot>>>;
 type MobileMeshPeersMap = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
+
+fn push_mobile_signal(map: &MobileSignalMap, peer_id: String, tok: String, val: String) {
+    let mut guard = map.lock().unwrap();
+    let slot = guard.entry((peer_id, tok)).or_default();
+    if let Some(ref tx) = slot.tx {
+        if tx.send(val.clone()).is_ok() {
+            return;
+        }
+        slot.tx = None;
+    }
+    if slot.buffered.len() < 16 {
+        slot.buffered.push_back(val);
+    }
+}
+
+fn subscribe_mobile_signal(
+    map: &MobileSignalMap,
+    peer_id: &str,
+    tok: &str,
+) -> mpsc::UnboundedReceiver<String> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mut guard = map.lock().unwrap();
+    let slot = guard
+        .entry((peer_id.to_string(), tok.to_string()))
+        .or_default();
+    while let Some(v) = slot.buffered.pop_front() {
+        let _ = tx.send(v);
+    }
+    slot.tx = Some(tx);
+    rx
+}
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_mobile_room_mesh_peer(
@@ -1078,8 +1231,8 @@ fn spawn_mobile_room_mesh_peer(
     to_peer_tx: mpsc::Sender<String>,
     local_media_tx: broadcast::Sender<OutboundMediaFrame>,
     pending_offers: &MobilePendingOffers,
-    pending_turns: &MobilePendingTurns,
-    early_turns: &MobileEarlyTurns,
+    turn_signals: &MobileSignalMap,
+    ready_signals: &MobileSignalMap,
     mesh_peers: &MobileMeshPeersMap,
     mesh_rtts: Arc<Mutex<HashMap<String, u32>>>,
     active_presenter: Arc<Mutex<Option<String>>>,
@@ -1102,17 +1255,24 @@ fn spawn_mobile_room_mesh_peer(
     let peer_cancel_bg = Arc::clone(&peer_cancel);
     let local_only = is_local_coord(&coord_url);
     let pending_owned = Arc::clone(pending_offers);
-    let pending_turns_owned = Arc::clone(pending_turns);
-    let early_turns_owned = Arc::clone(early_turns);
+    let turn_sigs_owned = Arc::clone(turn_signals);
+    let ready_sigs_owned = Arc::clone(ready_signals);
     let peers_map = Arc::clone(mesh_peers);
 
     tokio::spawn(async move {
-        let remove_peer_slot = || {
+        let cleanup_peer = |tok_opt: Option<&str>, tc_opt: Option<Arc<AtomicBool>>| {
+            if let Some(tc) = tc_opt {
+                tc.store(true, Ordering::Release);
+            }
+            if let Some(tok) = tok_opt {
+                let k = (peer_id.clone(), tok.to_string());
+                turn_sigs_owned.lock().unwrap().remove(&k);
+                ready_sigs_owned.lock().unwrap().remove(&k);
+            }
             let mut peers = peers_map.lock().unwrap();
             if peers.get(&peer_id).is_some_and(|c| Arc::ptr_eq(c, &peer_cancel_bg)) {
                 peers.remove(&peer_id);
             }
-            early_turns_owned.lock().unwrap().remove(&peer_id);
         };
 
         if mesh_rtts.lock().unwrap().is_empty() {
@@ -1128,16 +1288,17 @@ fn spawn_mobile_room_mesh_peer(
 
         let mut connected: Option<(Arc<UdpSocket>, String, u32, SocketAddr)> = None;
         let mut used_turn = false;
+        let mut active_turn_cancel: Option<Arc<AtomicBool>> = None;
         let mut turn_token_hex: Option<String> = None;
         let mut last_err = "Không kết nối được P2P UDP trực tiếp trong phòng (NAT/4G chặn).".to_string();
 
         if let Some(hello) = incoming_hello {
             let Ok(tb) = hex::decode(&hello.session_token_hex) else {
-                remove_peer_slot();
+                cleanup_peer(None, None);
                 return;
             };
             if tb.len() != 16 {
-                remove_peer_slot();
+                cleanup_peer(None, None);
                 return;
             }
             let mut tok = [0u8; 16];
@@ -1156,7 +1317,7 @@ fn spawn_mobile_room_mesh_peer(
                             .to_string(),
                         );
                     }
-                    remove_peer_slot();
+                    cleanup_peer(None, None);
                     return;
                 }
             };
@@ -1223,7 +1384,7 @@ fn spawn_mobile_room_mesh_peer(
                     .is_err()
                 {
                     pending_owned.lock().unwrap().remove(&peer_id);
-                    remove_peer_slot();
+                    cleanup_peer(Some(&token_hex), None);
                     return;
                 }
 
@@ -1231,7 +1392,7 @@ fn spawn_mobile_room_mesh_peer(
                     Ok(Ok(offer)) => {
                         pending_owned.lock().unwrap().remove(&peer_id);
                         if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
-                            remove_peer_slot();
+                            cleanup_peer(Some(&token_hex), None);
                             return;
                         }
                         if let Ok(DualPunchSuccess { socket, peer_addr, rtt_ms }) = punch_dual_stack_candidates(
@@ -1277,22 +1438,7 @@ fn spawn_mobile_room_mesh_peer(
                                 .to_string(),
                             );
                         }
-                        let mut early_addr: Option<SocketAddr> = None;
-                        let mut turn_rx_opt: Option<oneshot::Receiver<SocketAddr>> = None;
-                        {
-                            let mut eg = early_turns_owned.lock().unwrap();
-                            if eg.get(&peer_id).is_some_and(|(t, _)| *t == tok_hex) {
-                                early_addr = eg.remove(&peer_id).map(|(_, a)| a);
-                            } else {
-                                let (ttx, trx) = oneshot::channel::<SocketAddr>();
-                                pending_turns_owned
-                                    .lock()
-                                    .unwrap()
-                                    .insert(peer_id.clone(), (tok_hex.clone(), ttx));
-                                turn_rx_opt = Some(trx);
-                            }
-                        }
-
+                        let mut turn_rx = subscribe_mobile_signal(&turn_sigs_owned, &peer_id, &tok_hex);
                         if let Some(creds) = fetch_turn_credentials(&coord_url).await {
                             if let Ok(alloc) = TurnAllocation::allocate(
                                 &creds.udp_urls,
@@ -1310,28 +1456,33 @@ fn spawn_mobile_room_mesh_peer(
                                     relayed_addr: alloc.relayed_addr.to_string(),
                                 };
                                 let _ = to_peer_tx.send(serde_json::to_string(&turn_msg).unwrap()).await;
-                                let peer_relayed = if let Some(a) = early_addr {
-                                    Some(a)
-                                } else if let Some(trx) = turn_rx_opt {
-                                    tokio::time::timeout(Duration::from_secs(6), trx)
-                                        .await
-                                        .ok()
-                                        .and_then(|r| r.ok())
-                                } else {
-                                    None
-                                };
-                                pending_turns_owned.lock().unwrap().remove(&peer_id);
+                                let mut peer_relayed: Option<SocketAddr> = None;
+                                let td = Instant::now() + Duration::from_secs(6);
+                                while Instant::now() < td && !peer_cancel_bg.load(Ordering::Acquire) {
+                                    let rem = td.saturating_duration_since(Instant::now());
+                                    match tokio::time::timeout(rem, turn_rx.recv()).await {
+                                        Ok(Some(msg)) => {
+                                            if let Ok(addr) = msg.parse::<SocketAddr>() {
+                                                peer_relayed = Some(addr);
+                                                break;
+                                            }
+                                        }
+                                        _ => break,
+                                    }
+                                }
                                 if let Some(pr) = peer_relayed {
+                                    let tc = Arc::new(AtomicBool::new(false));
                                     if let Some((sock, bridge_addr, rtt_ms)) = bind_and_verify_turn_relay(
                                         alloc,
                                         pr,
                                         &tok,
-                                        Arc::clone(&peer_cancel_bg),
+                                        Arc::clone(&tc),
                                     )
                                     .await
                                     {
                                         connected = Some((sock, tok_hex.clone(), rtt_ms, bridge_addr));
                                         used_turn = true;
+                                        active_turn_cancel = Some(tc);
                                     } else {
                                         last_err = "Kết nối TURN Relay thất bại.".to_string();
                                     }
@@ -1339,19 +1490,31 @@ fn spawn_mobile_room_mesh_peer(
                                     last_err = "Không nhận được địa chỉ TURN Relay từ thành viên.".to_string();
                                 }
                             } else {
-                                pending_turns_owned.lock().unwrap().remove(&peer_id);
                                 last_err = "Không khởi tạo được kết nối tới Cloudflare TURN server.".to_string();
                             }
                         } else {
-                            pending_turns_owned.lock().unwrap().remove(&peer_id);
                             last_err = "Không kết nối được P2P UDP (NAT/4G chặn) và Coordinator chưa cấu hình Cloudflare TURN.".to_string();
+                        }
+                        if connected.is_none() {
+                            cleanup_peer(Some(&tok_hex), active_turn_cancel.take());
+                            if mesh_rtts.lock().unwrap().is_empty() {
+                                cb.on_event_json(
+                                    &serde_json::json!({
+                                        "type": "room_media_transport",
+                                        "transport": "p2p-failed",
+                                        "error": last_err,
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                            return;
                         }
                     }
                 }
             }
         }
 
-        let Some((sock, token_hex, rtt_ms, peer_addr)) = connected else {
+        let Some((mut sock, token_hex, mut rtt_ms, mut peer_addr)) = connected else {
             if mesh_rtts.lock().unwrap().is_empty() {
                 cb.on_event_json(
                     &serde_json::json!({
@@ -1362,12 +1525,169 @@ fn spawn_mobile_room_mesh_peer(
                     .to_string(),
                 );
             }
-            remove_peer_slot();
+            cleanup_peer(None, active_turn_cancel.take());
             return;
         };
 
+        if !used_turn
+            && !local_only
+            && public_stun
+            && !peer_cancel_bg.load(Ordering::Acquire)
+            && !session_cancel.load(Ordering::Acquire)
+        {
+            if let Ok(tb) = hex::decode(&token_hex) {
+                if tb.len() == 16 {
+                    let mut tok = [0u8; 16];
+                    tok.copy_from_slice(&tb);
+                    let mut turn_rx = subscribe_mobile_signal(&turn_sigs_owned, &peer_id, &token_hex);
+                    let mut ready_rx = subscribe_mobile_signal(&ready_sigs_owned, &peer_id, &token_hex);
+
+                    let should_probe = if is_initiator {
+                        if rtt_ms >= SMART_PROBE_RTT_THRESHOLD_MS {
+                            let start_msg = RoomP2pTurn {
+                                kind: "room_mesh_turn".to_string(),
+                                target_id: peer_id.clone(),
+                                from_id: None,
+                                session_token_hex: token_hex.clone(),
+                                relayed_addr: "probe_start".to_string(),
+                            };
+                            let _ = to_peer_tx.send(serde_json::to_string(&start_msg).unwrap()).await;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+                        let mut got_start = false;
+                        while tokio::time::Instant::now() < deadline {
+                            tokio::select! {
+                                m = turn_rx.recv() => {
+                                    if matches!(m.as_deref(), Some("probe_start")) {
+                                        got_start = true;
+                                        break;
+                                    } else if m.is_none() {
+                                        break;
+                                    }
+                                }
+                                _ = ready_rx.recv() => break,
+                                _ = tokio::time::sleep_until(deadline) => break,
+                            }
+                        }
+                        got_start
+                    };
+
+                    if should_probe {
+                        let mut turn_opt: Option<(Arc<UdpSocket>, SocketAddr, Arc<AtomicBool>)> = None;
+                        if let Some(creds) = fetch_turn_credentials(&coord_url).await {
+                            if let Ok(alloc) = TurnAllocation::allocate(
+                                &creds.udp_urls,
+                                &creds.username,
+                                &creds.credential,
+                                Duration::from_secs(3),
+                            )
+                            .await
+                            {
+                                let turn_msg = RoomP2pTurn {
+                                    kind: "room_mesh_turn".to_string(),
+                                    target_id: peer_id.clone(),
+                                    from_id: None,
+                                    session_token_hex: token_hex.clone(),
+                                    relayed_addr: alloc.relayed_addr.to_string(),
+                                };
+                                let _ = to_peer_tx.send(serde_json::to_string(&turn_msg).unwrap()).await;
+                                let mut peer_relayed: Option<SocketAddr> = None;
+                                let td = Instant::now() + Duration::from_secs(5);
+                                while Instant::now() < td && !peer_cancel_bg.load(Ordering::Acquire) {
+                                    let rem = td.saturating_duration_since(Instant::now());
+                                    match tokio::time::timeout(rem, turn_rx.recv()).await {
+                                        Ok(Some(msg)) => {
+                                            if msg == "probe_abort" {
+                                                break;
+                                            }
+                                            if let Ok(addr) = msg.parse::<SocketAddr>() {
+                                                peer_relayed = Some(addr);
+                                                break;
+                                            }
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                                if let Some(pr) = peer_relayed {
+                                    let tc = Arc::new(AtomicBool::new(false));
+                                    if let Some((ts, ta, _)) = bind_and_verify_turn_relay(
+                                        alloc,
+                                        pr,
+                                        &tok,
+                                        Arc::clone(&tc),
+                                    )
+                                    .await
+                                    {
+                                        turn_opt = Some((ts, ta, tc));
+                                    }
+                                }
+                            }
+                        } else {
+                            let abort_msg = RoomP2pTurn {
+                                kind: "room_mesh_turn".to_string(),
+                                target_id: peer_id.clone(),
+                                from_id: None,
+                                session_token_hex: token_hex.clone(),
+                                relayed_addr: "probe_abort".to_string(),
+                            };
+                            let _ = to_peer_tx.send(serde_json::to_string(&abort_msg).unwrap()).await;
+                        }
+
+                        if let Some((turn_sock, turn_addr, turn_cancel)) = turn_opt {
+                            let (p2p_stats, turn_stats) = tokio::join!(
+                                probe_udp_path(
+                                    &sock,
+                                    peer_addr,
+                                    &tok,
+                                    5,
+                                    Duration::from_millis(60),
+                                    Duration::from_millis(420),
+                                ),
+                                probe_udp_path(
+                                    &turn_sock,
+                                    turn_addr,
+                                    &tok,
+                                    5,
+                                    Duration::from_millis(60),
+                                    Duration::from_millis(420),
+                                ),
+                            );
+                            let switch_to_turn = if is_initiator {
+                                should_prefer_turn(&p2p_stats, &turn_stats)
+                            } else {
+                                matches!(
+                                    tokio::time::timeout(Duration::from_secs(3), ready_rx.recv()).await,
+                                    Ok(Some(ref chosen)) if chosen == "turn-relay"
+                                )
+                            };
+                            if switch_to_turn {
+                                sock = turn_sock;
+                                peer_addr = turn_addr;
+                                rtt_ms = if turn_stats.received > 0 {
+                                    turn_stats.avg_rtt_ms
+                                } else {
+                                    rtt_ms
+                                };
+                                used_turn = true;
+                                active_turn_cancel = Some(turn_cancel);
+                            } else {
+                                turn_cancel.store(true, Ordering::Release);
+                                if p2p_stats.received > 0 {
+                                    rtt_ms = p2p_stats.avg_rtt_ms.max(1);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
-            remove_peer_slot();
+            cleanup_peer(Some(&token_hex), active_turn_cancel.take());
             return;
         }
 
@@ -1378,7 +1698,8 @@ fn spawn_mobile_room_mesh_peer(
         let ready = RoomP2pReady {
             kind: "room_mesh_ready".to_string(),
             target_id: peer_id.clone(),
-            session_token_hex: token_hex,
+            from_id: None,
+            session_token_hex: token_hex.clone(),
             transport: tr_name.to_string(),
             rtt_ms,
         };
@@ -1568,7 +1889,7 @@ fn spawn_mobile_room_mesh_peer(
         }
 
         mesh_rtts.lock().unwrap().remove(&peer_id);
-        remove_peer_slot();
+        cleanup_peer(Some(&token_hex), active_turn_cancel);
     });
 }
 
@@ -1625,8 +1946,8 @@ async fn run_room_client(
     let mesh_peers: MobileMeshPeersMap = Arc::new(Mutex::new(HashMap::new()));
     let mesh_rtts: Arc<Mutex<HashMap<String, u32>>> = Arc::new(Mutex::new(HashMap::new()));
     let pending_mesh_offers: MobilePendingOffers = Arc::new(Mutex::new(HashMap::new()));
-    let pending_mesh_turns: MobilePendingTurns = Arc::new(Mutex::new(HashMap::new()));
-    let early_mesh_turns: MobileEarlyTurns = Arc::new(Mutex::new(HashMap::new()));
+    let mesh_turn_signals: MobileSignalMap = Arc::new(Mutex::new(HashMap::new()));
+    let mesh_ready_signals: MobileSignalMap = Arc::new(Mutex::new(HashMap::new()));
     let mut ping_iv = tokio::time::interval(Duration::from_secs(20));
 
     while !cancel.load(Ordering::Acquire) {
@@ -1663,8 +1984,8 @@ async fn run_room_client(
                                             to_peer_tx.clone(),
                                             local_media_tx.clone(),
                                             &pending_mesh_offers,
-                                            &pending_mesh_turns,
-                                            &early_mesh_turns,
+                                            &mesh_turn_signals,
+                                            &mesh_ready_signals,
                                             &mesh_peers,
                                             Arc::clone(&mesh_rtts),
                                             Arc::clone(&active_presenter),
@@ -1693,22 +2014,26 @@ async fn run_room_client(
                         }
                         if tp == "room_mesh_turn" {
                             if let Ok(tmsg) = serde_json::from_value::<RoomP2pTurn>(v) {
-                                if let Some(peer_id) = tmsg.from_id.clone() {
-                                    if let Ok(addr) = tmsg.relayed_addr.parse::<SocketAddr>() {
-                                        let mut g = pending_mesh_turns.lock().unwrap();
-                                        if let Some((expected, tx)) = g.remove(&peer_id) {
-                                            if expected == tmsg.session_token_hex {
-                                                let _ = tx.send(addr);
-                                            } else {
-                                                g.insert(peer_id, (expected, tx));
-                                            }
-                                        } else {
-                                            early_mesh_turns
-                                                .lock()
-                                                .unwrap()
-                                                .insert(peer_id, (tmsg.session_token_hex, addr));
-                                        }
-                                    }
+                                if let Some(peer_id) = tmsg.from_id {
+                                    push_mobile_signal(
+                                        &mesh_turn_signals,
+                                        peer_id,
+                                        tmsg.session_token_hex,
+                                        tmsg.relayed_addr,
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        if tp == "room_mesh_ready" {
+                            if let Ok(r) = serde_json::from_value::<RoomP2pReady>(v) {
+                                if let Some(peer_id) = r.from_id {
+                                    push_mobile_signal(
+                                        &mesh_ready_signals,
+                                        peer_id,
+                                        r.session_token_hex,
+                                        r.transport,
+                                    );
                                 }
                             }
                             continue;
@@ -1723,7 +2048,6 @@ async fn run_room_client(
                                 | "room_p2p_offer"
                                 | "room_p2p_ready"
                                 | "room_p2p_failed"
-                                | "room_mesh_ready"
                                 | "room_mesh_failed"
                         ) {
                             continue;
@@ -1782,8 +2106,8 @@ async fn run_room_client(
                                                     to_peer_tx.clone(),
                                                     local_media_tx.clone(),
                                                     &pending_mesh_offers,
-                                                    &pending_mesh_turns,
-                                                    &early_mesh_turns,
+                                                    &mesh_turn_signals,
+                                                    &mesh_ready_signals,
                                                     &mesh_peers,
                                                     Arc::clone(&mesh_rtts),
                                                     Arc::clone(&active_presenter),
