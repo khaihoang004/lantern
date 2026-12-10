@@ -202,6 +202,10 @@ struct PartialFrame {
 pub struct UdpFrameReassembler {
     frames: BTreeMap<u32, PartialFrame>,
     newest_id: u32,
+    chunks_received: u32,
+    chunks_lost: u32,
+    video_frames_completed: u32,
+    video_frames_dropped: u32,
 }
 
 impl UdpFrameReassembler {
@@ -209,7 +213,25 @@ impl UdpFrameReassembler {
         Self {
             frames: BTreeMap::new(),
             newest_id: 0,
+            chunks_received: 0,
+            chunks_lost: 0,
+            video_frames_completed: 0,
+            video_frames_dropped: 0,
         }
+    }
+
+    pub fn take_loss_snapshot(&mut self) -> lantern_net::abr::FrameLossSnapshot {
+        let snap = lantern_net::abr::FrameLossSnapshot {
+            chunks_received: self.chunks_received,
+            chunks_lost: self.chunks_lost,
+            video_frames_completed: self.video_frames_completed,
+            video_frames_dropped: self.video_frames_dropped,
+        };
+        self.chunks_received = 0;
+        self.chunks_lost = 0;
+        self.video_frames_completed = 0;
+        self.video_frames_dropped = 0;
+        snap
     }
 
     pub fn push_media_chunk(&mut self, pt: &[u8]) -> Option<DecodedMediaFrame> {
@@ -231,15 +253,41 @@ impl UdpFrameReassembler {
             return None;
         }
         if frame_id > self.newest_id {
+            if self.newest_id > 0 && frame_id > self.newest_id + 1 {
+                let skipped = (frame_id - self.newest_id - 1).min(32);
+                self.chunks_lost = self.chunks_lost.saturating_add(skipped);
+                if kind == 1 {
+                    self.video_frames_dropped = self.video_frames_dropped.saturating_add(skipped);
+                }
+            }
             self.newest_id = frame_id;
         }
         if frame_id.saturating_add(4) < self.newest_id {
             return None;
         }
+        self.chunks_received = self.chunks_received.saturating_add(1);
         let newest = self.newest_id;
-        self.frames.retain(|&fid, _| fid.saturating_add(4) >= newest);
+        let mut evicted_lost = 0u32;
+        let mut evicted_vdrop = 0u32;
+        self.frames.retain(|&fid, pf| {
+            if fid.saturating_add(4) >= newest {
+                true
+            } else {
+                let missing = pf.total_chunks.saturating_sub(pf.received) as u32;
+                evicted_lost = evicted_lost.saturating_add(missing.max(1));
+                if pf.kind == 1 {
+                    evicted_vdrop = evicted_vdrop.saturating_add(1);
+                }
+                false
+            }
+        });
+        self.chunks_lost = self.chunks_lost.saturating_add(evicted_lost);
+        self.video_frames_dropped = self.video_frames_dropped.saturating_add(evicted_vdrop);
 
         if total_chunks == 1 {
+            if kind == 1 {
+                self.video_frames_completed = self.video_frames_completed.saturating_add(1);
+            }
             return Some(DecodedMediaFrame {
                 kind,
                 flags,
@@ -268,6 +316,9 @@ impl UdpFrameReassembler {
         }
         if entry.received == entry.total_chunks {
             let done = self.frames.remove(&frame_id)?;
+            if done.kind == 1 {
+                self.video_frames_completed = self.video_frames_completed.saturating_add(1);
+            }
             let total_len: usize = done.chunks.iter().flatten().map(|c| c.len()).sum();
             let mut merged = Vec::with_capacity(total_len);
             for ch in done.chunks.into_iter().flatten() {

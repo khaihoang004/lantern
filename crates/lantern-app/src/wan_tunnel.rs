@@ -301,6 +301,10 @@ struct PartialFrame {
 pub(crate) struct UdpFrameReassembler {
     frames: BTreeMap<u32, PartialFrame>,
     newest_id: u32,
+    chunks_received: u32,
+    chunks_lost: u32,
+    video_frames_completed: u32,
+    video_frames_dropped: u32,
 }
 
 impl UdpFrameReassembler {
@@ -308,7 +312,25 @@ impl UdpFrameReassembler {
         Self {
             frames: BTreeMap::new(),
             newest_id: 0,
+            chunks_received: 0,
+            chunks_lost: 0,
+            video_frames_completed: 0,
+            video_frames_dropped: 0,
         }
+    }
+
+    pub(crate) fn take_loss_snapshot(&mut self) -> lantern_net::abr::FrameLossSnapshot {
+        let snap = lantern_net::abr::FrameLossSnapshot {
+            chunks_received: self.chunks_received,
+            chunks_lost: self.chunks_lost,
+            video_frames_completed: self.video_frames_completed,
+            video_frames_dropped: self.video_frames_dropped,
+        };
+        self.chunks_received = 0;
+        self.chunks_lost = 0;
+        self.video_frames_completed = 0;
+        self.video_frames_dropped = 0;
+        snap
     }
 
     pub(crate) fn push_media_chunk(&mut self, pt: &[u8]) -> Option<Vec<u8>> {
@@ -330,15 +352,41 @@ impl UdpFrameReassembler {
             return None;
         }
         if frame_id > self.newest_id {
+            if self.newest_id > 0 && frame_id > self.newest_id + 1 {
+                let skipped = (frame_id - self.newest_id - 1).min(32);
+                self.chunks_lost = self.chunks_lost.saturating_add(skipped);
+                if kind == 1 {
+                    self.video_frames_dropped = self.video_frames_dropped.saturating_add(skipped);
+                }
+            }
             self.newest_id = frame_id;
         }
         if frame_id.saturating_add(4) < self.newest_id {
             return None;
         }
+        self.chunks_received = self.chunks_received.saturating_add(1);
         let newest = self.newest_id;
-        self.frames.retain(|&fid, _| fid.saturating_add(4) >= newest);
+        let mut evicted_lost = 0u32;
+        let mut evicted_vdrop = 0u32;
+        self.frames.retain(|&fid, pf| {
+            if fid.saturating_add(4) >= newest {
+                true
+            } else {
+                let missing = pf.total_chunks.saturating_sub(pf.received) as u32;
+                evicted_lost = evicted_lost.saturating_add(missing.max(1));
+                if pf.kind == 1 {
+                    evicted_vdrop = evicted_vdrop.saturating_add(1);
+                }
+                false
+            }
+        });
+        self.chunks_lost = self.chunks_lost.saturating_add(evicted_lost);
+        self.video_frames_dropped = self.video_frames_dropped.saturating_add(evicted_vdrop);
 
         if total_chunks == 1 {
+            if kind == 1 {
+                self.video_frames_completed = self.video_frames_completed.saturating_add(1);
+            }
             let mut pkt = Vec::with_capacity(12 + payload.len());
             pkt.push(kind);
             pkt.push(flags);
@@ -368,6 +416,9 @@ impl UdpFrameReassembler {
         }
         if entry.received == entry.total_chunks {
             let done = self.frames.remove(&frame_id)?;
+            if done.kind == 1 {
+                self.video_frames_completed = self.video_frames_completed.saturating_add(1);
+            }
             let total_len: usize = done.chunks.iter().flatten().map(|c| c.len()).sum();
             let mut pkt = Vec::with_capacity(12 + total_len);
             pkt.push(done.kind);
@@ -1268,9 +1319,16 @@ pub async fn connect_wan_hybrid(
     let peer_addr = punch.peer_addr;
     tokio::spawn(async move {
         let mut reasm = UdpFrameReassembler::new();
+        let mut abr = lantern_net::abr::AbrController::new(6_000);
+        let ping_base = Instant::now();
+        let mut pending_ping: Option<(u64, Instant)> = None;
         let mut seq = 1u64;
         let mut buf = [0u8; 4096];
         let mut keepalive = tokio::time::interval(Duration::from_secs(2));
+        let mut abr_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_millis(500),
+            Duration::from_millis(500),
+        );
         let mut last_rx = Instant::now();
         while !cancel_bg.load(Ordering::Acquire) {
             tokio::select! {
@@ -1296,12 +1354,24 @@ pub async fn connect_wan_hybrid(
                                 }
                                 PKT_CTRL => {
                                     if let Ok(txt) = std::str::from_utf8(&pt[LP_HEADER_LEN..]) {
-                                        if serde_json::from_str::<serde_json::Value>(txt)
-                                            .ok()
-                                            .and_then(|v| v.get("t").and_then(|x| x.as_str()).map(|s| s == "bye"))
-                                            .unwrap_or(false)
-                                        {
-                                            break;
+                                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(txt) {
+                                            match v.get("t").and_then(|x| x.as_str()) {
+                                                Some("bye") => break,
+                                                Some("pong") => {
+                                                    if let Some(ts) = v.get("ts").and_then(|x| {
+                                                        x.as_u64().or_else(|| x.as_f64().map(|f| f as u64))
+                                                    }) {
+                                                        if let Some((exp_ts, sent_at)) = pending_ping {
+                                                            if ts == exp_ts {
+                                                                let rtt_ms = sent_at.elapsed().as_millis() as u32;
+                                                                abr.on_rtt_sample(rtt_ms, Instant::now());
+                                                                pending_ping = None;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
                                         }
                                         let _ = from_tx.send(RemoteWsMsg::Text(txt.to_string()));
                                     }
@@ -1313,10 +1383,45 @@ pub async fn connect_wan_hybrid(
                 }
                 maybe_cmd = to_remote_rx.recv() => {
                     let Some(txt) = maybe_cmd else { break; };
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                        if v.get("t").and_then(|x| x.as_str()) == Some("start") {
+                            if let Some(br) = v.get("bitrate").and_then(|x| x.as_u64()) {
+                                abr.set_user_cap(br as u32);
+                            }
+                        }
+                    }
                     let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, txt.as_bytes());
                     if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
                         seq += 1;
                         let _ = sock.send_to(&enc, peer_addr).await;
+                    }
+                }
+                _ = abr_tick.tick() => {
+                    let now = Instant::now();
+                    let ts = ping_base.elapsed().as_millis() as u64;
+                    let ping_txt = format!(r#"{{"t":"ping","ts":{ts}}}"#);
+                    let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, ping_txt.as_bytes());
+                    if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
+                        seq += 1;
+                        if sock.send_to(&enc, peer_addr).await.is_ok() {
+                            pending_ping = Some((ts, now));
+                        }
+                    }
+                    let dec = abr.on_interval(reasm.take_loss_snapshot(), now);
+                    if let Some(kbps) = dec.new_bitrate_kbps {
+                        let abr_txt = format!(r#"{{"t":"abr","kbps":{kbps}}}"#);
+                        let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, abr_txt.as_bytes());
+                        if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
+                            seq += 1;
+                            let _ = sock.send_to(&enc, peer_addr).await;
+                        }
+                    }
+                    if dec.request_idr {
+                        let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, br#"{"t":"idr"}"#);
+                        if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
+                            seq += 1;
+                            let _ = sock.send_to(&enc, peer_addr).await;
+                        }
                     }
                 }
                 _ = keepalive.tick() => {
