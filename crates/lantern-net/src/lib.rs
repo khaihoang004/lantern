@@ -1,4 +1,5 @@
 pub mod abr;
+pub mod ctrl_arq;
 pub mod discovery;
 pub mod interfaces;
 pub mod portmap;

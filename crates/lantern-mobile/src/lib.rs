@@ -16,7 +16,7 @@ mod tests {
         decrypt_udp_packet, derive_room_p2p_key, derive_wan_key, derive_zk_material,
         encrypt_ice_candidates, encrypt_udp_packet, generate_x25519_ephemeral,
         UdpFrameReassembler, DIR_CLIENT_TO_HOST, DIR_HOST_TO_CLIENT, LP_HEADER_LEN, PKT_CTRL,
-        PKT_MEDIA,
+        PKT_CTRL_ACK, PKT_MEDIA,
     };
     use crate::session::{JoinParams, MobileEngine, SessionCallback};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -247,16 +247,41 @@ mod tests {
                     let enc = encrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, 1, &lp).unwrap();
                     let _ = host_udp_clone.send_to(&enc, peer_addr).await;
 
-                    // Read encrypted control commands from MobileEngine over UDP
+                    // Read encrypted control commands from MobileEngine over UDP (and echo ARQ ACKs)
                     let mut buf = [0u8; 2048];
+                    let mut host_tx_seq = 2u64;
+                    let mut host_arq_rx = lantern_net::ctrl_arq::CtrlArqReceiver::new();
                     let dl = tokio::time::Instant::now() + Duration::from_secs(2);
                     while tokio::time::Instant::now() < dl {
-                        if let Ok(Ok((rn, _))) =
+                        if let Ok(Ok((rn, from))) =
                             tokio::time::timeout(Duration::from_millis(300), host_udp_clone.recv_from(&mut buf)).await
                         {
                             if let Some(pt) = decrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, &buf[..rn]) {
                                 if pt.len() >= LP_HEADER_LEN && pt[2] == PKT_CTRL {
-                                    let _ = seen_tx.send(String::from_utf8_lossy(&pt[LP_HEADER_LEN..]).into_owned()).await;
+                                    let cseq = u32::from_be_bytes([pt[4], pt[5], pt[6], pt[7]]);
+                                    let txt = String::from_utf8_lossy(&pt[LP_HEADER_LEN..]).into_owned();
+                                    let (delivered, (cum_ack, sack_mask)) =
+                                        host_arq_rx.on_packet(cseq, txt, std::time::Instant::now());
+                                    if cseq > 0 {
+                                        let ack = build_lp_packet(
+                                            PKT_CTRL_ACK,
+                                            0,
+                                            cum_ack,
+                                            0,
+                                            1,
+                                            0,
+                                            0,
+                                            sack_mask,
+                                            &[],
+                                        );
+                                        if let Some(enc) = encrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, host_tx_seq, &ack) {
+                                            host_tx_seq += 1;
+                                            let _ = host_udp_clone.send_to(&enc, from).await;
+                                        }
+                                    }
+                                    for item in delivered {
+                                        let _ = seen_tx.send(item).await;
+                                    }
                                 }
                             }
                         }

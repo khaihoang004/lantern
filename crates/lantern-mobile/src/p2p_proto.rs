@@ -16,6 +16,7 @@ pub const LP_MAGIC: &[u8; 2] = b"LP";
 pub const PKT_MEDIA: u8 = 1;
 pub const PKT_CTRL: u8 = 2;
 pub const PKT_KEEPALIVE: u8 = 3;
+pub const PKT_CTRL_ACK: u8 = 4;
 pub const LP_HEADER_LEN: usize = 22;
 pub const DIR_HOST_TO_CLIENT: u32 = 1;
 pub const DIR_CLIENT_TO_HOST: u32 = 2;
