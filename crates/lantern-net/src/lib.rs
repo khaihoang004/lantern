@@ -8,6 +8,7 @@ pub mod punch;
 pub mod race;
 pub mod relay;
 pub mod stun;
+pub mod turn;
 
 use thiserror::Error;
 

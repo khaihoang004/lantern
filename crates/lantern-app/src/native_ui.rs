@@ -846,6 +846,15 @@ impl LanternDesktopApp {
                                         *f_clone.toast.lock().unwrap() = Some(format!(
                                             "P2P UDP trực tiếp ({rtt} ms) — 0 media qua Coordinator"
                                         ));
+                                    } else if transport == "turn-relay" {
+                                        let rtt = v.get("rtt_ms").and_then(|x| x.as_u64()).unwrap_or(0);
+                                        *f_clone.toast.lock().unwrap() = Some(format!(
+                                            "TURN Relay (Cloudflare · {rtt} ms) — Mã hóa đầu cuối E2E"
+                                        ));
+                                    } else if transport == "turn-connecting" {
+                                        *f_clone.toast.lock().unwrap() = Some(
+                                            "NAT chặn P2P — đang chuyển sang TURN Relay (Cloudflare)...".to_string(),
+                                        );
                                     } else if transport == "p2p-connecting" {
                                         *f_clone.toast.lock().unwrap() = Some(
                                             "Đang mở kênh P2P UDP phòng họp...".to_string(),
@@ -2766,7 +2775,11 @@ impl LanternDesktopApp {
                     return;
                 }
                 ui.strong(hostname);
-                let badge = if transport == "p2p-udp" { "P2P Direct (UDP)" } else { "Cloudflare Relay (WSS)" };
+                let badge = match transport {
+                    "p2p-udp" => "P2P Direct (UDP)",
+                    "turn-relay" => "TURN Relay (Cloudflare)",
+                    _ => "Cloudflare Relay (WSS)",
+                };
                 ui.label(format!("[{badge}] · {fps} FPS · {:.1} Mbps · {rtt_ms} ms", kbps as f32 / 1000.0));
                 if ui.button("Sync IDR").clicked() {
                     self.send_wan_json(session_id, serde_json::json!({"t":"idr"}));

@@ -11,6 +11,7 @@ use hyper_util::rt::TokioIo;
 use lantern_client::{CamCapture, MemVideoDecoder, MicCapture, VoiceMixer};
 use lantern_host::{HostOptions, LanternHostService};
 use lantern_net::punch::{punch_dual_stack_candidates, DualPunchSuccess, PunchSockets};
+use lantern_net::turn::TurnAllocation;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -18,10 +19,10 @@ use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::wan_tunnel::{
-    build_lp_packet, decrypt_udp_packet, derive_room_p2p_key, encrypt_udp_packet,
-    gather_udp_candidates, is_local_coord, RemoteWsMsg, UdpFrameReassembler, DIR_CLIENT_TO_HOST,
-    DIR_HOST_TO_CLIENT, LP_HEADER_LEN, LP_MAGIC, MAX_UDP_CHUNK_PAYLOAD, PKT_CTRL, PKT_FEC,
-    PKT_KEEPALIVE, PKT_MEDIA,
+    bind_and_verify_turn_relay, build_lp_packet, decrypt_udp_packet, derive_room_p2p_key,
+    encrypt_udp_packet, fetch_turn_credentials, gather_udp_candidates, is_local_coord, RemoteWsMsg,
+    UdpFrameReassembler, DIR_CLIENT_TO_HOST, DIR_HOST_TO_CLIENT, LP_HEADER_LEN, LP_MAGIC,
+    MAX_UDP_CHUNK_PAYLOAD, PKT_CTRL, PKT_FEC, PKT_KEEPALIVE, PKT_MEDIA,
 };
 use crate::ws::{handle_browser_cmd, origin_matches_host, read_ws_frame, write_ws_frame};
 use crate::ws_client::{connect_ws, WsClientReader, WsMsg};
@@ -556,6 +557,17 @@ struct RoomP2pFailed {
     error: String,
 }
 
+#[derive(Serialize, Deserialize)]
+struct RoomP2pTurn {
+    #[serde(rename = "type")]
+    kind: String,
+    target_id: String,
+    #[serde(default)]
+    from_id: Option<String>,
+    session_token_hex: String,
+    relayed_addr: String,
+}
+
 type PresenterPeersMap = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
 
 #[allow(clippy::too_many_arguments)]
@@ -763,6 +775,8 @@ fn spawn_room_presenter_p2p_peer(
 }
 
 type PendingMeshOffers = Arc<Mutex<HashMap<String, (String, oneshot::Sender<RoomP2pOffer>)>>>;
+type PendingMeshTurns = Arc<Mutex<HashMap<String, (String, oneshot::Sender<SocketAddr>)>>>;
+type EarlyMeshTurns = Arc<Mutex<HashMap<String, (String, SocketAddr)>>>;
 type MeshPeersMap = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
 
 #[allow(clippy::too_many_arguments)]
@@ -838,6 +852,8 @@ fn spawn_room_mesh_peer(
     ws_text_tx: mpsc::Sender<String>,
     from_room_tx: broadcast::Sender<RemoteWsMsg>,
     pending_offers: &PendingMeshOffers,
+    pending_turns: &PendingMeshTurns,
+    early_turns: &EarlyMeshTurns,
     mesh_peers: &MeshPeersMap,
     session_cancel: Arc<AtomicBool>,
 ) {
@@ -855,8 +871,11 @@ fn spawn_room_mesh_peer(
     }
 
     let local_only = is_local_coord(coord_url);
+    let coord_url_owned = coord_url.to_string();
     let room_code_owned = room_code.to_string();
     let pending_owned = Arc::clone(pending_offers);
+    let pending_turns_owned = Arc::clone(pending_turns);
+    let early_turns_owned = Arc::clone(early_turns);
     let peers_map = Arc::clone(mesh_peers);
     let peer_cancel_bg = Arc::clone(&peer_cancel);
 
@@ -866,6 +885,7 @@ fn spawn_room_mesh_peer(
             if peers.get(&peer_id).is_some_and(|c| Arc::ptr_eq(c, &peer_cancel_bg)) {
                 peers.remove(&peer_id);
             }
+            early_turns_owned.lock().unwrap().remove(&peer_id);
         };
 
         if mesh.peer_rtts.lock().unwrap().is_empty() {
@@ -881,6 +901,8 @@ fn spawn_room_mesh_peer(
 
         let consent = state.consent.lock().unwrap().clone();
         let mut connected: Option<(Arc<UdpSocket>, String, u32, SocketAddr)> = None;
+        let mut used_turn = false;
+        let mut turn_token_hex: Option<String> = None;
         let mut fail_err = "Không nối được P2P UDP phòng họp trực tiếp (NAT chặn).".to_string();
 
         if let Some(hello) = incoming_hello {
@@ -932,47 +954,28 @@ fn spawn_room_mesh_peer(
                     sockets,
                     &hello.udp_candidates,
                     &tok,
-                    Duration::from_millis(5500),
+                    Duration::from_millis(3500),
                     !local_only,
                 )
                 .await
                 {
                     connected = Some((socket, hello.session_token_hex, rtt_ms, peer_addr));
                 } else {
-                    let fail = RoomP2pFailed {
-                        kind: "room_mesh_failed".to_string(),
-                        target_id: peer_id.clone(),
-                        session_token_hex: hello.session_token_hex,
-                        error: fail_err.clone(),
-                    };
-                    if let Ok(txt) = serde_json::to_string(&fail) {
-                        let _ = ws_text_tx.send(txt).await;
-                    }
+                    turn_token_hex = Some(hello.session_token_hex);
                 }
             }
         } else {
-            for attempt in 0..2 {
-                if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
-                    remove_peer_slot();
-                    return;
+            let mut tok = [0u8; 16];
+            rand::thread_rng().fill_bytes(&mut tok);
+            let tok_hex = hex::encode(tok);
+            let sockets = match PunchSockets::bind(local_only).await {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    fail_err = format!("Không mở được UDP socket P2P: {e}");
+                    None
                 }
-                if attempt > 0 {
-                    tokio::time::sleep(Duration::from_millis(1000)).await;
-                    if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
-                        remove_peer_slot();
-                        return;
-                    }
-                }
-                let sockets = match PunchSockets::bind(local_only).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        fail_err = format!("Không mở được UDP socket P2P: {e}");
-                        continue;
-                    }
-                };
-                let mut tok = [0u8; 16];
-                rand::thread_rng().fill_bytes(&mut tok);
-                let tok_hex = hex::encode(tok);
+            };
+            if let Some(sockets) = sockets {
                 let cands = gather_udp_candidates(&sockets, local_only, &consent).await;
                 let (otx, orx) = oneshot::channel::<RoomP2pOffer>();
                 pending_owned
@@ -993,44 +996,137 @@ fn spawn_room_mesh_peer(
                         return;
                     }
                 }
-                let offer = match tokio::time::timeout(Duration::from_secs(8), orx).await {
-                    Ok(Ok(o)) => o,
+                match tokio::time::timeout(Duration::from_secs(7), orx).await {
+                    Ok(Ok(offer)) => {
+                        pending_owned.lock().unwrap().remove(&peer_id);
+                        if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
+                            remove_peer_slot();
+                            return;
+                        }
+                        if let Ok(DualPunchSuccess { socket, peer_addr, rtt_ms }) = punch_dual_stack_candidates(
+                            sockets,
+                            &offer.udp_candidates,
+                            &tok,
+                            Duration::from_millis(3500),
+                            !local_only,
+                        )
+                        .await
+                        {
+                            connected = Some((socket, tok_hex, rtt_ms, peer_addr));
+                        } else {
+                            turn_token_hex = Some(tok_hex);
+                        }
+                    }
                     _ => {
                         pending_owned.lock().unwrap().remove(&peer_id);
                         fail_err = "Hết thời gian chờ ứng viên P2P UDP từ thành viên phòng.".to_string();
-                        continue;
                     }
-                };
-                pending_owned.lock().unwrap().remove(&peer_id);
-
-                if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
-                    remove_peer_slot();
-                    return;
                 }
+            }
+        }
 
-                match punch_dual_stack_candidates(
-                    sockets,
-                    &offer.udp_candidates,
-                    &tok,
-                    Duration::from_millis(5500),
-                    !local_only,
-                )
-                .await
-                {
-                    Ok(DualPunchSuccess { socket, peer_addr, rtt_ms }) => {
-                        connected = Some((socket, tok_hex, rtt_ms, peer_addr));
-                        break;
-                    }
-                    Err(_) => {
-                        fail_err = "Không nối được P2P UDP phòng họp trực tiếp (NAT chặn).".to_string();
-                        let fail = RoomP2pFailed {
-                            kind: "room_mesh_failed".to_string(),
-                            target_id: peer_id.clone(),
-                            session_token_hex: tok_hex,
-                            error: fail_err.clone(),
-                        };
-                        if let Ok(txt) = serde_json::to_string(&fail) {
-                            let _ = ws_text_tx.send(txt).await;
+        if connected.is_none()
+            && !local_only
+            && consent.public_stun
+            && !peer_cancel_bg.load(Ordering::Acquire)
+            && !session_cancel.load(Ordering::Acquire)
+        {
+            if let Some(tok_hex) = turn_token_hex.take() {
+                if let Ok(tb) = hex::decode(&tok_hex) {
+                    if tb.len() == 16 {
+                        let mut tok = [0u8; 16];
+                        tok.copy_from_slice(&tb);
+                        if mesh.peer_rtts.lock().unwrap().is_empty() {
+                            let _ = from_room_tx.send(RemoteWsMsg::Text(
+                                serde_json::json!({
+                                    "type": "room_media_transport",
+                                    "transport": "turn-connecting",
+                                    "peer_id": peer_id,
+                                })
+                                .to_string(),
+                            ));
+                        }
+                        let mut early_addr: Option<SocketAddr> = None;
+                        let mut turn_rx_opt: Option<oneshot::Receiver<SocketAddr>> = None;
+                        {
+                            let mut eg = early_turns_owned.lock().unwrap();
+                            if eg.get(&peer_id).is_some_and(|(t, _)| *t == tok_hex) {
+                                early_addr = eg.remove(&peer_id).map(|(_, a)| a);
+                            } else {
+                                let (ttx, trx) = oneshot::channel::<SocketAddr>();
+                                pending_turns_owned
+                                    .lock()
+                                    .unwrap()
+                                    .insert(peer_id.clone(), (tok_hex.clone(), ttx));
+                                turn_rx_opt = Some(trx);
+                            }
+                        }
+
+                        if let Some(creds) = fetch_turn_credentials(&coord_url_owned).await {
+                            if let Ok(alloc) = TurnAllocation::allocate(
+                                &creds.udp_urls,
+                                &creds.username,
+                                &creds.credential,
+                                Duration::from_secs(3),
+                            )
+                            .await
+                            {
+                                let turn_msg = RoomP2pTurn {
+                                    kind: "room_mesh_turn".to_string(),
+                                    target_id: peer_id.clone(),
+                                    from_id: None,
+                                    session_token_hex: tok_hex.clone(),
+                                    relayed_addr: alloc.relayed_addr.to_string(),
+                                };
+                                if let Ok(txt) = serde_json::to_string(&turn_msg) {
+                                    let _ = ws_text_tx.send(txt).await;
+                                }
+                                let peer_relayed = if let Some(a) = early_addr {
+                                    Some(a)
+                                } else if let Some(trx) = turn_rx_opt {
+                                    tokio::time::timeout(Duration::from_secs(6), trx)
+                                        .await
+                                        .ok()
+                                        .and_then(|r| r.ok())
+                                } else {
+                                    None
+                                };
+                                pending_turns_owned.lock().unwrap().remove(&peer_id);
+                                if let Some(pr) = peer_relayed {
+                                    if let Some((sock, bridge_addr, rtt_ms)) = bind_and_verify_turn_relay(
+                                        alloc,
+                                        pr,
+                                        &tok,
+                                        Arc::clone(&peer_cancel_bg),
+                                    )
+                                    .await
+                                    {
+                                        connected = Some((sock, tok_hex.clone(), rtt_ms, bridge_addr));
+                                        used_turn = true;
+                                    } else {
+                                        fail_err = "Kết nối TURN Relay thất bại.".to_string();
+                                    }
+                                } else {
+                                    fail_err = "Không nhận được địa chỉ TURN Relay từ thành viên.".to_string();
+                                }
+                            } else {
+                                pending_turns_owned.lock().unwrap().remove(&peer_id);
+                                fail_err = "Không khởi tạo được kết nối tới Cloudflare TURN server.".to_string();
+                            }
+                        } else {
+                            pending_turns_owned.lock().unwrap().remove(&peer_id);
+                            fail_err = "Không nối được P2P UDP trực tiếp (NAT/4G chặn) và Coordinator chưa cấu hình Cloudflare TURN.".to_string();
+                        }
+                        if connected.is_none() {
+                            let fail = RoomP2pFailed {
+                                kind: "room_mesh_failed".to_string(),
+                                target_id: peer_id.clone(),
+                                session_token_hex: tok_hex,
+                                error: fail_err.clone(),
+                            };
+                            if let Ok(txt) = serde_json::to_string(&fail) {
+                                let _ = ws_text_tx.send(txt).await;
+                            }
                         }
                     }
                 }
@@ -1038,7 +1134,7 @@ fn spawn_room_mesh_peer(
         }
 
         let Some((sock, token_hex, rtt_ms, peer_addr)) = connected else {
-            tracing::info!(peer_id = %peer_id, initiator = is_initiator, "room mesh P2P failed");
+            tracing::info!(peer_id = %peer_id, initiator = is_initiator, "room mesh P2P/TURN failed: {fail_err}");
             if mesh.peer_rtts.lock().unwrap().is_empty() {
                 let _ = from_room_tx.send(RemoteWsMsg::Text(
                     serde_json::json!({
@@ -1058,6 +1154,7 @@ fn spawn_room_mesh_peer(
             return;
         }
 
+        let tr_name = if used_turn { "turn-relay" } else { "p2p-udp" };
         let key = derive_room_p2p_key(&format!("mesh:{room_code_owned}"), &token_hex);
         mesh.peer_rtts.lock().unwrap().insert(peer_id.clone(), rtt_ms);
         mesh.request_cam_idr();
@@ -1065,7 +1162,7 @@ fn spawn_room_mesh_peer(
             kind: "room_mesh_ready".to_string(),
             target_id: peer_id.clone(),
             session_token_hex: token_hex,
-            transport: "p2p-udp".to_string(),
+            transport: tr_name.to_string(),
             rtt_ms,
         };
         if let Ok(txt) = serde_json::to_string(&ready) {
@@ -1074,7 +1171,7 @@ fn spawn_room_mesh_peer(
         let _ = from_room_tx.send(RemoteWsMsg::Text(
             serde_json::json!({
                 "type": "room_media_transport",
-                "transport": "p2p-udp",
+                "transport": tr_name,
                 "rtt_ms": rtt_ms,
                 "peer_id": peer_id,
             })
@@ -1622,6 +1719,8 @@ pub async fn join_room_session(
         let mut last_presenter: Option<String> = None;
         let presenter_peers: PresenterPeersMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_mesh_offers: PendingMeshOffers = Arc::new(Mutex::new(HashMap::new()));
+        let pending_mesh_turns: PendingMeshTurns = Arc::new(Mutex::new(HashMap::new()));
+        let early_mesh_turns: EarlyMeshTurns = Arc::new(Mutex::new(HashMap::new()));
         let mesh_peers: MeshPeersMap = Arc::new(Mutex::new(HashMap::new()));
         let mut pending_early_hellos: Vec<(tokio::time::Instant, RoomP2pHello)> = Vec::new();
 
@@ -1658,6 +1757,8 @@ pub async fn join_room_session(
                                     ws_text_tx.clone(),
                                     from_room_tx.clone(),
                                     &pending_mesh_offers,
+                                    &pending_mesh_turns,
+                                    &early_mesh_turns,
                                     &mesh_peers,
                                     Arc::clone(&cancel),
                                 );
@@ -1748,6 +1849,8 @@ pub async fn join_room_session(
                                                 ws_text_tx.clone(),
                                                 from_room_tx.clone(),
                                                 &pending_mesh_offers,
+                                                &pending_mesh_turns,
+                                                &early_mesh_turns,
                                                 &mesh_peers,
                                                 Arc::clone(&cancel),
                                             );
@@ -1765,6 +1868,28 @@ pub async fn join_room_session(
                                                 let _ = tx.send(offer);
                                             } else {
                                                 guard.insert(peer_id, (expected_tok, tx));
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            if msg_type == "room_mesh_turn" {
+                                if let Ok(tmsg) = serde_json::from_value::<RoomP2pTurn>(v) {
+                                    if let Some(peer_id) = tmsg.from_id.clone() {
+                                        if let Ok(addr) = tmsg.relayed_addr.parse::<SocketAddr>() {
+                                            let mut guard = pending_mesh_turns.lock().unwrap();
+                                            if let Some((expected_tok, tx)) = guard.remove(&peer_id) {
+                                                if expected_tok == tmsg.session_token_hex {
+                                                    let _ = tx.send(addr);
+                                                } else {
+                                                    guard.insert(peer_id, (expected_tok, tx));
+                                                }
+                                            } else {
+                                                early_mesh_turns
+                                                    .lock()
+                                                    .unwrap()
+                                                    .insert(peer_id, (tmsg.session_token_hex, addr));
                                             }
                                         }
                                     }
@@ -1921,6 +2046,8 @@ pub async fn join_room_session(
                                                         ws_text_tx.clone(),
                                                         from_room_tx.clone(),
                                                         &pending_mesh_offers,
+                                                        &pending_mesh_turns,
+                                                        &early_mesh_turns,
                                                         &mesh_peers,
                                                         Arc::clone(&cancel),
                                                     );

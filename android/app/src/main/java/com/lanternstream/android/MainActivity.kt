@@ -423,11 +423,20 @@ class MainActivity : ComponentActivity() {
         when (v.optString("type")) {
             "wan_connected" -> {
                 val rtt = v.optInt("rtt_ms", 0)
-                Log.i("LanternMobile", "wan_connected rtt=${rtt}ms")
-                transportState.value = "P2P UDP trực tiếp · ${rtt} ms"
+                val tr = v.optString("transport", "p2p-udp")
+                Log.i("LanternMobile", "wan_connected transport=$tr rtt=${rtt}ms")
+                transportState.value = if (tr == "turn-relay") {
+                    "TURN Relay (Cloudflare) · ${rtt} ms"
+                } else {
+                    "P2P UDP trực tiếp · ${rtt} ms"
+                }
                 viewOnlyState.value = false
                 waitingRoomState.value = false
-                statusTextState.value = "Đã kết nối P2P UDP ($rtt ms)"
+                statusTextState.value = if (tr == "turn-relay") {
+                    "Đã kết nối TURN Relay ($rtt ms)"
+                } else {
+                    "Đã kết nối P2P UDP ($rtt ms)"
+                }
             }
             "room_created" -> {
                 roomCodeState.value = v.optString("room_code")
@@ -521,6 +530,12 @@ class MainActivity : ComponentActivity() {
                 when (tr) {
                     "p2p-udp" -> {
                         transportState.value = "Phòng họp P2P UDP · ${rtt} ms"
+                    }
+                    "turn-relay" -> {
+                        transportState.value = "Phòng họp TURN Relay · ${rtt} ms"
+                    }
+                    "turn-connecting" -> {
+                        transportState.value = "NAT/4G chặn P2P — đang nối TURN Relay..."
                     }
                     "p2p-connecting" -> {
                         transportState.value = "Đang mở kênh P2P UDP phòng họp..."

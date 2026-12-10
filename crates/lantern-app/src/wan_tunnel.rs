@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use axum::http::StatusCode;
 use lantern_net::interfaces::{list_ranked_interfaces, InterfaceKind};
 use lantern_net::portmap::try_map_udp_port;
-use lantern_net::punch::{punch_dual_stack_candidates, PunchSockets};
+use lantern_net::punch::{punch_dual_stack_candidates, punch_udp_candidates, PunchSockets};
 use lantern_net::stun::{probe_stun_on_socket, DEFAULT_STUN_SERVERS};
+use lantern_net::turn::{spawn_turn_udp_bridge, TurnAllocation, TurnCredentials};
 use openssl::derive::Deriver;
 use openssl::pkey::{Id, PKey, Private};
 use openssl::sha::sha256;
@@ -16,7 +17,7 @@ use openssl::symm::{decrypt_aead, encrypt_aead, Cipher};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::consent::ExternalConsent;
 use crate::ws;
@@ -111,6 +112,53 @@ pub(crate) struct ZkIceOfferMsg {
     #[serde(rename = "type")]
     pub kind: String,
     pub enc_ice_hex: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ZkTurnOfferMsg {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub enc_addr_hex: String,
+}
+
+pub(crate) async fn fetch_turn_credentials(coord_url: &str) -> Option<TurnCredentials> {
+    let creds = tokio::time::timeout(
+        Duration::from_secs(4),
+        crate::http_post_json::<serde_json::Value, TurnCredentials>(
+            coord_url,
+            "/v1/turn/credentials",
+            &serde_json::json!({}),
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if creds.available && !creds.udp_urls.is_empty() && !creds.username.is_empty() {
+        Some(creds)
+    } else {
+        None
+    }
+}
+
+pub(crate) async fn bind_and_verify_turn_relay(
+    mut alloc: TurnAllocation,
+    peer_relayed: SocketAddr,
+    punch_token: &[u8; 16],
+    cancel: Arc<AtomicBool>,
+) -> Option<(Arc<UdpSocket>, SocketAddr, u32)> {
+    if alloc
+        .bind_peer_channel(peer_relayed, 0x4000, Duration::from_secs(3))
+        .await
+        .is_err()
+    {
+        return None;
+    }
+    let bridge = spawn_turn_udp_bridge(alloc, peer_relayed, 0x4000, cancel).await.ok()?;
+    let cands = [bridge.bridge_addr];
+    let res = punch_udp_candidates(&bridge.app_sock, &cands, punch_token, Duration::from_secs(4))
+        .await
+        .ok()?;
+    Some((bridge.app_sock, bridge.bridge_addr, res.rtt_ms))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -929,6 +977,7 @@ async fn handle_host_zk_verified(
     zk: ZkMaterial,
     client_cands: Vec<SocketAddr>,
     ws_tx: mpsc::Sender<WsOut>,
+    peer_turn_rx: oneshot::Receiver<SocketAddr>,
     session_cancel: Arc<AtomicBool>,
     p2p_established: Arc<AtomicBool>,
 ) {
@@ -960,7 +1009,7 @@ async fn handle_host_zk_verified(
             sockets,
             &client_cands,
             &zk.punch_token,
-            Duration::from_millis(5500),
+            Duration::from_millis(3500),
             !local_only,
         )
         .await
@@ -984,14 +1033,75 @@ async fn handle_host_zk_verified(
             let _ = ws_tx.send(WsOut::Text(txt)).await;
         }
         spawn_host_p2p_udp_pump(state, punch.socket, punch.peer_addr, zk.session_key, session_cancel);
-    } else {
-        let fail = serde_json::json!({
-            "type": "wan_p2p_failed",
-            "error": "Không đục lỗ P2P UDP trực tiếp được (NAT chặn). Video/Audio không đi qua Coordinator."
-        })
-        .to_string();
-        let _ = ws_tx.send(WsOut::Text(fail)).await;
+        return;
     }
+
+    // Direct P2P UDP blocked by Symmetric/Multi-IP NAT — fallback automatically to TURN Relay if configured.
+    if !local_only && consent.public_stun && !session_cancel.load(Ordering::Acquire) {
+        if let Some(creds) = fetch_turn_credentials(&coord_url).await {
+            if let Ok(alloc) = TurnAllocation::allocate(
+                &creds.udp_urls,
+                &creds.username,
+                &creds.credential,
+                Duration::from_secs(3),
+            )
+            .await
+            {
+                if let Some(enc_addr_hex) = encrypt_ice_candidates(
+                    &zk.session_key,
+                    DIR_HOST_TO_CLIENT,
+                    &[alloc.relayed_addr],
+                ) {
+                    let msg = ZkTurnOfferMsg {
+                        kind: "zk_turn_offer".to_string(),
+                        enc_addr_hex,
+                    };
+                    if let Ok(txt) = serde_json::to_string(&msg) {
+                        let _ = ws_tx.send(WsOut::Text(txt)).await;
+                    }
+                    if let Ok(Ok(peer_relayed)) =
+                        tokio::time::timeout(Duration::from_secs(6), peer_turn_rx).await
+                    {
+                        if let Some((sock, bridge_addr, rtt_ms)) = bind_and_verify_turn_relay(
+                            alloc,
+                            peer_relayed,
+                            &zk.punch_token,
+                            Arc::clone(&session_cancel),
+                        )
+                        .await
+                        {
+                            if !session_cancel.load(Ordering::Acquire) {
+                                p2p_established.store(true, Ordering::Release);
+                                let ready = WanReadyMsg {
+                                    kind: "wan_ready".to_string(),
+                                    transport: "turn-relay".to_string(),
+                                    rtt_ms,
+                                };
+                                if let Ok(txt) = serde_json::to_string(&ready) {
+                                    let _ = ws_tx.send(WsOut::Text(txt)).await;
+                                }
+                                spawn_host_p2p_udp_pump(
+                                    state,
+                                    sock,
+                                    bridge_addr,
+                                    zk.session_key,
+                                    session_cancel,
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let fail = serde_json::json!({
+        "type": "wan_p2p_failed",
+        "error": "Không đục lỗ P2P UDP trực tiếp được (NAT chặn). Video/Audio không đi qua Coordinator."
+    })
+    .to_string();
+    let _ = ws_tx.send(WsOut::Text(fail)).await;
 }
 
 async fn handle_host_wan_hello(
@@ -1088,6 +1198,7 @@ pub fn spawn_host_wan_agent(
         let mut active_session: Option<Arc<AtomicBool>> = None;
         let p2p_established = Arc::new(AtomicBool::new(false));
         let mut pending_zk: Option<PendingZkAuth> = None;
+        let mut pending_turn_peer: Option<([u8; 16], oneshot::Sender<SocketAddr>)> = None;
         while !cancel_bg.load(Ordering::Acquire) {
             if state.host.lock().unwrap().is_none() {
                 break;
@@ -1173,6 +1284,7 @@ pub fn spawn_host_wan_agent(
                                         continue;
                                     } else if kind == "zk_auth_abort" {
                                         pending_zk = None;
+                                        pending_turn_peer = None;
                                         let _ = ws_tx.send(WsOut::Text(r#"{"type":"zk_auth_failed","reason":"Proof aborted"}"#.to_string())).await;
                                         continue;
                                     } else if kind == "zk_verify_ice" {
@@ -1202,17 +1314,35 @@ pub fn spawn_host_wan_agent(
                                             p2p_established.store(false, Ordering::Release);
                                             let sc = Arc::new(AtomicBool::new(false));
                                             active_session = Some(Arc::clone(&sc));
+                                            let (turn_tx, turn_rx) = oneshot::channel::<SocketAddr>();
+                                            pending_turn_peer = Some((pending.zk.session_key, turn_tx));
                                             tokio::spawn(handle_host_zk_verified(
                                                 state.clone(),
                                                 coord_url.clone(),
                                                 pending.zk,
                                                 client_cands,
                                                 ws_tx.clone(),
+                                                turn_rx,
                                                 sc,
                                                 Arc::clone(&p2p_established),
                                             ));
                                         } else {
                                             let _ = ws_tx.send(WsOut::Text(r#"{"type":"zk_auth_failed","reason":"Invalid PIN or invite proof"}"#.to_string())).await;
+                                        }
+                                        continue;
+                                    } else if kind == "zk_turn_offer" {
+                                        if let Ok(tmsg) = serde_json::from_value::<ZkTurnOfferMsg>(val) {
+                                            if let Some((sess_key, tx)) = pending_turn_peer.take() {
+                                                if let Some(addrs) = decrypt_ice_candidates(
+                                                    &sess_key,
+                                                    DIR_CLIENT_TO_HOST,
+                                                    &tmsg.enc_addr_hex,
+                                                ) {
+                                                    if let Some(&addr) = addrs.first() {
+                                                        let _ = tx.send(addr);
+                                                    }
+                                                }
+                                            }
                                         }
                                         continue;
                                     } else if kind == "wan_hello" {
@@ -1238,6 +1368,7 @@ pub fn spawn_host_wan_agent(
                                         continue;
                                     } else if kind == "client_disconnected" {
                                         pending_zk = None;
+                                        pending_turn_peer = None;
                                         if !p2p_established.load(Ordering::Acquire) {
                                             if let Some(prev) = active_session.take() {
                                                 prev.store(true, Ordering::Release);
@@ -1501,7 +1632,7 @@ pub async fn connect_wan_hybrid(
             sockets,
             &host_cands,
             &zk.punch_token,
-            Duration::from_millis(5500),
+            Duration::from_millis(3500),
             !local_only,
         )
         .await
@@ -1510,19 +1641,87 @@ pub async fn connect_wan_hybrid(
         None
     };
 
-    let Some(punch) = punch_res else {
-        let _ = writer
-            .send_text(
-                r#"{"type":"wan_p2p_failed","error":"Không đục lỗ P2P UDP trực tiếp được (NAT chặn). Video/Audio không đi qua Coordinator."}"#,
-            )
-            .await;
-        let _ = writer.close().await;
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            "Không thể thiết lập kết nối P2P UDP trực tiếp (NAT/Tường lửa chặn). Đường truyền Video/Audio không đi qua Coordinator — hãy bật STUN công cộng / UPnP trong Cài đặt hoặc dùng cùng mạng LAN / Tailscale.".to_string(),
-        ));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut active_transport = "p2p-udp".to_string();
+    let (sock, mut peer_addr, rtt_ms) = if let Some(punch) = punch_res {
+        (punch.socket, punch.peer_addr, punch.rtt_ms)
+    } else {
+        let mut turn_connected: Option<(Arc<UdpSocket>, SocketAddr, u32)> = None;
+        if !local_only && consent.public_stun {
+            if let Some(creds) = fetch_turn_credentials(coord_url).await {
+                if let Ok(alloc) = TurnAllocation::allocate(
+                    &creds.udp_urls,
+                    &creds.username,
+                    &creds.credential,
+                    Duration::from_secs(3),
+                )
+                .await
+                {
+                    if let Some(enc_addr_hex) = encrypt_ice_candidates(
+                        &zk.session_key,
+                        DIR_CLIENT_TO_HOST,
+                        &[alloc.relayed_addr],
+                    ) {
+                        let offer = ZkTurnOfferMsg {
+                            kind: "zk_turn_offer".to_string(),
+                            enc_addr_hex,
+                        };
+                        let _ = writer.send_text(&serde_json::to_string(&offer).unwrap()).await;
+                        let mut host_relayed: Option<SocketAddr> = None;
+                        let td = Instant::now() + Duration::from_secs(6);
+                        while Instant::now() < td {
+                            let rem = td.saturating_duration_since(Instant::now());
+                            match tokio::time::timeout(rem, ws_in_rx.recv()).await {
+                                Ok(Some(WsMsg::Ping(p))) => {
+                                    let _ = writer.send_pong(&p).await;
+                                }
+                                Ok(Some(WsMsg::Text(txt))) => {
+                                    if let Ok(tmsg) = serde_json::from_str::<ZkTurnOfferMsg>(&txt) {
+                                        if tmsg.kind == "zk_turn_offer" {
+                                            if let Some(addrs) = decrypt_ice_candidates(
+                                                &zk.session_key,
+                                                DIR_HOST_TO_CLIENT,
+                                                &tmsg.enc_addr_hex,
+                                            ) {
+                                                host_relayed = addrs.into_iter().next();
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(Some(_)) => {}
+                                _ => break,
+                            }
+                        }
+                        if let Some(pr) = host_relayed {
+                            turn_connected = bind_and_verify_turn_relay(
+                                alloc,
+                                pr,
+                                &zk.punch_token,
+                                Arc::clone(&cancel),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(tc) = turn_connected {
+            active_transport = "turn-relay".to_string();
+            tc
+        } else {
+            let _ = writer
+                .send_text(
+                    r#"{"type":"wan_p2p_failed","error":"Không đục lỗ P2P UDP trực tiếp được (NAT chặn). Video/Audio không đi qua Coordinator."}"#,
+                )
+                .await;
+            let _ = writer.close().await;
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                "Không thể thiết lập P2P UDP trực tiếp hoặc TURN Relay (NAT/Tường lửa chặn). Hãy cấu hình Cloudflare TURN trên Coordinator hoặc dùng cùng mạng LAN / Tailscale.".to_string(),
+            ));
+        }
     };
-    let sock = punch.socket;
     let key = zk.session_key;
 
     let mut sid_raw = [0u8; 8];
@@ -1531,12 +1730,11 @@ pub async fn connect_wan_hybrid(
 
     let (from_remote_tx, _) = broadcast::channel::<RemoteWsMsg>(512);
     let (to_remote_tx, mut to_remote_rx) = mpsc::channel::<String>(64);
-    let cancel = Arc::new(AtomicBool::new(false));
 
     let ready = WanReadyMsg {
         kind: "wan_ready".to_string(),
-        transport: "p2p-udp".to_string(),
-        rtt_ms: punch.rtt_ms,
+        transport: active_transport.clone(),
+        rtt_ms,
     };
     if let Ok(txt) = serde_json::to_string(&ready) {
         let _ = writer.send_text(&txt).await;
@@ -1565,7 +1763,6 @@ pub async fn connect_wan_hybrid(
 
     let from_tx = from_remote_tx.clone();
     let cancel_bg = Arc::clone(&cancel);
-    let mut peer_addr = punch.peer_addr;
     tokio::spawn(async move {
         let mut reasm = UdpFrameReassembler::new();
         let mut abr = lantern_net::abr::AbrController::new(6_000);
@@ -1771,7 +1968,7 @@ pub async fn connect_wan_hybrid(
         }
     });
 
-    let (transport, rtt_ms) = ("p2p-udp".to_string(), punch.rtt_ms);
+    let transport = active_transport;
 
     state.remote_sessions.lock().unwrap().insert(
         session_id.clone(),
