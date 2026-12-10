@@ -34,7 +34,7 @@ class AndroidScreenCapturer {
 
     fun isRunning(): Boolean = running.get()
 
-    fun start(context: Context, mp: MediaProjection): Boolean {
+    fun start(context: Context, mp: MediaProjection, bitrateKbps: Int = 3_000): Boolean {
         stop()
         return try {
             val dm = context.resources.displayMetrics
@@ -48,7 +48,7 @@ class AndroidScreenCapturer {
 
             val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, 3_000_000)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrateKbps.coerceIn(500, 15_000) * 1_000)
                 setInteger(MediaFormat.KEY_FRAME_RATE, 30)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             }

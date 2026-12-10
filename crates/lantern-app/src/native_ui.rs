@@ -326,6 +326,14 @@ struct LanternDesktopApp {
     update_url_input: String,
     policy_status: String,
     update_status: String,
+    turn_cf_key_id: String,
+    turn_cf_api_token: String,
+    turn_custom_urls: String,
+    turn_custom_user: String,
+    turn_custom_cred: String,
+    turn_max_bitrate_kbps: u32,
+    turn_smart_probe: bool,
+    turn_status: String,
 
     // Modals
     show_account_modal: bool,
@@ -411,6 +419,7 @@ impl LanternDesktopApp {
         install_vietnamese_fonts(&cc.egui_ctx);
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let (evt_tx, evt_rx) = mpsc::channel();
+        let initial_turn = state.turn_config.lock().unwrap().clone();
         let app = Self {
             state,
             rt,
@@ -473,6 +482,14 @@ impl LanternDesktopApp {
             update_url_input: updater::DEFAULT_UPDATE_MANIFEST_URL.to_string(),
             policy_status: String::new(),
             update_status: String::new(),
+            turn_cf_key_id: initial_turn.cf_key_id,
+            turn_cf_api_token: initial_turn.cf_api_token,
+            turn_custom_urls: initial_turn.custom_urls,
+            turn_custom_user: initial_turn.custom_username,
+            turn_custom_cred: initial_turn.custom_credential,
+            turn_max_bitrate_kbps: initial_turn.turn_max_bitrate_kbps,
+            turn_smart_probe: initial_turn.smart_probe_enabled,
+            turn_status: String::new(),
             show_account_modal: false,
             auth_username: String::new(),
             auth_display: String::new(),
@@ -2683,6 +2700,88 @@ impl LanternDesktopApp {
                     }
                 }
             }
+        });
+
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.heading("🌐 TURN Relay (BYO-TURN — Tự mang key miễn phí & Bóp Bitrate)");
+            ui.checkbox(
+                &mut self.turn_smart_probe,
+                "⚡ Smart Probe: Tự đo & chuyển sang TURN khi P2P chậm (RTT ≥ 60 ms, VD: VN ↔ Pháp)",
+            );
+            ui.small("Mặc định TẮT để tiết kiệm quota — chỉ fallback TURN khi 4G/NAT chặn P2P hoàn toàn.");
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Giới hạn Bitrate khi chạy qua TURN:");
+                let sel_txt = match self.turn_max_bitrate_kbps {
+                    1000 => "1.0 Mbps · Siêu tiết kiệm",
+                    1500 => "1.5 Mbps · Tiết kiệm",
+                    4000 => "4.0 Mbps · Nét hơn",
+                    6000 => "6.0 Mbps · Cao",
+                    _ => "2.5 Mbps · Khuyên dùng (~900 giờ / 1000 GB)",
+                };
+                egui::ComboBox::from_id_salt("turn_bitrate_cap_cb")
+                    .selected_text(sel_txt)
+                    .show_ui(ui, |ui| {
+                        for (kbps, lbl) in [
+                            (1000, "1.0 Mbps · Siêu tiết kiệm"),
+                            (1500, "1.5 Mbps · Tiết kiệm"),
+                            (2500, "2.5 Mbps · Khuyên dùng (~900 giờ / 1000 GB)"),
+                            (4000, "4.0 Mbps · Nét hơn"),
+                            (6000, "6.0 Mbps · Cao"),
+                        ] {
+                            ui.selectable_value(&mut self.turn_max_bitrate_kbps, kbps, lbl);
+                        }
+                    });
+            });
+            ui.add_space(4.0);
+            ui.strong("Key Cloudflare Calls TURN riêng (BYO — Free 1.000 GB/tháng):");
+            ui.small("Tạo miễn phí tại Cloudflare Dashboard → Calls → TURN. Key lưu cục bộ trên máy, không gửi lên Coordinator.");
+            ui.horizontal(|ui| {
+                ui.label("TURN Key ID:");
+                ui.text_edit_singleline(&mut self.turn_cf_key_id);
+            });
+            ui.horizontal(|ui| {
+                ui.label("API Token:   ");
+                ui.add(egui::TextEdit::singleline(&mut self.turn_cf_api_token).password(true));
+            });
+            egui::CollapsingHeader::new("Hoặc dùng TURN Server khác (Metered.ca / coturn tự dựng)").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("UDP URLs (cách nhau dấu phẩy):");
+                    ui.text_edit_singleline(&mut self.turn_custom_urls);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Username:");
+                    ui.text_edit_singleline(&mut self.turn_custom_user);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Credential:");
+                    ui.add(egui::TextEdit::singleline(&mut self.turn_custom_cred).password(true));
+                });
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("💾 Lưu cấu hình TURN").clicked() {
+                    let cfg = lantern_net::turn::TurnConfig {
+                        cf_key_id: self.turn_cf_key_id.trim().to_string(),
+                        cf_api_token: self.turn_cf_api_token.trim().to_string(),
+                        custom_urls: self.turn_custom_urls.trim().to_string(),
+                        custom_username: self.turn_custom_user.trim().to_string(),
+                        custom_credential: self.turn_custom_cred.trim().to_string(),
+                        turn_max_bitrate_kbps: self.turn_max_bitrate_kbps,
+                        smart_probe_enabled: self.turn_smart_probe,
+                    };
+                    crate::save_turn_config(&cfg);
+                    *self.state.turn_config.lock().unwrap() = cfg.clone();
+                    if let Ok(v) = serde_json::to_value(&cfg) {
+                        self.call_api("POST", "/api/turn-config".into(), Some(v), |_, _| {});
+                    }
+                    self.turn_status = "Đã lưu cấu hình TURN cục bộ.".into();
+                }
+                if !self.turn_status.is_empty() {
+                    ui.label(&self.turn_status);
+                }
+            });
         });
 
         ui.add_space(6.0);

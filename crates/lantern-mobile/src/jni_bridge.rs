@@ -5,6 +5,8 @@ use jni::sys::jint;
 use jni::{JNIEnv, JavaVM};
 use once_cell::sync::OnceCell;
 
+use lantern_net::turn::TurnConfig;
+
 use crate::session::{CreateRoomParams, JoinParams, MobileEngine, SessionCallback};
 
 static ENGINE: OnceCell<MobileEngine> = OnceCell::new();
@@ -186,4 +188,29 @@ pub extern "system" fn Java_com_lanternstream_android_LanternNative_disconnect(
     _cls: JClass,
 ) {
     engine().disconnect();
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_lanternstream_android_LanternNative_setTurnConfig(
+    mut env: JNIEnv,
+    _cls: JClass,
+    cf_key_id: JString,
+    cf_api_token: JString,
+    custom_urls: JString,
+    custom_user: JString,
+    custom_cred: JString,
+    turn_max_bitrate_kbps: jint,
+    smart_probe_enabled: jni::sys::jboolean,
+) {
+    let cfg = TurnConfig {
+        cf_key_id: get_str(&mut env, cf_key_id),
+        cf_api_token: get_str(&mut env, cf_api_token),
+        custom_urls: get_str(&mut env, custom_urls),
+        custom_username: get_str(&mut env, custom_user),
+        custom_credential: get_str(&mut env, custom_cred),
+        turn_max_bitrate_kbps: (turn_max_bitrate_kbps.max(500) as u32).clamp(500, 15_000),
+        smart_probe_enabled: smart_probe_enabled != 0,
+    };
+    engine().set_turn_config(cfg);
 }

@@ -10,8 +10,8 @@ use lantern_net::portmap::try_map_udp_port;
 use lantern_net::punch::{punch_dual_stack_candidates, punch_udp_candidates, PunchSockets};
 use lantern_net::stun::{probe_stun_on_socket, DEFAULT_STUN_SERVERS};
 use lantern_net::turn::{
-    probe_udp_path, should_prefer_turn, spawn_turn_udp_bridge, TurnAllocation, TurnCredentials,
-    SMART_PROBE_RTT_THRESHOLD_MS,
+    probe_udp_path, should_prefer_turn, spawn_turn_udp_bridge, TurnAllocation, TurnConfig,
+    TurnCredentials, SMART_PROBE_RTT_THRESHOLD_MS,
 };
 use openssl::derive::Deriver;
 use openssl::pkey::{Id, PKey, Private};
@@ -124,7 +124,62 @@ pub(crate) struct ZkTurnOfferMsg {
     pub enc_addr_hex: String,
 }
 
-pub(crate) async fn fetch_turn_credentials(coord_url: &str) -> Option<TurnCredentials> {
+pub(crate) fn clamp_ctrl_json_bitrate(txt: &str, cap_kbps: u32) -> String {
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(txt) else {
+        return txt.to_string();
+    };
+    let mut changed = false;
+    match v.get("t").and_then(|x| x.as_str()) {
+        Some("start") => {
+            if let Some(br) = v.get("bitrate").and_then(|x| x.as_u64()) {
+                if br > cap_kbps as u64 {
+                    v["bitrate"] = serde_json::json!(cap_kbps);
+                    changed = true;
+                }
+            }
+        }
+        Some("abr") => {
+            if let Some(kbps) = v.get("kbps").and_then(|x| x.as_u64()) {
+                if kbps > cap_kbps as u64 {
+                    v["kbps"] = serde_json::json!(cap_kbps);
+                    changed = true;
+                }
+            }
+        }
+        _ => {}
+    }
+    if changed {
+        v.to_string()
+    } else {
+        txt.to_string()
+    }
+}
+
+pub(crate) async fn fetch_turn_credentials(
+    coord_url: &str,
+    cfg: &TurnConfig,
+) -> Option<TurnCredentials> {
+    if let Some(cf_url) = cfg.cf_generate_url() {
+        let auth = format!("Bearer {}", cfg.cf_api_token.trim());
+        if let Ok((st, raw)) = crate::updater::http_fetch_with_headers(
+            "POST",
+            &cf_url,
+            &[("Authorization", &auth)],
+            Some(br#"{"ttl":3600}"#),
+            Duration::from_secs(4),
+        )
+        .await
+        {
+            if (200..300).contains(&st) {
+                if let Some(parsed) = TurnConfig::parse_cf_ice_servers_json(&raw) {
+                    return Some(parsed);
+                }
+            }
+        }
+    }
+    if let Some(custom) = cfg.custom_turn_credentials() {
+        return Some(custom);
+    }
     let creds = tokio::time::timeout(
         Duration::from_secs(4),
         crate::http_post_json::<serde_json::Value, TurnCredentials>(
@@ -706,8 +761,12 @@ fn spawn_host_p2p_udp_pump(
     peer_addr: SocketAddr,
     key: [u8; 16],
     session_cancel: Arc<AtomicBool>,
+    turn_bitrate_cap_kbps: Option<u32>,
 ) {
     if let Some(host) = state.host.lock().unwrap().as_ref() {
+        if let Some(cap) = turn_bitrate_cap_kbps {
+            host.set_web_bitrate(cap);
+        }
         if host.telemetry().session_active {
             host.request_idr();
         }
@@ -794,7 +853,11 @@ fn spawn_host_p2p_udp_pump(
                                                     _ => {}
                                                 }
                                             }
-                                            ws::handle_browser_cmd(&st_rx, &item, &reply_tx, view_only);
+                                            let cmd_item = match turn_bitrate_cap_kbps {
+                                                Some(cap) => clamp_ctrl_json_bitrate(&item, cap),
+                                                None => item,
+                                            };
+                                            ws::handle_browser_cmd(&st_rx, &cmd_item, &reply_tx, view_only);
                                         }
                                         if bye {
                                             cancel_rx.store(true, Ordering::Release);
@@ -843,7 +906,11 @@ fn spawn_host_p2p_udp_pump(
                     if !flushed.is_empty() {
                         let view_only = st_rx.policy.lock().unwrap().strict_mode;
                         for item in flushed {
-                            ws::handle_browser_cmd(&st_rx, &item, &reply_tx, view_only);
+                            let cmd_item = match turn_bitrate_cap_kbps {
+                                Some(cap) => clamp_ctrl_json_bitrate(&item, cap),
+                                None => item,
+                            };
+                            ws::handle_browser_cmd(&st_rx, &cmd_item, &reply_tx, view_only);
                         }
                     }
                 }
@@ -1042,6 +1109,7 @@ async fn handle_host_zk_verified(
         return;
     }
 
+    let turn_cfg = state.turn_config.lock().unwrap().clone();
     if let Some(punch) = punch_res {
         let mut final_sock = punch.socket;
         let mut final_addr = punch.peer_addr;
@@ -1055,7 +1123,7 @@ async fn handle_host_zk_verified(
                 tokio::time::timeout(Duration::from_millis(450), peer_sig_rx.recv()).await
             {
                 let mut turn_bridge_opt: Option<(Arc<UdpSocket>, SocketAddr, Arc<AtomicBool>)> = None;
-                if let Some(creds) = fetch_turn_credentials(&coord_url).await {
+                if let Some(creds) = fetch_turn_credentials(&coord_url, &turn_cfg).await {
                     if let Ok(alloc) = TurnAllocation::allocate(
                         &creds.udp_urls,
                         &creds.username,
@@ -1156,6 +1224,11 @@ async fn handle_host_zk_verified(
             link_turn_cancel_to_session(tc, Arc::clone(&session_cancel));
         }
 
+        let turn_cap = if final_transport == "turn-relay" {
+            Some(turn_cfg.effective_turn_bitrate_cap())
+        } else {
+            None
+        };
         p2p_established.store(true, Ordering::Release);
         let ready = WanReadyMsg {
             kind: "wan_ready".to_string(),
@@ -1165,13 +1238,20 @@ async fn handle_host_zk_verified(
         if let Ok(txt) = serde_json::to_string(&ready) {
             let _ = ws_tx.send(WsOut::Text(txt)).await;
         }
-        spawn_host_p2p_udp_pump(state, final_sock, final_addr, zk.session_key, session_cancel);
+        spawn_host_p2p_udp_pump(
+            state,
+            final_sock,
+            final_addr,
+            zk.session_key,
+            session_cancel,
+            turn_cap,
+        );
         return;
     }
 
     // Direct P2P UDP blocked by Symmetric/Multi-IP NAT — fallback automatically to TURN Relay if configured.
     if !local_only && consent.public_stun && !session_cancel.load(Ordering::Acquire) {
-        if let Some(creds) = fetch_turn_credentials(&coord_url).await {
+        if let Some(creds) = fetch_turn_credentials(&coord_url, &turn_cfg).await {
             if let Ok(alloc) = TurnAllocation::allocate(
                 &creds.udp_urls,
                 &creds.username,
@@ -1230,6 +1310,7 @@ async fn handle_host_zk_verified(
                                     bridge_addr,
                                     zk.session_key,
                                     session_cancel,
+                                    Some(turn_cfg.effective_turn_bitrate_cap()),
                                 );
                                 return;
                             }
@@ -1315,7 +1396,7 @@ async fn handle_host_wan_hello(
         if let Ok(txt) = serde_json::to_string(&ready) {
             let _ = ws_tx.send(WsOut::Text(txt)).await;
         }
-        spawn_host_p2p_udp_pump(state, punch.socket, punch.peer_addr, key, session_cancel);
+        spawn_host_p2p_udp_pump(state, punch.socket, punch.peer_addr, key, session_cancel, None);
     } else {
         let fail = serde_json::json!({
             "type": "wan_p2p_failed",
@@ -1797,6 +1878,7 @@ pub async fn connect_wan_hybrid(
         None
     };
 
+    let turn_cfg = state.turn_config.lock().unwrap().clone();
     let cancel = Arc::new(AtomicBool::new(false));
     let mut active_transport = "p2p-udp".to_string();
     let mut active_turn_cancel: Option<Arc<AtomicBool>> = None;
@@ -1805,10 +1887,14 @@ pub async fn connect_wan_hybrid(
         let mut chosen_addr = punch.peer_addr;
         let mut chosen_rtt = punch.rtt_ms;
 
-        if punch.rtt_ms >= SMART_PROBE_RTT_THRESHOLD_MS && !local_only && consent.public_stun {
+        if turn_cfg.smart_probe_enabled
+            && punch.rtt_ms >= SMART_PROBE_RTT_THRESHOLD_MS
+            && !local_only
+            && consent.public_stun
+        {
             let _ = writer.send_text(r#"{"type":"zk_probe_start"}"#).await;
             let mut turn_opt: Option<(Arc<UdpSocket>, SocketAddr, Arc<AtomicBool>)> = None;
-            if let Some(creds) = fetch_turn_credentials(coord_url).await {
+            if let Some(creds) = fetch_turn_credentials(coord_url, &turn_cfg).await {
                 if let Ok(alloc) = TurnAllocation::allocate(
                     &creds.udp_urls,
                     &creds.username,
@@ -1909,7 +1995,7 @@ pub async fn connect_wan_hybrid(
     } else {
         let mut turn_connected: Option<(Arc<UdpSocket>, SocketAddr, u32)> = None;
         if !local_only && consent.public_stun {
-            if let Some(creds) = fetch_turn_credentials(coord_url).await {
+            if let Some(creds) = fetch_turn_credentials(coord_url, &turn_cfg).await {
                 if let Ok(alloc) = TurnAllocation::allocate(
                     &creds.udp_urls,
                     &creds.username,
@@ -2022,11 +2108,17 @@ pub async fn connect_wan_hybrid(
     let _ = writer.close().await;
     drop(ws_in_rx);
 
+    let turn_bitrate_cap = if active_transport == "turn-relay" {
+        Some(turn_cfg.effective_turn_bitrate_cap())
+    } else {
+        None
+    };
+
     let from_tx = from_remote_tx.clone();
     let cancel_bg = Arc::clone(&cancel);
     tokio::spawn(async move {
         let mut reasm = UdpFrameReassembler::new();
-        let mut abr = lantern_net::abr::AbrController::new(6_000);
+        let mut abr = lantern_net::abr::AbrController::new(turn_bitrate_cap.unwrap_or(6_000));
         let mut ctrl_tx = lantern_net::ctrl_arq::CtrlArqSender::new();
         let mut ctrl_rx = lantern_net::ctrl_arq::CtrlArqReceiver::new();
         let ping_base = Instant::now();
@@ -2138,7 +2230,11 @@ pub async fn connect_wan_hybrid(
                     }
                 }
                 maybe_cmd = to_remote_rx.recv() => {
-                    let Some(txt) = maybe_cmd else { break; };
+                    let Some(raw_txt) = maybe_cmd else { break; };
+                    let txt = match turn_bitrate_cap {
+                        Some(cap) => clamp_ctrl_json_bitrate(&raw_txt, cap),
+                        None => raw_txt,
+                    };
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
                         if v.get("t").and_then(|x| x.as_str()) == Some("start") {
                             if let Some(br) = v.get("bitrate").and_then(|x| x.as_u64()) {

@@ -50,4 +50,14 @@ object LanternNative {
     ): Boolean
 
     external fun disconnect()
+
+    external fun setTurnConfig(
+        cfKeyId: String,
+        cfApiToken: String,
+        customUrls: String,
+        customUser: String,
+        customCred: String,
+        turnMaxBitrateKbps: Int,
+        smartProbeEnabled: Boolean,
+    )
 }
