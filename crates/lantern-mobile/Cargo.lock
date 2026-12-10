@@ -355,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "lantern-mobile"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "aes-gcm",
  "android_logger",
@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "lantern-net"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "if-addrs",
  "mdns-sd",

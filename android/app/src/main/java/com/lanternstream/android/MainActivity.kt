@@ -465,7 +465,12 @@ class MainActivity : ComponentActivity() {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column {
-                        Text("Lantern Stream", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color(0xFF58A6FF))
+                        Text(
+                            "Lantern Stream v${BuildConfig.VERSION_NAME}",
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFF58A6FF),
+                        )
                         Text("Android Native · P2P UDP Trực tiếp", fontSize = 12.sp, color = Color(0xFF8B949E))
                     }
                     Surface(
@@ -673,6 +678,21 @@ class MainActivity : ComponentActivity() {
                                     }
                                     Switch(checked = publicStun, onCheckedChange = { publicStun = it })
                                 }
+                            }
+                        }
+                        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22))) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("Thông tin ứng dụng", fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "Phiên bản: v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})",
+                                    fontSize = 14.sp,
+                                    color = Color(0xFF58A6FF),
+                                )
+                                Text(
+                                    "Giao thức: Zero-Knowledge X25519 · Mini-ARQ · Auto-ABR · RS FEC",
+                                    fontSize = 12.sp,
+                                    color = Color(0xFF8B949E),
+                                )
                             }
                         }
                     }
