@@ -216,6 +216,13 @@ impl HostQualityCap {
                 max_fps: 60,
                 max_bitrate_kbps: 20000,
             },
+            "1440p" => Self {
+                preset: "1440p".to_string(),
+                max_w: 2560,
+                max_h: 1440,
+                max_fps: 60,
+                max_bitrate_kbps: 30000,
+            },
             _ => Self {
                 preset: "auto".to_string(),
                 max_w: 1920,

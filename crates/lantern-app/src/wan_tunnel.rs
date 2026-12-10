@@ -198,7 +198,7 @@ impl UdpFrameReassembler {
         ]);
         let payload = &pt[LP_HEADER_LEN..];
 
-        if total_chunks == 0 || total_chunks > 1024 || chunk_idx >= total_chunks {
+        if total_chunks == 0 || total_chunks > 2048 || chunk_idx >= total_chunks {
             return None;
         }
         if frame_id > self.newest_id {

@@ -826,5 +826,21 @@ mod tests {
 
         let cap_480 = crate::HostQualityCap::from_preset("480p");
         assert_eq!(cap_480.clamp_start(Some(1920), Some(1080), Some(60), Some(10000)), (854, 480, 30, 2000));
+
+        let cap_1440 = crate::HostQualityCap::from_preset("1440p");
+        assert_eq!(
+            cap_1440.clamp_start(Some(2560), Some(1440), Some(60), Some(30000)),
+            (2560, 1440, 60, 30000)
+        );
+        assert_eq!(
+            cap_1440.clamp_start(Some(3840), Some(2160), Some(120), Some(50000)),
+            (2560, 1440, 60, 30000)
+        );
+
+        let cap_auto = crate::HostQualityCap::from_preset("auto");
+        assert_eq!(
+            cap_auto.clamp_start(Some(2560), Some(1440), Some(60), Some(30000)),
+            (1920, 1080, 60, 15000)
+        );
     }
 }
