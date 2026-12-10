@@ -5,10 +5,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use hyper_util::rt::TokioIo;
 use lantern_net::relay::{
     now_unix_ms, verify_relay_reg_packet, RELAY_CHAN_AUDIO, RELAY_CHAN_CONTROL, RELAY_CHAN_VIDEO,
     RELAY_MAGIC, RELAY_REG_AUTH_LEN, RELAY_REG_LEGACY_LEN, RELAY_WRAP_HDR,
@@ -17,7 +19,7 @@ use rand::{Rng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
-use tokio::sync::RwLock;
+use tokio::sync::{mpsc, RwLock};
 
 const TTL_MS: u64 = 15 * 60 * 1000;
 const MAX_FAILS_PER_CODE: u32 = 3;
@@ -54,8 +56,16 @@ pub struct RelayChannelGrant {
 pub type RelayGrantBook = Arc<RwLock<HashMap<[u8; 16], RelayChannelGrant>>>;
 
 #[derive(Default)]
+pub(crate) struct WanWsRoom {
+    host: Option<(u64, mpsc::UnboundedSender<String>)>,
+    client: Option<(u64, mpsc::UnboundedSender<String>)>,
+    next_conn_id: u64,
+}
+
+#[derive(Default)]
 pub(crate) struct CoordState {
     pub(crate) hosts: HashMap<String, HostTicket>,
+    pub(crate) wan_ws: HashMap<String, WanWsRoom>,
     pub(crate) failures: HashMap<(String, IpAddr), FailState>,
     pub(crate) auth_failures: HashMap<String, FailState>,
     pub(crate) accounts: HashMap<String, rooms_accounts::AccountRecord>,
@@ -189,6 +199,8 @@ fn build_coord_router_inner(relay_grants: Option<RelayGrantBook>) -> Router {
             let cutoff = now.saturating_sub(TTL_MS);
             let mut guard = cleanup_state.write().await;
             guard.hosts.retain(|_, v| v.updated_at_ms >= cutoff);
+            let alive_hosts: std::collections::HashSet<String> = guard.hosts.keys().cloned().collect();
+            guard.wan_ws.retain(|k, _| alive_hosts.contains(k));
             guard.failures.retain(|_, v| v.locked_until_ms > now);
             guard.punch_boxes.retain(|_, list| {
                 list.retain(|item| item.created_at_ms >= cutoff);
@@ -209,6 +221,7 @@ fn build_coord_router_inner(relay_grants: Option<RelayGrantBook>) -> Router {
         .route("/v1/resolve", post(resolve))
         .route("/v1/punch", post(post_punch))
         .route("/v1/punch/{code}", get(get_punch))
+        .route("/v1/ws/{code}", get(wan_ws_upgrade))
         .route("/v1/auth/register", post(rooms_accounts::auth_register))
         .route("/v1/auth/login", post(rooms_accounts::auth_login))
         .route("/v1/account/me", get(rooms_accounts::account_me))
@@ -258,6 +271,8 @@ async fn register(
     } else {
         if guard.hosts.len() >= 10_000 {
             guard.hosts.retain(|_, v| v.updated_at_ms >= cutoff);
+            let alive_hosts: std::collections::HashSet<String> = guard.hosts.keys().cloned().collect();
+            guard.wan_ws.retain(|k, _| alive_hosts.contains(k));
         }
         let mut sec = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut sec);
@@ -393,6 +408,156 @@ async fn get_punch(
     let mut guard = state.write().await;
     let _ticket = check_and_record_pin(&mut guard, &norm, peer.ip(), pin, now)?;
     Ok(Json(guard.punch_boxes.get(&norm).cloned().unwrap_or_default()))
+}
+
+#[derive(Deserialize)]
+pub struct WanWsQuery {
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub secret: Option<String>,
+    #[serde(default)]
+    pub pin: Option<String>,
+    #[serde(default)]
+    pub blind: Option<String>,
+}
+
+async fn wan_ws_upgrade(
+    State(state): State<Arc<RwLock<CoordState>>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(code): Path<String>,
+    Query(q): Query<WanWsQuery>,
+    req: Request,
+) -> impl IntoResponse {
+    let norm = normalize_code(&code);
+    let Some(key_hdr) = req
+        .headers()
+        .get("sec-websocket-key")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return (StatusCode::BAD_REQUEST, "Missing Sec-WebSocket-Key").into_response();
+    };
+    let Some(ws_resp) = rooms_accounts::build_ws_switching_response(key_hdr) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
+    let is_host = q.role.as_deref() == Some("host");
+    let (conn_id, rx) = {
+        let mut guard = state.write().await;
+        let now = now_ms();
+        let Some(ticket) = guard.hosts.get(&norm).cloned() else {
+            return (StatusCode::NOT_FOUND, "Device code not found").into_response();
+        };
+        if now.saturating_sub(ticket.updated_at_ms) > ticket.ttl_ms {
+            return (StatusCode::NOT_FOUND, "Device code expired").into_response();
+        }
+        if is_host {
+            if q.secret.as_deref() != Some(ticket.host_secret.as_str()) {
+                return (StatusCode::UNAUTHORIZED, "Invalid host secret").into_response();
+            }
+        } else if q.blind.as_deref() != Some("1") {
+            let pin = q.pin.as_deref().unwrap_or("");
+            if let Err((st, msg)) = check_and_record_pin(&mut guard, &norm, peer.ip(), pin, now) {
+                return (st, msg).into_response();
+            }
+        }
+        let room = guard.wan_ws.entry(norm.clone()).or_default();
+        room.next_conn_id = room.next_conn_id.wrapping_add(1).max(1);
+        let conn_id = room.next_conn_id;
+        let (tx, rx) = mpsc::unbounded_channel();
+        if is_host {
+            room.host = Some((conn_id, tx));
+        } else {
+            room.client = Some((conn_id, tx));
+        }
+        (conn_id, rx)
+    };
+
+    tokio::spawn(async move {
+        if let Ok(upgraded) = hyper::upgrade::on(req).await {
+            handle_wan_ws_conn(TokioIo::new(upgraded), state, norm, is_host, conn_id, rx).await;
+        }
+    });
+
+    ws_resp
+}
+
+async fn handle_wan_ws_conn<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
+    io: S,
+    state: Arc<RwLock<CoordState>>,
+    code: String,
+    is_host: bool,
+    conn_id: u64,
+    mut rx: mpsc::UnboundedReceiver<String>,
+) {
+    let (mut reader, mut writer) = tokio::io::split(io);
+    let (pong_tx, mut pong_rx) = mpsc::channel::<Vec<u8>>(8);
+
+    let send_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                Some(p) = pong_rx.recv() => {
+                    if rooms_accounts::write_ws_frame(&mut writer, 0x0A, &p).await.is_err() {
+                        break;
+                    }
+                }
+                msg = rx.recv() => match msg {
+                    Some(txt) => {
+                        if rooms_accounts::write_ws_frame(&mut writer, 0x01, txt.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        let _ = rooms_accounts::write_ws_frame(&mut writer, 0x08, &[]).await;
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    while let Ok(Some((opcode, payload))) = rooms_accounts::read_ws_frame(&mut reader).await {
+        match opcode {
+            0x08 => break,
+            0x09 => {
+                let _ = pong_tx.try_send(payload);
+            }
+            0x02 => {} // Zero binary media ever traverses coordinator
+            0x01 => {
+                let Ok(txt) = std::str::from_utf8(&payload) else { continue; };
+                let guard = state.read().await;
+                if let Some(room) = guard.wan_ws.get(&code) {
+                    let target = if is_host { &room.client } else { &room.host };
+                    if let Some((_, tx)) = target {
+                        let _ = tx.send(txt.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    send_task.abort();
+    let mut guard = state.write().await;
+    if let Some(room) = guard.wan_ws.get_mut(&code) {
+        if is_host {
+            if room.host.as_ref().map(|(id, _)| *id) == Some(conn_id) {
+                room.host = None;
+                if let Some((_, tx)) = &room.client {
+                    let _ = tx.send(r#"{"type":"host_disconnected"}"#.to_string());
+                }
+            }
+        } else if room.client.as_ref().map(|(id, _)| *id) == Some(conn_id) {
+            room.client = None;
+            if let Some((_, tx)) = &room.host {
+                let _ = tx.send(r#"{"type":"client_disconnected"}"#.to_string());
+            }
+        }
+        if room.host.is_none() && room.client.is_none() {
+            guard.wan_ws.remove(&code);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -587,5 +752,115 @@ mod tests {
         let (rn, _) = client.recv_from(&mut tmp).await.unwrap();
         assert_eq!(&tmp[..rn], b"auth-hevc-idr");
         task.abort();
+    }
+
+    async fn ws_connect_for_test(
+        addr: SocketAddr,
+        path_and_query: &str,
+    ) -> std::io::Result<(String, tokio::net::TcpStream)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut sock = tokio::net::TcpStream::connect(addr).await?;
+        let req = format!(
+            "GET {path_and_query} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        sock.write_all(req.as_bytes()).await?;
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while head.len() < 4096 {
+            let n = sock.read(&mut byte).await?;
+            if n == 0 {
+                break;
+            }
+            head.push(byte[0]);
+            if head.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let status_line = String::from_utf8_lossy(&head).lines().next().unwrap_or("").to_string();
+        Ok((status_line, sock))
+    }
+
+    async fn write_masked_text_ws(sock: &mut tokio::net::TcpStream, msg: &str) {
+        use tokio::io::AsyncWriteExt;
+        let payload = msg.as_bytes();
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut frame = vec![0x81u8];
+        frame.push(0x80 | (payload.len() as u8));
+        frame.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        sock.write_all(&frame).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wan_ws_relays_text_for_host_and_blind_client() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (app, _grants) = build_coord_service();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        // Register a 9-digit host code
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let body = r#"{"device_code":"999111222","device_name":"TestPC","http_port":47989,"https_port":47984,"candidates":[],"vpn_ips":[],"access_pin":"123456","blind_mode":true}"#;
+        let req = format!(
+            "POST /v1/register HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        let json_part = raw.split("\r\n\r\n").nth(1).unwrap();
+        let reg: RegisterResp = serde_json::from_str(json_part).unwrap();
+
+        // Missing code -> 404; bad secret -> 401
+        let (st_404, _) = ws_connect_for_test(addr, "/v1/ws/000000000?role=client&blind=1")
+            .await
+            .unwrap();
+        assert!(st_404.contains("404"), "expected 404 got {st_404}");
+        let (st_401, _) = ws_connect_for_test(addr, "/v1/ws/999111222?role=host&secret=wrong")
+            .await
+            .unwrap();
+        assert!(st_401.contains("401"), "expected 401 got {st_401}");
+
+        // Valid host + blind client exchange text frame
+        let (st_h, mut ws_host) = ws_connect_for_test(
+            addr,
+            &format!("/v1/ws/999111222?role=host&secret={}", reg.host_secret),
+        )
+        .await
+        .unwrap();
+        assert!(st_h.contains("101"), "host expected 101 got {st_h}");
+
+        let (st_c, mut ws_client) =
+            ws_connect_for_test(addr, "/v1/ws/999111222?role=client&blind=1")
+                .await
+                .unwrap();
+        assert!(st_c.contains("101"), "client expected 101 got {st_c}");
+
+        write_masked_text_ws(&mut ws_client, r#"{"type":"zk_hello"}"#).await;
+        let frame = rooms_accounts::read_ws_frame(&mut ws_host)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.0, 0x01);
+        assert_eq!(std::str::from_utf8(&frame.1).unwrap(), r#"{"type":"zk_hello"}"#);
+
+        write_masked_text_ws(&mut ws_host, r#"{"type":"zk_challenge"}"#).await;
+        let frame2 = rooms_accounts::read_ws_frame(&mut ws_client)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame2.0, 0x01);
+        assert_eq!(std::str::from_utf8(&frame2.1).unwrap(), r#"{"type":"zk_challenge"}"#);
+
+        srv.abort();
     }
 }
