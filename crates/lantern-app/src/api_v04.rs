@@ -38,6 +38,8 @@ pub struct SmartJoinReq {
     pub force_wan: Option<bool>,
     pub allow_udp_punch: Option<bool>,
     pub synthetic: Option<bool>,
+    #[serde(default)]
+    pub inspect_room_only: bool,
 }
 
 pub async fn post_smart_join(
@@ -54,6 +56,17 @@ pub async fn post_smart_join(
     if clean.len() == 9 {
         if let Ok(info) = rooms::inspect_room_or_host(&coord_url, &clean).await {
             if info.kind == "room" {
+                if req.inspect_room_only {
+                    return Ok(Json(serde_json::json!({
+                        "mode": "room_preview",
+                        "roomCode": clean,
+                        "roomMode": info.room_mode,
+                        "title": info.title,
+                        "requiresPin": info.requires_pin,
+                        "waitingRoom": info.waiting_room,
+                        "participantCount": info.participant_count,
+                    })));
+                }
                 let joined = rooms::join_room_session(
                     &state,
                     &coord_url,

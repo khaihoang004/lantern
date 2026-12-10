@@ -168,6 +168,26 @@ enum ConsentAction {
     GithubInstall,
 }
 
+enum PendingRoomAction {
+    CreateQuick,
+    CreateCustom,
+    JoinRoom {
+        room_code: String,
+        room_title: String,
+        requires_pin: bool,
+        waiting_room: bool,
+        participant_count: usize,
+        from_quick: bool,
+    },
+}
+
+struct PendingRoomEntry {
+    action: PendingRoomAction,
+    display_name: String,
+    pin: String,
+    auto_share: bool,
+}
+
 enum UiEvent {
     StateSnapshot(Value),
     DevicesSnapshot(Value),
@@ -183,6 +203,7 @@ enum UiEvent {
         transport: String,
         rtt_ms: u32,
     },
+    ShowRoomPreJoin(PendingRoomEntry),
     OpenMeetingRoom {
         session_id: String,
         room_code: String,
@@ -285,6 +306,7 @@ struct LanternDesktopApp {
     auth_password: String,
     auth_status: String,
     pending_consent: Option<PendingConsent>,
+    pending_room_entry: Option<PendingRoomEntry>,
 
     // Live stage feed & texture
     feed: Option<Arc<StreamFeedState>>,
@@ -429,6 +451,7 @@ impl LanternDesktopApp {
             auth_password: String::new(),
             auth_status: String::new(),
             pending_consent: None,
+            pending_room_entry: None,
             feed: None,
             video_tex: None,
             last_tex_seq: 0,
@@ -1040,6 +1063,172 @@ impl LanternDesktopApp {
         }
     }
 
+    fn default_room_display_name(&self, preferred: &str) -> String {
+        let pref = preferred.trim();
+        if !pref.is_empty() {
+            return pref.to_string();
+        }
+        if let Some(ref snap) = self.snapshot {
+            if let Some(dn) = snap
+                .get("active_account")
+                .and_then(|a| a.get("display_name"))
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return dn.to_string();
+            }
+            if let Some(gn) = snap
+                .get("guest_name")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return gn.to_string();
+            }
+        }
+        let guest = self.guest_name_input.trim();
+        if !guest.is_empty() {
+            return guest.to_string();
+        }
+        std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "Khách".to_string())
+    }
+
+    fn open_room_prejoin(&mut self, mut entry: PendingRoomEntry) {
+        if entry.display_name.trim().is_empty() {
+            entry.display_name = self.default_room_display_name("");
+        }
+        if !self.room_devices_loaded {
+            self.refresh_room_devices();
+        }
+        self.pending_room_entry = Some(entry);
+    }
+
+    fn execute_room_entry(&mut self, entry: PendingRoomEntry) {
+        let display_name = entry.display_name.trim().to_string();
+        let name_val = if display_name.is_empty() {
+            Value::Null
+        } else {
+            Value::String(display_name.clone())
+        };
+        let pin = entry.pin.trim().to_string();
+        let auto_share = entry.auto_share;
+        match entry.action {
+            PendingRoomAction::CreateQuick => {
+                if !display_name.is_empty() {
+                    self.room_create_name = display_name;
+                }
+                self.host_status = "Đang tạo Phòng họp...".into();
+                let cap_src = self.capture_source.as_api_str();
+                let hq = self.host_quality.as_preset_str();
+                self.call_api("POST", "/api/host/capture-source".into(), Some(serde_json::json!({ "source": cap_src })), |_, _| {});
+                self.call_api("POST", "/api/host/quality".into(), Some(serde_json::json!({ "preset": hq })), |_, _| {});
+                self.call_api(
+                    "POST",
+                    "/api/rooms/create".into(),
+                    Some(serde_json::json!({
+                        "coord_url": self.coord_url_input.trim(),
+                        "room_mode": "meeting",
+                        "allow_anyone_share": true,
+                        "display_name": name_val,
+                    })),
+                    move |res, tx| match res {
+                        Ok(v) => {
+                            let sid = v["sessionId"].as_str().unwrap_or("").to_string();
+                            let code = v["roomCode"].as_str().unwrap_or("").to_string();
+                            let _ = tx.send(UiEvent::OpenMeetingRoom {
+                                session_id: sid,
+                                room_code: code,
+                                room_pin: String::new(),
+                                auto_share,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::StatusMsg("host".into(), e));
+                        }
+                    },
+                );
+            }
+            PendingRoomAction::CreateCustom => {
+                if !display_name.is_empty() {
+                    self.room_create_name = display_name;
+                }
+                self.room_create_pin = pin.clone();
+                self.room_create_status = "Đang tạo phòng...".into();
+                let pin_cb = pin.clone();
+                self.call_api(
+                    "POST",
+                    "/api/rooms/create".into(),
+                    Some(serde_json::json!({
+                        "coord_url": self.coord_url_input.trim(),
+                        "title": if self.room_create_title.trim().is_empty() { Value::Null } else { Value::String(self.room_create_title.trim().into()) },
+                        "room_mode": self.room_create_mode,
+                        "access_pin": pin,
+                        "allow_anyone_share": self.room_create_anyone,
+                        "waiting_room": self.room_create_wait,
+                        "display_name": name_val,
+                    })),
+                    move |res, tx| match res {
+                        Ok(v) => {
+                            let _ = tx.send(UiEvent::OpenMeetingRoom {
+                                session_id: v["sessionId"].as_str().unwrap_or("").into(),
+                                room_code: v["roomCode"].as_str().unwrap_or("").into(),
+                                room_pin: pin_cb,
+                                auto_share,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::StatusMsg("room_create".into(), e));
+                        }
+                    },
+                );
+            }
+            PendingRoomAction::JoinRoom {
+                room_code,
+                from_quick,
+                ..
+            } => {
+                if !display_name.is_empty() {
+                    self.room_join_name = display_name;
+                }
+                self.room_join_pin = pin.clone();
+                if from_quick {
+                    self.quick_pin = pin.clone();
+                    self.quick_status = "Đang vào phòng họp...".into();
+                } else {
+                    self.room_join_status = "Đang vào phòng...".into();
+                }
+                let pin_cb = pin.clone();
+                let err_key = if from_quick { "quick" } else { "room_join" };
+                self.call_api(
+                    "POST",
+                    "/api/rooms/join".into(),
+                    Some(serde_json::json!({
+                        "coord_url": self.coord_url_input.trim(),
+                        "room_code": room_code,
+                        "pin": pin,
+                        "display_name": name_val,
+                    })),
+                    move |res, tx| match res {
+                        Ok(v) => {
+                            let _ = tx.send(UiEvent::OpenMeetingRoom {
+                                session_id: v["sessionId"].as_str().unwrap_or("").into(),
+                                room_code: v["roomCode"].as_str().unwrap_or("").into(),
+                                room_pin: pin_cb,
+                                auto_share: false,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::StatusMsg(err_key.into(), e));
+                        }
+                    },
+                );
+            }
+        }
+    }
+
     fn trigger_quick_join(&mut self) {
         let raw = self.quick_target.trim().to_string();
         if let Some(inv) = crate::qr::parse_join_invite(&raw).filter(|p| p.structured) {
@@ -1063,10 +1252,25 @@ impl LanternDesktopApp {
                     "device_code": digits,
                     "pin": pin,
                     "force_wan": true,
+                    "inspect_room_only": true,
                 })),
                 |res, tx| match res {
                     Ok(v) => {
-                        if v["mode"] == "room" {
+                        if v["mode"] == "room_preview" {
+                            let _ = tx.send(UiEvent::ShowRoomPreJoin(PendingRoomEntry {
+                                action: PendingRoomAction::JoinRoom {
+                                    room_code: v["roomCode"].as_str().unwrap_or("").into(),
+                                    room_title: v["title"].as_str().unwrap_or("").into(),
+                                    requires_pin: v["requiresPin"].as_bool().unwrap_or(false),
+                                    waiting_room: v["waitingRoom"].as_bool().unwrap_or(false),
+                                    participant_count: v["participantCount"].as_u64().unwrap_or(0) as usize,
+                                    from_quick: true,
+                                },
+                                display_name: String::new(),
+                                pin: pin_cb,
+                                auto_share: false,
+                            }));
+                        } else if v["mode"] == "room" {
                             let _ = tx.send(UiEvent::OpenMeetingRoom {
                                 session_id: v["sessionId"].as_str().unwrap_or("").into(),
                                 room_code: v["roomCode"].as_str().unwrap_or("").into(),
@@ -1135,31 +1339,22 @@ impl LanternDesktopApp {
             self.room_join_status = "Vui lòng nhập Mã phòng 9 số hoặc dán dòng mời.".into();
             return;
         }
-        self.room_join_status = "Đang vào phòng...".into();
-        let pin_cb = self.room_join_pin.trim().to_string();
-        self.call_api(
-            "POST",
-            "/api/rooms/join".into(),
-            Some(serde_json::json!({
-                "coord_url": self.coord_url_input.trim(),
-                "room_code": clean_code,
-                "pin": self.room_join_pin.trim(),
-                "display_name": if self.room_join_name.trim().is_empty() { Value::Null } else { Value::String(self.room_join_name.trim().into()) },
-            })),
-            |res, tx| match res {
-                Ok(v) => {
-                    let _ = tx.send(UiEvent::OpenMeetingRoom {
-                        session_id: v["sessionId"].as_str().unwrap_or("").into(),
-                        room_code: v["roomCode"].as_str().unwrap_or("").into(),
-                        room_pin: pin_cb,
-                        auto_share: false,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(UiEvent::StatusMsg("room_join".into(), e));
-                }
+        self.room_join_status.clear();
+        let display_name = self.default_room_display_name(&self.room_join_name);
+        let pin = self.room_join_pin.trim().to_string();
+        self.open_room_prejoin(PendingRoomEntry {
+            action: PendingRoomAction::JoinRoom {
+                room_code: clean_code,
+                room_title: String::new(),
+                requires_pin: false,
+                waiting_room: false,
+                participant_count: 0,
+                from_quick: false,
             },
-        );
+            display_name,
+            pin,
+            auto_share: false,
+        });
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
@@ -1242,6 +1437,13 @@ impl LanternDesktopApp {
                         transport,
                         rtt_ms,
                     };
+                }
+                UiEvent::ShowRoomPreJoin(mut entry) => {
+                    self.quick_status.clear();
+                    if entry.display_name.trim().is_empty() {
+                        entry.display_name = self.default_room_display_name(&self.room_join_name);
+                    }
+                    self.open_room_prejoin(entry);
                 }
                 UiEvent::OpenMeetingRoom {
                     session_id,
@@ -1677,35 +1879,13 @@ impl LanternDesktopApp {
                 if !host_running {
                     if ui.button("▶ Bắt đầu chia sẻ").clicked() {
                         if self.share_mode == ShareModeChoice::Meeting {
-                            self.host_status = "Đang tạo Phòng họp...".into();
-                            let cap_src = self.capture_source.as_api_str();
-                            let hq = self.host_quality.as_preset_str();
-                            self.call_api("POST", "/api/host/capture-source".into(), Some(serde_json::json!({ "source": cap_src })), |_, _| {});
-                            self.call_api("POST", "/api/host/quality".into(), Some(serde_json::json!({ "preset": hq })), |_, _| {});
-                            self.call_api(
-                                "POST",
-                                "/api/rooms/create".into(),
-                                Some(serde_json::json!({
-                                    "coord_url": self.coord_url_input.trim(),
-                                    "room_mode": "meeting",
-                                    "allow_anyone_share": true
-                                })),
-                                |res, tx| match res {
-                                    Ok(v) => {
-                                        let sid = v["sessionId"].as_str().unwrap_or("").to_string();
-                                        let code = v["roomCode"].as_str().unwrap_or("").to_string();
-                                        let _ = tx.send(UiEvent::OpenMeetingRoom {
-                                            session_id: sid,
-                                            room_code: code,
-                                            room_pin: String::new(),
-                                            auto_share: true,
-                                        });
-                                    }
-                                    Err(e) => {
-                                        let _ = tx.send(UiEvent::StatusMsg("host".into(), e));
-                                    }
-                                },
-                            );
+                            let display_name = self.default_room_display_name(&self.room_create_name);
+                            self.open_room_prejoin(PendingRoomEntry {
+                                action: PendingRoomAction::CreateQuick,
+                                display_name,
+                                pin: String::new(),
+                                auto_share: true,
+                            });
                         } else {
                             let mode_str = if self.share_mode == ShareModeChoice::Present {
                                 "present"
@@ -1970,34 +2150,15 @@ impl LanternDesktopApp {
                 ui.checkbox(&mut self.room_create_anyone, "Cho phép thành viên tự chia sẻ màn hình");
                 ui.checkbox(&mut self.room_create_wait, "Bật Phòng chờ (Chủ phòng duyệt)");
                 if ui.button("🚀 Tạo & Vào phòng ngay").clicked() {
-                    self.room_create_status = "Đang tạo phòng...".into();
-                    let pin_cb = self.room_create_pin.trim().to_string();
-                    self.call_api(
-                        "POST",
-                        "/api/rooms/create".into(),
-                        Some(serde_json::json!({
-                            "coord_url": self.coord_url_input.trim(),
-                            "title": if self.room_create_title.trim().is_empty() { Value::Null } else { Value::String(self.room_create_title.trim().into()) },
-                            "room_mode": self.room_create_mode,
-                            "access_pin": self.room_create_pin.trim(),
-                            "allow_anyone_share": self.room_create_anyone,
-                            "waiting_room": self.room_create_wait,
-                            "display_name": if self.room_create_name.trim().is_empty() { Value::Null } else { Value::String(self.room_create_name.trim().into()) },
-                        })),
-                        |res, tx| match res {
-                            Ok(v) => {
-                                let _ = tx.send(UiEvent::OpenMeetingRoom {
-                                    session_id: v["sessionId"].as_str().unwrap_or("").into(),
-                                    room_code: v["roomCode"].as_str().unwrap_or("").into(),
-                                    room_pin: pin_cb,
-                                    auto_share: false,
-                                });
-                            }
-                            Err(e) => {
-                                let _ = tx.send(UiEvent::StatusMsg("room_create".into(), e));
-                            }
-                        },
-                    );
+                    self.room_create_status.clear();
+                    let display_name = self.default_room_display_name(&self.room_create_name);
+                    let pin = self.room_create_pin.trim().to_string();
+                    self.open_room_prejoin(PendingRoomEntry {
+                        action: PendingRoomAction::CreateCustom,
+                        display_name,
+                        pin,
+                        auto_share: false,
+                    });
                 }
                 ui.label(&self.room_create_status);
             });
@@ -3182,6 +3343,173 @@ impl LanternDesktopApp {
     }
 
     fn render_modals(&mut self, ctx: &egui::Context) {
+        if let Some(mut entry) = self.pending_room_entry.take() {
+            let mut confirmed = false;
+            let mut cancelled = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            egui::Window::new("🎙 Chuẩn bị vào Phòng họp")
+                .collapsible(false)
+                .resizable(false)
+                .default_width(430.0)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    match &entry.action {
+                        PendingRoomAction::CreateQuick | PendingRoomAction::CreateCustom => {
+                            ui.label("Tạo phòng họp mới — xác nhận tên hiển thị và thiết bị trước khi vào.");
+                        }
+                        PendingRoomAction::JoinRoom {
+                            room_code,
+                            room_title,
+                            requires_pin,
+                            waiting_room,
+                            participant_count,
+                            ..
+                        } => {
+                            let code_fmt = format_9_code(room_code);
+                            let header = if room_title.trim().is_empty() {
+                                format!("Phòng họp {code_fmt}")
+                            } else {
+                                format!("{} ({code_fmt})", room_title.trim())
+                            };
+                            ui.strong(header);
+                            let mut notes = Vec::new();
+                            if *participant_count > 0 {
+                                notes.push(format!("{participant_count} người đang trong phòng"));
+                            }
+                            if *waiting_room {
+                                notes.push("Phòng chờ đang bật (cần chủ phòng duyệt)".to_string());
+                            }
+                            if *requires_pin {
+                                notes.push("Phòng có yêu cầu PIN".to_string());
+                            }
+                            if !notes.is_empty() {
+                                ui.small(notes.join(" · "));
+                            }
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    ui.label("Tên hiển thị trong phòng:");
+                    let name_resp = ui.add(
+                        egui::TextEdit::singleline(&mut entry.display_name)
+                            .hint_text("VD: Nguyễn Văn A")
+                            .desired_width(f32::INFINITY),
+                    );
+                    let mut enter_pressed = name_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                    if matches!(entry.action, PendingRoomAction::JoinRoom { .. }) {
+                        ui.add_space(4.0);
+                        ui.label("PIN phòng (bỏ trống nếu phòng mở):");
+                        let pin_resp = ui.add(
+                            egui::TextEdit::singleline(&mut entry.pin)
+                                .hint_text("Nhập PIN nếu phòng yêu cầu")
+                                .desired_width(f32::INFINITY),
+                        );
+                        if pin_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            enter_pressed = true;
+                        }
+                    }
+
+                    ui.add_space(8.0);
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong("Micro & Âm thanh");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("🔄 Làm mới thiết bị").clicked() {
+                                    self.refresh_room_devices();
+                                }
+                            });
+                        });
+                        ui.checkbox(&mut self.room_init_mic, "🎤 Bật Micro khi vào phòng");
+                        ui.horizontal(|ui| {
+                            ui.label("Thiết bị Mic:");
+                            let mic_lbl = if self.room_selected_mic.is_empty() {
+                                "Mặc định hệ thống".to_string()
+                            } else {
+                                self.room_selected_mic.clone()
+                            };
+                            egui::ComboBox::from_id_salt("prejoin_mic_cb")
+                                .selected_text(mic_lbl)
+                                .width(270.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.room_selected_mic, String::new(), "Mặc định hệ thống");
+                                    for m in &self.room_mics {
+                                        ui.selectable_value(&mut self.room_selected_mic, m.clone(), m);
+                                    }
+                                });
+                        });
+                        ui.checkbox(&mut self.room_noise_filter, "✨ Lọc tiếng ồn (tuỳ chọn)");
+                    });
+
+                    ui.add_space(6.0);
+                    ui.group(|ui| {
+                        ui.strong("Camera");
+                        ui.checkbox(&mut self.room_init_cam, "📷 Bật Camera khi vào phòng");
+                        ui.horizontal(|ui| {
+                            ui.label("Thiết bị Cam:");
+                            let cam_lbl = self
+                                .room_cams
+                                .iter()
+                                .find(|(id, _)| id == &self.room_selected_cam)
+                                .map(|(_, l)| l.clone())
+                                .unwrap_or_else(|| "Tự động".to_string());
+                            egui::ComboBox::from_id_salt("prejoin_cam_cb")
+                                .selected_text(cam_lbl)
+                                .width(270.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.room_selected_cam, String::new(), "Tự động");
+                                    for (id, label) in &self.room_cams {
+                                        ui.selectable_value(&mut self.room_selected_cam, id.clone(), label);
+                                    }
+                                });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Chất lượng Cam:");
+                            let cam_q_lbl = match self.room_cam_preset {
+                                1 => "480p · 30fps",
+                                2 => "720p · 30fps",
+                                _ => "360p · 24fps",
+                            };
+                            egui::ComboBox::from_id_salt("prejoin_cam_q_cb")
+                                .selected_text(cam_q_lbl)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.room_cam_preset, 0, "360p · 24fps");
+                                    ui.selectable_value(&mut self.room_cam_preset, 1, "480p · 30fps");
+                                    ui.selectable_value(&mut self.room_cam_preset, 2, "720p · 30fps");
+                                });
+                        });
+                    });
+
+                    if matches!(
+                        entry.action,
+                        PendingRoomAction::CreateQuick | PendingRoomAction::CreateCustom
+                    ) {
+                        ui.add_space(4.0);
+                        ui.checkbox(&mut entry.auto_share, "🖥 Chia sẻ màn hình ngay khi vào phòng");
+                    }
+
+                    ui.add_space(8.0);
+                    let ok_label = match entry.action {
+                        PendingRoomAction::CreateQuick | PendingRoomAction::CreateCustom => "🚀 Tạo & Vào phòng",
+                        PendingRoomAction::JoinRoom { .. } => "✅ Vào phòng ngay",
+                    };
+                    ui.horizontal(|ui| {
+                        if ui.button("Hủy").clicked() {
+                            cancelled = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button(ok_label).clicked() || enter_pressed {
+                                confirmed = true;
+                            }
+                        });
+                    });
+                });
+            if confirmed {
+                self.execute_room_entry(entry);
+            } else if !cancelled {
+                self.pending_room_entry = Some(entry);
+            }
+        }
+
         if let Some(pc) = self.pending_consent.as_ref() {
             let mut close_it = false;
             let mut confirmed = false;
