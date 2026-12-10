@@ -139,7 +139,7 @@ pub async fn probe_stun_on_socket(
     let mut mapped_addrs = Vec::new();
     let mut distinct_servers_ok = 0usize;
 
-    let dns_timeout = per_server_timeout.min(Duration::from_millis(350));
+    let dns_timeout = per_server_timeout.min(Duration::from_millis(750));
     let mut resolve_set = tokio::task::JoinSet::new();
     for &server in servers {
         let srv = server.to_string();
