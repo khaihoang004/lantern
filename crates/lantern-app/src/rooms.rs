@@ -10,7 +10,7 @@ use axum::response::IntoResponse;
 use hyper_util::rt::TokioIo;
 use lantern_client::{CamCapture, MemVideoDecoder, MicCapture, VoiceMixer};
 use lantern_host::{HostOptions, LanternHostService};
-use lantern_net::punch::punch_udp_candidates;
+use lantern_net::punch::{punch_dual_stack_candidates, DualPunchSuccess, PunchSockets};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -593,8 +593,8 @@ fn spawn_room_presenter_p2p_peer(
     let peer_cancel_bg = Arc::clone(&peer_cancel);
 
     tokio::spawn(async move {
-        let sock = match UdpSocket::bind("0.0.0.0:0").await {
-            Ok(s) => Arc::new(s),
+        let sockets = match PunchSockets::bind(local_only).await {
+            Ok(s) => s,
             Err(_) => {
                 let mut peers = peers_map.lock().unwrap();
                 if peers.get(&viewer_id).is_some_and(|c| Arc::ptr_eq(c, &peer_cancel_bg)) {
@@ -607,7 +607,7 @@ fn spawn_room_presenter_p2p_peer(
         let udp_candidates = if hello.udp_candidates.is_empty() {
             Vec::new()
         } else {
-            gather_udp_candidates(&sock, local_only, &consent).await
+            gather_udp_candidates(&sockets, local_only, &consent).await
         };
 
         let offer = RoomP2pOffer {
@@ -625,11 +625,12 @@ fn spawn_room_presenter_p2p_peer(
             && !peer_cancel_bg.load(Ordering::Acquire)
             && !session_cancel.load(Ordering::Acquire)
         {
-            let res = punch_udp_candidates(
-                &sock,
+            let res = punch_dual_stack_candidates(
+                sockets,
                 &hello.udp_candidates,
                 &token,
-                Duration::from_millis(5000),
+                Duration::from_millis(5500),
+                !local_only,
             )
             .await
             .ok();
@@ -660,6 +661,7 @@ fn spawn_room_presenter_p2p_peer(
             }
             return;
         };
+        let sock = punch.socket;
 
         let ready = RoomP2pReady {
             kind: "room_p2p_ready".to_string(),
@@ -877,7 +879,7 @@ fn spawn_room_mesh_peer(
         }
 
         let consent = state.consent.lock().unwrap().clone();
-        let mut connected: Option<(Arc<UdpSocket>, [u8; 16], String, lantern_net::punch::PunchSuccess)> = None;
+        let mut connected: Option<(Arc<UdpSocket>, String, u32, SocketAddr)> = None;
         let mut fail_err = "Không nối được P2P UDP phòng họp trực tiếp (NAT chặn).".to_string();
 
         if let Some(hello) = incoming_hello {
@@ -891,8 +893,8 @@ fn spawn_room_mesh_peer(
             }
             let mut tok = [0u8; 16];
             tok.copy_from_slice(&tb);
-            let sock = match UdpSocket::bind("0.0.0.0:0").await {
-                Ok(s) => Arc::new(s),
+            let sockets = match PunchSockets::bind(local_only).await {
+                Ok(s) => s,
                 Err(e) => {
                     fail_err = format!("Không mở được UDP socket P2P: {e}");
                     if mesh.peer_rtts.lock().unwrap().is_empty() {
@@ -912,7 +914,7 @@ fn spawn_room_mesh_peer(
             let cands = if hello.udp_candidates.is_empty() {
                 Vec::new()
             } else {
-                gather_udp_candidates(&sock, local_only, &consent).await
+                gather_udp_candidates(&sockets, local_only, &consent).await
             };
             let offer = RoomP2pOffer {
                 kind: "room_mesh_offer".to_string(),
@@ -925,15 +927,16 @@ fn spawn_room_mesh_peer(
                 let _ = ws_text_tx.send(txt).await;
             }
             if !peer_cancel_bg.load(Ordering::Acquire) && !session_cancel.load(Ordering::Acquire) {
-                if let Ok(p) = punch_udp_candidates(
-                    &sock,
+                if let Ok(DualPunchSuccess { socket, peer_addr, rtt_ms }) = punch_dual_stack_candidates(
+                    sockets,
                     &hello.udp_candidates,
                     &tok,
-                    Duration::from_millis(5000),
+                    Duration::from_millis(5500),
+                    !local_only,
                 )
                 .await
                 {
-                    connected = Some((sock, tok, hello.session_token_hex, p));
+                    connected = Some((socket, hello.session_token_hex, rtt_ms, peer_addr));
                 } else {
                     let fail = RoomP2pFailed {
                         kind: "room_mesh_failed".to_string(),
@@ -959,8 +962,8 @@ fn spawn_room_mesh_peer(
                         return;
                     }
                 }
-                let sock = match UdpSocket::bind("0.0.0.0:0").await {
-                    Ok(s) => Arc::new(s),
+                let sockets = match PunchSockets::bind(local_only).await {
+                    Ok(s) => s,
                     Err(e) => {
                         fail_err = format!("Không mở được UDP socket P2P: {e}");
                         continue;
@@ -969,7 +972,7 @@ fn spawn_room_mesh_peer(
                 let mut tok = [0u8; 16];
                 rand::thread_rng().fill_bytes(&mut tok);
                 let tok_hex = hex::encode(tok);
-                let cands = gather_udp_candidates(&sock, local_only, &consent).await;
+                let cands = gather_udp_candidates(&sockets, local_only, &consent).await;
                 let (otx, orx) = oneshot::channel::<RoomP2pOffer>();
                 pending_owned
                     .lock()
@@ -1004,16 +1007,17 @@ fn spawn_room_mesh_peer(
                     return;
                 }
 
-                match punch_udp_candidates(
-                    &sock,
+                match punch_dual_stack_candidates(
+                    sockets,
                     &offer.udp_candidates,
                     &tok,
-                    Duration::from_millis(5000),
+                    Duration::from_millis(5500),
+                    !local_only,
                 )
                 .await
                 {
-                    Ok(p) => {
-                        connected = Some((sock, tok, tok_hex, p));
+                    Ok(DualPunchSuccess { socket, peer_addr, rtt_ms }) => {
+                        connected = Some((socket, tok_hex, rtt_ms, peer_addr));
                         break;
                     }
                     Err(_) => {
@@ -1032,7 +1036,7 @@ fn spawn_room_mesh_peer(
             }
         }
 
-        let Some((sock, _token, token_hex, punch)) = connected else {
+        let Some((sock, token_hex, rtt_ms, peer_addr)) = connected else {
             tracing::info!(peer_id = %peer_id, initiator = is_initiator, "room mesh P2P failed");
             if mesh.peer_rtts.lock().unwrap().is_empty() {
                 let _ = from_room_tx.send(RemoteWsMsg::Text(
@@ -1054,14 +1058,14 @@ fn spawn_room_mesh_peer(
         }
 
         let key = derive_room_p2p_key(&format!("mesh:{room_code_owned}"), &token_hex);
-        mesh.peer_rtts.lock().unwrap().insert(peer_id.clone(), punch.rtt_ms);
+        mesh.peer_rtts.lock().unwrap().insert(peer_id.clone(), rtt_ms);
         mesh.request_cam_idr();
         let ready = RoomP2pReady {
             kind: "room_mesh_ready".to_string(),
             target_id: peer_id.clone(),
             session_token_hex: token_hex,
             transport: "p2p-udp".to_string(),
-            rtt_ms: punch.rtt_ms,
+            rtt_ms,
         };
         if let Ok(txt) = serde_json::to_string(&ready) {
             let _ = ws_text_tx.send(txt).await;
@@ -1070,7 +1074,7 @@ fn spawn_room_mesh_peer(
             serde_json::json!({
                 "type": "room_media_transport",
                 "transport": "p2p-udp",
-                "rtt_ms": punch.rtt_ms,
+                "rtt_ms": rtt_ms,
                 "peer_id": peer_id,
             })
             .to_string(),
@@ -1085,7 +1089,7 @@ fn spawn_room_mesh_peer(
                 }
             }
         }
-        tracing::info!(peer_id = %peer_id, rtt_ms = punch.rtt_ms, initiator = is_initiator, "room mesh P2P connected");
+        tracing::info!(peer_id = %peer_id, rtt_ms = rtt_ms, peer_addr = %peer_addr, initiator = is_initiator, "room mesh P2P connected");
 
         let (send_dir, recv_dir) = if is_initiator {
             (DIR_CLIENT_TO_HOST, DIR_HOST_TO_CLIENT)
@@ -1164,14 +1168,14 @@ fn spawn_room_mesh_peer(
                 }
                 mic_res = mic_rx.recv() => match mic_res {
                     Ok(pkt) => {
-                        send_mesh_packet(&sock, punch.peer_addr, &key, send_dir, &tx_seq, &mut frame_id, &pkt).await;
+                        send_mesh_packet(&sock, peer_addr, &key, send_dir, &tx_seq, &mut frame_id, &pkt).await;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
                 cam_res = cam_rx.recv() => match cam_res {
                     Ok(pkt) => {
-                        send_mesh_packet(&sock, punch.peer_addr, &key, send_dir, &tx_seq, &mut frame_id, &pkt).await;
+                        send_mesh_packet(&sock, peer_addr, &key, send_dir, &tx_seq, &mut frame_id, &pkt).await;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         mesh.request_cam_idr();
@@ -1203,7 +1207,7 @@ fn spawn_room_mesh_peer(
                         }
                         send_lp_chunks(
                             &sock,
-                            punch.peer_addr,
+                            peer_addr,
                             &key,
                             send_dir,
                             &tx_seq,
@@ -1233,7 +1237,7 @@ fn spawn_room_mesh_peer(
                     let lp = build_lp_packet(PKT_KEEPALIVE, 0, 0, 0, 1, 0, 0, 0, &[]);
                     let seq = tx_seq.fetch_add(1, Ordering::Relaxed);
                     if let Some(enc) = encrypt_udp_packet(&key, send_dir, seq, &lp) {
-                        let _ = sock.send_to(&enc, punch.peer_addr).await;
+                        let _ = sock.send_to(&enc, peer_addr).await;
                     }
                 }
             }

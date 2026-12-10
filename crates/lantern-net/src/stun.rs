@@ -12,7 +12,7 @@ pub const DEFAULT_STUN_SERVERS: &[&str] = &[
     "stun.cloudflare.com:3478",
     "stun.l.google.com:19302",
     "stun1.l.google.com:19302",
-    "stun.qq.com:3478",
+    "stun2.l.google.com:19302",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,12 +193,7 @@ pub async fn probe_stun_on_socket(
                         break;
                     }
                 }
-                let distinct_ports: std::collections::HashSet<u16> =
-                    mapped_addrs.iter().map(|a| a.port()).collect();
-                if distinct_servers_ok >= pending.len()
-                    || (distinct_servers_ok >= 2 && distinct_ports.len() > 1)
-                    || (distinct_servers_ok >= 2 && pending.len() <= 2)
-                {
+                if distinct_servers_ok >= 2 || distinct_servers_ok >= pending.len() {
                     break;
                 }
             }

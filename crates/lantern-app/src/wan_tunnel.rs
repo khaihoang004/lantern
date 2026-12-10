@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use axum::http::StatusCode;
 use lantern_net::interfaces::{list_ranked_interfaces, InterfaceKind};
 use lantern_net::portmap::try_map_udp_port;
-use lantern_net::punch::punch_udp_candidates;
+use lantern_net::punch::{punch_dual_stack_candidates, PunchSockets};
 use lantern_net::stun::{probe_stun_on_socket, DEFAULT_STUN_SERVERS};
 use openssl::sha::sha256;
 use openssl::symm::{decrypt_aead, encrypt_aead, Cipher};
@@ -257,36 +257,48 @@ impl UdpFrameReassembler {
 }
 
 pub(crate) async fn gather_udp_candidates(
-    sock: &UdpSocket,
+    sockets: &PunchSockets,
     local_only: bool,
     consent: &ExternalConsent,
 ) -> Vec<SocketAddr> {
-    let Ok(local_addr) = sock.local_addr() else {
+    let Ok(local_v4) = sockets.v4.local_addr() else {
         return Vec::new();
     };
-    let port = local_addr.port();
+    let port_v4 = local_v4.port();
+    let port_v6 = sockets.v6.as_ref().and_then(|s| s.local_addr().ok()).map(|a| a.port());
     let mut cands = Vec::new();
     if local_only {
-        cands.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+        cands.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port_v4));
         return cands;
     }
     for iface in list_ranked_interfaces() {
         let allowed_iface = match iface.kind {
-            InterfaceKind::PhysicalLan => true,
+            InterfaceKind::PhysicalLan | InterfaceKind::PublicIpv4 | InterfaceKind::GlobalIpv6 => true,
             InterfaceKind::OverlayVpn => consent.allows_vpn_provider(iface.vpn_provider.as_deref()),
-            _ => false,
+            InterfaceKind::VirtualPrivate => false,
         };
-        if allowed_iface {
-            if let IpAddr::V4(v4) = iface.ip {
-                let sa = SocketAddr::new(IpAddr::V4(v4), port);
+        if !allowed_iface {
+            continue;
+        }
+        match iface.ip {
+            IpAddr::V4(v4) => {
+                let sa = SocketAddr::new(IpAddr::V4(v4), port_v4);
                 if !cands.contains(&sa) {
                     cands.push(sa);
+                }
+            }
+            IpAddr::V6(v6) => {
+                if let Some(p6) = port_v6 {
+                    let sa = SocketAddr::new(IpAddr::V6(v6), p6);
+                    if !cands.contains(&sa) {
+                        cands.push(sa);
+                    }
                 }
             }
         }
     }
     if consent.public_stun {
-        let stun = probe_stun_on_socket(sock, DEFAULT_STUN_SERVERS, Duration::from_millis(1000)).await;
+        let stun = probe_stun_on_socket(&sockets.v4, DEFAULT_STUN_SERVERS, Duration::from_millis(800)).await;
         for sa in stun.predicted_candidates() {
             if !cands.contains(&sa) {
                 cands.push(sa);
@@ -294,7 +306,7 @@ pub(crate) async fn gather_udp_candidates(
         }
     }
     if consent.router_portmap {
-        if let Some(pm) = try_map_udp_port(port, 300, Duration::from_millis(250)).await {
+        if let Some(pm) = try_map_udp_port(port_v4, 300, Duration::from_millis(250)).await {
             let sa = SocketAddr::new(pm.external_ip, pm.external_port);
             if !cands.contains(&sa) {
                 cands.push(sa);
@@ -474,16 +486,16 @@ async fn handle_host_wan_hello(
     token.copy_from_slice(&token_bytes);
     let key = derive_wan_key(&code, &pin, &hello.session_token_hex);
 
-    let sock = match UdpSocket::bind("0.0.0.0:0").await {
-        Ok(s) => Arc::new(s),
+    let local_only = is_local_coord(&coord_url);
+    let sockets = match PunchSockets::bind(local_only).await {
+        Ok(s) => s,
         Err(_) => return,
     };
-    let local_only = is_local_coord(&coord_url);
     let consent = state.consent.lock().unwrap().clone();
     let udp_candidates = if hello.udp_candidates.is_empty() {
         Vec::new()
     } else {
-        gather_udp_candidates(&sock, local_only, &consent).await
+        gather_udp_candidates(&sockets, local_only, &consent).await
     };
 
     let offer = WanOfferMsg {
@@ -496,9 +508,15 @@ async fn handle_host_wan_hello(
     }
 
     let punch_res = if !hello.udp_candidates.is_empty() && !session_cancel.load(Ordering::Acquire) {
-        punch_udp_candidates(&sock, &hello.udp_candidates, &token, Duration::from_millis(3000))
-            .await
-            .ok()
+        punch_dual_stack_candidates(
+            sockets,
+            &hello.udp_candidates,
+            &token,
+            Duration::from_millis(5500),
+            !local_only,
+        )
+        .await
+        .ok()
     } else {
         None
     };
@@ -516,7 +534,7 @@ async fn handle_host_wan_hello(
         if let Ok(txt) = serde_json::to_string(&ready) {
             let _ = ws_tx.send(WsOut::Text(txt)).await;
         }
-        spawn_host_p2p_udp_pump(state, sock, punch.peer_addr, key, session_cancel);
+        spawn_host_p2p_udp_pump(state, punch.socket, punch.peer_addr, key, session_cancel);
     } else {
         let fail = serde_json::json!({
             "type": "wan_p2p_failed",
@@ -663,15 +681,13 @@ pub async fn connect_wan_hybrid(
     let token_hex = hex::encode(token);
     let key = derive_wan_key(code, pin, &token_hex);
 
-    let sock = Arc::new(
-        UdpSocket::bind("0.0.0.0:0")
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("UDP bind failed: {e}")))?,
-    );
     let local_only = is_local_coord(coord_url);
+    let sockets = PunchSockets::bind(local_only)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("UDP bind failed: {e}")))?;
     let consent = state.consent.lock().unwrap().clone();
     let udp_candidates = if allow_udp_punch {
-        gather_udp_candidates(&sock, local_only, &consent).await
+        gather_udp_candidates(&sockets, local_only, &consent).await
     } else {
         Vec::new()
     };
@@ -737,9 +753,15 @@ pub async fn connect_wan_hybrid(
     };
 
     let punch_res = if allow_udp_punch && !offer.udp_candidates.is_empty() {
-        punch_udp_candidates(&sock, &offer.udp_candidates, &token, Duration::from_millis(3000))
-            .await
-            .ok()
+        punch_dual_stack_candidates(
+            sockets,
+            &offer.udp_candidates,
+            &token,
+            Duration::from_millis(5500),
+            !local_only,
+        )
+        .await
+        .ok()
     } else {
         None
     };
@@ -756,6 +778,7 @@ pub async fn connect_wan_hybrid(
             "Không thể thiết lập kết nối P2P UDP trực tiếp (NAT/Tường lửa chặn). Đường truyền Video/Audio không đi qua Coordinator — hãy bật STUN công cộng / UPnP trong Cài đặt hoặc dùng cùng mạng LAN / Tailscale.".to_string(),
         ));
     };
+    let sock = punch.socket;
 
     let mut sid_raw = [0u8; 8];
     rand::thread_rng().fill_bytes(&mut sid_raw);
