@@ -230,7 +230,7 @@ class MainActivity : ComponentActivity() {
                         transportState.value = "Phòng họp P2P UDP · ${rtt} ms"
                     }
                     "p2p-connecting" -> {
-                        transportState.value = "Đang nối P2P UDP tới người chia sẻ..."
+                        transportState.value = "Đang mở kênh P2P UDP phòng họp..."
                     }
                     else -> {
                         val err = v.optString("error", "P2P thất bại")
