@@ -52,12 +52,11 @@ object LanternNative {
     external fun disconnect()
 
     external fun setTurnConfig(
-        cfKeyId: String,
-        cfApiToken: String,
-        customUrls: String,
-        customUser: String,
-        customCred: String,
+        enabled: Boolean,
+        endpoint: String,
+        username: String,
+        secret: String,
         turnMaxBitrateKbps: Int,
         smartProbeEnabled: Boolean,
-    )
+    ): Boolean
 }

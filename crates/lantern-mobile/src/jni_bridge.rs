@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
-use jni::sys::jint;
+use jni::sys::{jboolean, jint, JNI_FALSE, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
 use once_cell::sync::OnceCell;
 
@@ -195,22 +195,24 @@ pub extern "system" fn Java_com_lanternstream_android_LanternNative_disconnect(
 pub extern "system" fn Java_com_lanternstream_android_LanternNative_setTurnConfig(
     mut env: JNIEnv,
     _cls: JClass,
-    cf_key_id: JString,
-    cf_api_token: JString,
-    custom_urls: JString,
-    custom_user: JString,
-    custom_cred: JString,
+    enabled: jboolean,
+    endpoint: JString,
+    username: JString,
+    secret: JString,
     turn_max_bitrate_kbps: jint,
-    smart_probe_enabled: jni::sys::jboolean,
-) {
+    smart_probe_enabled: jboolean,
+) -> jboolean {
     let cfg = TurnConfig {
-        cf_key_id: get_str(&mut env, cf_key_id),
-        cf_api_token: get_str(&mut env, cf_api_token),
-        custom_urls: get_str(&mut env, custom_urls),
-        custom_username: get_str(&mut env, custom_user),
-        custom_credential: get_str(&mut env, custom_cred),
+        enabled: Some(enabled != 0),
+        endpoint: get_str(&mut env, endpoint),
+        username: get_str(&mut env, username),
+        secret: get_str(&mut env, secret),
         turn_max_bitrate_kbps: (turn_max_bitrate_kbps.max(500) as u32).clamp(500, 15_000),
         smart_probe_enabled: smart_probe_enabled != 0,
     };
+    if !cfg.is_valid() {
+        return JNI_FALSE;
+    }
     engine().set_turn_config(cfg);
+    JNI_TRUE
 }

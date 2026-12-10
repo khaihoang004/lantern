@@ -205,7 +205,6 @@ fn build_coord_router_inner(relay_grants: Option<RelayGrantBook>) -> Router {
     Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/healthz", get(|| async { Json(serde_json::json!({ "ok": true, "service": "lantern-coord" })) }))
-        .route("/v1/turn/credentials", post(turn_credentials))
         .route("/v1/register", post(register))
         .route("/v1/resolve", post(resolve))
         .route("/v1/punch", post(post_punch))
@@ -221,33 +220,6 @@ fn build_coord_router_inner(relay_grants: Option<RelayGrantBook>) -> Router {
         .route("/v1/rooms/{code}/settings", post(rooms_accounts::room_settings))
         .route("/v1/rooms/{code}/ws", get(rooms_accounts::room_ws_upgrade))
         .with_state(state)
-}
-
-async fn turn_credentials() -> Json<serde_json::Value> {
-    let urls = std::env::var("LANTERN_TURN_URLS").unwrap_or_default();
-    let user = std::env::var("LANTERN_TURN_USERNAME").unwrap_or_default();
-    let cred = std::env::var("LANTERN_TURN_CREDENTIAL").unwrap_or_default();
-    let udp_urls: Vec<String> = urls
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    if !udp_urls.is_empty() && !user.is_empty() && !cred.is_empty() {
-        Json(serde_json::json!({
-            "available": true,
-            "provider": "custom-turn",
-            "ttl": 3600,
-            "udp_urls": udp_urls,
-            "username": user,
-            "credential": cred,
-        }))
-    } else {
-        Json(serde_json::json!({
-            "available": false,
-            "error": "LANTERN_TURN_URLS chưa được cấu hình trên local coordinator"
-        }))
-    }
 }
 
 async fn register(

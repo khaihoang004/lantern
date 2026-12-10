@@ -202,49 +202,54 @@ class MainActivity : ComponentActivity() {
     private val displayNameState = mutableStateOf(android.os.Build.MODEL ?: "Android")
     private val publicStunState = mutableStateOf(true)
     private val presetState = mutableStateOf(QualityPreset.BALANCED)
-    private val cfTurnKeyIdState = mutableStateOf("")
-    private val cfTurnApiTokenState = mutableStateOf("")
-    private val customTurnUrlsState = mutableStateOf("")
-    private val customTurnUserState = mutableStateOf("")
-    private val customTurnCredState = mutableStateOf("")
+    private val turnEnabledState = mutableStateOf(false)
+    private val turnEndpointState = mutableStateOf("")
+    private val turnUsernameState = mutableStateOf("")
+    private val turnSecretState = mutableStateOf("")
     private val turnMaxBitrateKbpsState = mutableIntStateOf(2500)
     private val smartProbeEnabledState = mutableStateOf(false)
 
-    private fun syncTurnConfigToNative() {
-        LanternNative.setTurnConfig(
-            cfTurnKeyIdState.value.trim(),
-            cfTurnApiTokenState.value.trim(),
-            customTurnUrlsState.value.trim(),
-            customTurnUserState.value.trim(),
-            customTurnCredState.value.trim(),
-            turnMaxBitrateKbpsState.intValue.coerceIn(500, 15_000),
-            smartProbeEnabledState.value,
-        )
-    }
+    private fun syncTurnConfigToNative(): Boolean = LanternNative.setTurnConfig(
+        turnEnabledState.value,
+        turnEndpointState.value.trim(),
+        turnUsernameState.value.trim(),
+        turnSecretState.value.trim(),
+        turnMaxBitrateKbpsState.intValue.coerceIn(500, 15_000),
+        smartProbeEnabledState.value,
+    )
 
     private fun loadAndSyncTurnConfig() {
         val prefs = getSharedPreferences("lantern_prefs", Context.MODE_PRIVATE)
-        cfTurnKeyIdState.value = prefs.getString("turn_cf_key_id", "") ?: ""
-        cfTurnApiTokenState.value = prefs.getString("turn_cf_api_token", "") ?: ""
-        customTurnUrlsState.value = prefs.getString("turn_custom_urls", "") ?: ""
-        customTurnUserState.value = prefs.getString("turn_custom_user", "") ?: ""
-        customTurnCredState.value = prefs.getString("turn_custom_cred", "") ?: ""
+        turnEndpointState.value = prefs.getString("turn_endpoint", "")
+            ?.takeIf { it.isNotBlank() }
+            ?: (prefs.getString("turn_custom_urls", "") ?: "")
+        turnUsernameState.value = prefs.getString("turn_username", "")
+            ?.takeIf { it.isNotBlank() }
+            ?: (prefs.getString("turn_custom_user", "") ?: "")
+        turnSecretState.value = prefs.getString("turn_secret", "")
+            ?.takeIf { it.isNotBlank() }
+            ?: (prefs.getString("turn_custom_cred", "") ?: "")
         turnMaxBitrateKbpsState.intValue = prefs.getInt("turn_max_bitrate_kbps", 2500).coerceIn(500, 15_000)
         smartProbeEnabledState.value = prefs.getBoolean("turn_smart_probe_enabled", false)
-        syncTurnConfigToNative()
+        val hasSavedTurn = turnEndpointState.value.isNotBlank()
+        turnEnabledState.value = prefs.getBoolean("turn_enabled", hasSavedTurn)
+        if (!syncTurnConfigToNative()) {
+            turnEnabledState.value = false
+            syncTurnConfigToNative()
+        }
     }
 
-    private fun saveAndSyncTurnConfig() {
+    private fun saveAndSyncTurnConfig(): Boolean {
+        if (!syncTurnConfigToNative()) return false
         getSharedPreferences("lantern_prefs", Context.MODE_PRIVATE).edit()
-            .putString("turn_cf_key_id", cfTurnKeyIdState.value.trim())
-            .putString("turn_cf_api_token", cfTurnApiTokenState.value.trim())
-            .putString("turn_custom_urls", customTurnUrlsState.value.trim())
-            .putString("turn_custom_user", customTurnUserState.value.trim())
-            .putString("turn_custom_cred", customTurnCredState.value.trim())
+            .putBoolean("turn_enabled", turnEnabledState.value)
+            .putString("turn_endpoint", turnEndpointState.value.trim())
+            .putString("turn_username", turnUsernameState.value.trim())
+            .putString("turn_secret", turnSecretState.value.trim())
             .putInt("turn_max_bitrate_kbps", turnMaxBitrateKbpsState.intValue.coerceIn(500, 15_000))
             .putBoolean("turn_smart_probe_enabled", smartProbeEnabledState.value)
             .apply()
-        syncTurnConfigToNative()
+        return true
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -477,7 +482,7 @@ class MainActivity : ComponentActivity() {
                 val tr = v.optString("transport", "p2p-udp")
                 Log.i("LanternMobile", "wan_connected transport=$tr rtt=${rtt}ms")
                 transportState.value = if (tr == "turn-relay") {
-                    "TURN Relay (Cloudflare) · ${rtt} ms"
+                    "TURN riêng · ${rtt} ms"
                 } else {
                     "P2P UDP trực tiếp · ${rtt} ms"
                 }
@@ -586,7 +591,7 @@ class MainActivity : ComponentActivity() {
                         transportState.value = "Phòng họp TURN Relay · ${rtt} ms"
                     }
                     "turn-connecting" -> {
-                        transportState.value = "NAT/4G chặn P2P — đang nối TURN Relay..."
+                        transportState.value = "NAT/tường lửa chặn P2P — đang nối TURN Relay..."
                     }
                     "p2p-connecting" -> {
                         transportState.value = "Đang mở kênh P2P UDP phòng họp..."
@@ -803,14 +808,12 @@ class MainActivity : ComponentActivity() {
         var displayName by displayNameState
         var publicStun by publicStunState
         var preset by presetState
-        var cfTurnKeyId by cfTurnKeyIdState
-        var cfTurnApiToken by cfTurnApiTokenState
-        var customTurnUrls by customTurnUrlsState
-        var customTurnUser by customTurnUserState
-        var customTurnCred by customTurnCredState
+        var turnEnabled by turnEnabledState
+        var turnEndpoint by turnEndpointState
+        var turnUsername by turnUsernameState
+        var turnSecret by turnSecretState
         var turnMaxBitrateKbps by turnMaxBitrateKbpsState
         var smartProbeEnabled by smartProbeEnabledState
-        var showCustomTurn by remember { mutableStateOf(false) }
 
         var roomTitle by remember { mutableStateOf("Phòng họp") }
         var roomMode by remember { mutableStateOf("meeting") }
@@ -1152,113 +1155,103 @@ class MainActivity : ComponentActivity() {
                         }
                         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22))) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text("🌐 TURN Relay (BYO-TURN & Bóp Bitrate)", fontWeight = FontWeight.SemiBold)
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Column(Modifier.weight(1f)) {
-                                        Text("Smart Probe (chuyển TURN khi P2P chậm >60ms)")
-                                        Text(
-                                            "Mặc định TẮT: chỉ fallback TURN khi NAT/4G chặn hoàn toàn P2P để tránh tốn quota.",
-                                            fontSize = 12.sp,
-                                            color = Color(0xFF8B949E),
-                                        )
-                                    }
-                                    Switch(
-                                        checked = smartProbeEnabled,
-                                        onCheckedChange = {
-                                            smartProbeEnabled = it
-                                            syncTurnConfigToNative()
-                                        },
+                                Text("Nhập cấu hình TURN", fontWeight = FontWeight.SemiBold)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    FilterChip(
+                                        selected = !turnEnabled,
+                                        onClick = { turnEnabled = false },
+                                        label = { Text("Kết nối trực tiếp") },
+                                    )
+                                    FilterChip(
+                                        selected = turnEnabled,
+                                        onClick = { turnEnabled = true },
+                                        label = { Text("Dùng TURN riêng") },
                                     )
                                 }
-                                Text(
-                                    "Giới hạn Bitrate khi qua TURN:",
-                                    fontSize = 13.sp,
-                                    color = Color(0xFF8B949E),
-                                )
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    listOf(
-                                        1000 to "1 Mbps",
-                                        1500 to "1.5 Mbps",
-                                        2500 to "2.5 Mbps",
-                                        4000 to "4 Mbps",
-                                        6000 to "6 Mbps",
-                                    ).forEach { (kbps, lbl) ->
-                                        FilterChip(
-                                            selected = turnMaxBitrateKbps == kbps,
-                                            onClick = {
-                                                turnMaxBitrateKbps = kbps
-                                                syncTurnConfigToNative()
-                                            },
-                                            label = { Text(lbl, fontSize = 12.sp) },
-                                        )
-                                    }
-                                }
-                                OutlinedTextField(
-                                    value = cfTurnKeyId,
-                                    onValueChange = { cfTurnKeyId = it },
-                                    label = { Text("Cloudflare TURN Key ID (BYO · 1000GB/tháng)") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                                OutlinedTextField(
-                                    value = cfTurnApiToken,
-                                    onValueChange = { cfTurnApiToken = it },
-                                    label = { Text("Cloudflare API Token (chỉ gọi trực tiếp từ máy)") },
-                                    singleLine = true,
-                                    visualTransformation = PasswordVisualTransformation(),
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                                TextButton(
-                                    onClick = { showCustomTurn = !showCustomTurn },
-                                    contentPadding = PaddingValues(0.dp),
-                                ) {
+                                if (turnEnabled) {
                                     Text(
-                                        if (showCustomTurn) "▼ Ẩn Custom RFC 5766 TURN" else "▶ Custom RFC 5766 TURN (coturn / Metered.ca)",
-                                        fontSize = 13.sp,
-                                        color = Color(0xFF58A6FF),
+                                        "Hỗ trợ: turn:host:3478, turn:user:pass@host:3478, turn-secret:SECRET@host:3478, URL API https://... hoặc dán JSON iceServers.",
+                                        fontSize = 12.sp,
+                                        color = Color(0xFF8B949E),
                                     )
-                                }
-                                if (showCustomTurn) {
                                     OutlinedTextField(
-                                        value = customTurnUrls,
-                                        onValueChange = { customTurnUrls = it },
-                                        label = { Text("Custom TURN URLs (turn:host:3478, phân cách dấu phẩy)") },
+                                        value = turnEndpoint,
+                                        onValueChange = { turnEndpoint = it },
+                                        label = { Text("Địa chỉ TURN / API URL / JSON") },
+                                        maxLines = 3,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    OutlinedTextField(
+                                        value = turnUsername,
+                                        onValueChange = { turnUsername = it },
+                                        label = { Text("Username (tùy chọn)") },
                                         singleLine = true,
                                         modifier = Modifier.fillMaxWidth(),
                                     )
                                     OutlinedTextField(
-                                        value = customTurnUser,
-                                        onValueChange = { customTurnUser = it },
-                                        label = { Text("Custom TURN Username") },
-                                        singleLine = true,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                    OutlinedTextField(
-                                        value = customTurnCred,
-                                        onValueChange = { customTurnCred = it },
-                                        label = { Text("Custom TURN Credential") },
+                                        value = turnSecret,
+                                        onValueChange = { turnSecret = it },
+                                        label = { Text("Password / API Token (tùy chọn)") },
                                         singleLine = true,
                                         visualTransformation = PasswordVisualTransformation(),
                                         modifier = Modifier.fillMaxWidth(),
                                     )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text("Smart Probe (chuyển TURN khi P2P chậm >60ms)")
+                                            Text(
+                                                "Mặc định TẮT: chỉ fallback TURN khi Symmetric NAT / tường lửa chặn P2P hoàn toàn.",
+                                                fontSize = 12.sp,
+                                                color = Color(0xFF8B949E),
+                                            )
+                                        }
+                                        Switch(
+                                            checked = smartProbeEnabled,
+                                            onCheckedChange = { smartProbeEnabled = it },
+                                        )
+                                    }
+                                    Text(
+                                        "Giới hạn Bitrate khi qua TURN:",
+                                        fontSize = 13.sp,
+                                        color = Color(0xFF8B949E),
+                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        listOf(
+                                            1000 to "1 Mbps",
+                                            1500 to "1.5 Mbps",
+                                            2500 to "2.5 Mbps",
+                                            4000 to "4 Mbps",
+                                            6000 to "6 Mbps",
+                                        ).forEach { (kbps, lbl) ->
+                                            FilterChip(
+                                                selected = turnMaxBitrateKbps == kbps,
+                                                onClick = { turnMaxBitrateKbps = kbps },
+                                                label = { Text(lbl, fontSize = 12.sp) },
+                                            )
+                                        }
+                                    }
                                 }
                                 Button(
                                     onClick = {
-                                        saveAndSyncTurnConfig()
-                                        Toast.makeText(this@MainActivity, "Đã lưu cấu hình TURN", Toast.LENGTH_SHORT).show()
+                                        val status = if (saveAndSyncTurnConfig()) {
+                                            "Đã lưu cấu hình TURN."
+                                        } else {
+                                            "Nhập địa chỉ TURN/API hợp lệ (kèm Username/Password hoặc Secret nếu cần)."
+                                        }
+                                        Toast.makeText(this@MainActivity, status, Toast.LENGTH_LONG).show()
                                     },
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Text("💾 Lưu cấu hình TURN")
+                                    Text("Lưu cấu hình TURN")
                                 }
                             }
                         }

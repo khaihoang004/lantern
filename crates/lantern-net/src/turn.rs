@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -58,22 +58,80 @@ pub struct PathProbeStats {
     pub jitter_ms: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, PartialEq, Eq)]
 pub struct TurnCredentials {
-    #[serde(default)]
-    pub available: bool,
-    #[serde(default)]
-    pub provider: Option<String>,
-    #[serde(default)]
-    pub ttl: u32,
-    #[serde(default)]
     pub udp_urls: Vec<String>,
-    #[serde(default)]
     pub username: String,
-    #[serde(default)]
     pub credential: String,
-    #[serde(default)]
-    pub error: Option<String>,
+}
+
+impl std::fmt::Debug for TurnCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnCredentials")
+            .field("udp_urls", &self.udp_urls)
+            .field("username", &self.username)
+            .field("credential", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnResolveMode {
+    Disabled,
+    Direct(TurnCredentials),
+    HttpGet { url: String },
+    HttpPostBearer {
+        url: String,
+        bearer_token: String,
+        body: &'static [u8],
+    },
+}
+
+impl TurnCredentials {
+    pub fn from_ice_servers_json(raw: &[u8]) -> Option<Self> {
+        use serde_json::Value;
+
+        let value: Value = serde_json::from_slice(raw).ok()?;
+        let entries = value.get("iceServers").unwrap_or(&value);
+        let servers = entries
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(entries));
+        servers.iter().find_map(|entry| {
+            let username = entry.get("username")?.as_str()?;
+            let credential = entry.get("credential")?.as_str()?;
+            let urls = entry.get("urls")?;
+            let urls = urls
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(urls));
+            Self::from_udp_urls(
+                urls.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|url| url.starts_with("turn:")),
+                username,
+                credential,
+            )
+        })
+    }
+
+    fn from_udp_urls<'a>(
+        urls: impl Iterator<Item = &'a str>,
+        username: &str,
+        credential: &str,
+    ) -> Option<Self> {
+        let username = username.trim();
+        let credential = credential.trim();
+        let udp_urls: Vec<_> = urls.filter_map(normalize_turn_host_port).collect();
+        if udp_urls.is_empty() || username.is_empty() || credential.is_empty() {
+            return None;
+        }
+        Some(Self {
+            udp_urls,
+            username: username.to_string(),
+            credential: credential.to_string(),
+        })
+    }
 }
 
 fn default_turn_bitrate_kbps() -> u32 {
@@ -83,11 +141,13 @@ fn default_turn_bitrate_kbps() -> u32 {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct TurnConfig {
-    pub cf_key_id: String,
-    pub cf_api_token: String,
-    pub custom_urls: String,
-    pub custom_username: String,
-    pub custom_credential: String,
+    pub enabled: Option<bool>,
+    #[serde(alias = "custom_urls")]
+    pub endpoint: String,
+    #[serde(alias = "custom_username")]
+    pub username: String,
+    #[serde(alias = "custom_credential")]
+    pub secret: String,
     #[serde(default = "default_turn_bitrate_kbps")]
     pub turn_max_bitrate_kbps: u32,
     pub smart_probe_enabled: bool,
@@ -96,15 +156,37 @@ pub struct TurnConfig {
 impl Default for TurnConfig {
     fn default() -> Self {
         Self {
-            cf_key_id: String::new(),
-            cf_api_token: String::new(),
-            custom_urls: String::new(),
-            custom_username: String::new(),
-            custom_credential: String::new(),
+            enabled: None,
+            endpoint: String::new(),
+            username: String::new(),
+            secret: String::new(),
             turn_max_bitrate_kbps: DEFAULT_TURN_MAX_BITRATE_KBPS,
             smart_probe_enabled: false,
         }
     }
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        out.push(ALPHABET[b0 >> 2] as char);
+        out.push(ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[b2 & 0x3f] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 impl TurnConfig {
@@ -112,79 +194,140 @@ impl TurnConfig {
         self.turn_max_bitrate_kbps.clamp(500, 15_000)
     }
 
-    pub fn cf_generate_url(&self) -> Option<String> {
-        let kid = self.cf_key_id.trim();
-        let tok = self.cf_api_token.trim();
-        if kid.is_empty() || tok.is_empty() {
-            None
-        } else {
-            Some(format!(
-                "https://rtc.live.cloudflare.com/v1/turn/keys/{kid}/credentials/generate-ice-servers"
-            ))
-        }
+    pub fn relay_enabled(&self) -> bool {
+        self.enabled.unwrap_or_else(|| !self.endpoint.trim().is_empty())
     }
 
-    pub fn custom_turn_credentials(&self) -> Option<TurnCredentials> {
-        let urls: Vec<String> = self
-            .custom_urls
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
-        let user = self.custom_username.trim();
-        let cred = self.custom_credential.trim();
-        if urls.is_empty() || user.is_empty() || cred.is_empty() {
-            return None;
+    pub fn resolve_mode(&self) -> TurnResolveMode {
+        if !self.relay_enabled() {
+            return TurnResolveMode::Disabled;
         }
-        Some(TurnCredentials {
-            available: true,
-            provider: Some("byo-turn".to_string()),
-            ttl: 3600,
-            udp_urls: urls,
-            username: user.to_string(),
-            credential: cred.to_string(),
-            error: None,
-        })
-    }
+        let ep = self.endpoint.trim();
+        if ep.is_empty() {
+            return TurnResolveMode::Disabled;
+        }
 
-    pub fn parse_cf_ice_servers_json(raw: &[u8]) -> Option<TurnCredentials> {
-        let val: serde_json::Value = serde_json::from_slice(raw).ok()?;
-        let servers = val.get("iceServers")?.as_array()?;
-        for entry in servers {
-            let Some(username) = entry.get("username").and_then(|x| x.as_str()) else {
-                continue;
-            };
-            let Some(credential) = entry.get("credential").and_then(|x| x.as_str()) else {
-                continue;
-            };
-            let Some(urls_arr) = entry.get("urls").and_then(|x| x.as_array()) else {
-                continue;
-            };
-            let mut udp_urls = Vec::new();
-            for u in urls_arr.iter().filter_map(|x| x.as_str()) {
-                if u.starts_with("turn:") && !u.contains("transport=tcp") {
-                    let clean = u.strip_prefix("turn:").unwrap_or(u).split('?').next().unwrap_or("");
-                    if !clean.is_empty() {
-                        udp_urls.push(clean.to_string());
-                    }
+        // 1. Raw WebRTC iceServers JSON object or array
+        if ep.starts_with('{') || ep.starts_with('[') {
+            return TurnCredentials::from_ice_servers_json(ep.as_bytes())
+                .map_or(TurnResolveMode::Disabled, TurnResolveMode::Direct);
+        }
+
+        // 2. Generic HTTP/HTTPS JSON credential endpoint
+        let is_http = ep.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+            || ep.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+        if is_http {
+            let host_non_empty = ep
+                .split_once("://")
+                .and_then(|(_, rest)| rest.split('/').next())
+                .is_some_and(|h| !h.is_empty());
+            if !host_non_empty || ep.chars().any(char::is_whitespace) {
+                return TurnResolveMode::Disabled;
+            }
+            let tok = self.secret.trim();
+            return if tok.is_empty() {
+                TurnResolveMode::HttpGet { url: ep.to_string() }
+            } else {
+                TurnResolveMode::HttpPostBearer {
+                    url: ep.to_string(),
+                    bearer_token: tok.to_string(),
+                    body: br#"{"ttl":86400}"#,
                 }
+            };
+        }
+
+        // 3. Shared-secret HMAC-SHA1 TTL URI: turn-secret:SECRET@host:3478
+        if ep.get(..12).is_some_and(|s| s.eq_ignore_ascii_case("turn-secret:")) {
+            let rest = ep[12..].trim_start_matches("//").trim();
+            let (shared_secret, hosts_str) = match rest.split_once('@') {
+                Some((s, h)) => (s.trim(), h.trim()),
+                None => (self.secret.trim(), rest),
+            };
+            if shared_secret.is_empty() {
+                return TurnResolveMode::Disabled;
             }
+            let udp_urls: Vec<String> = hosts_str
+                .split(',')
+                .filter_map(normalize_turn_host_port)
+                .collect();
             if udp_urls.is_empty() {
-                udp_urls.push("turn.cloudflare.com:3478".to_string());
-                udp_urls.push("turn.cloudflare.com:53".to_string());
+                return TurnResolveMode::Disabled;
             }
-            return Some(TurnCredentials {
-                available: true,
-                provider: Some("byo-cloudflare".to_string()),
-                ttl: 3600,
+            let expiry = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                + 86_400;
+            let tag = if self.username.trim().is_empty() {
+                "lantern"
+            } else {
+                self.username.trim()
+            };
+            let uname = format!("{expiry}:{tag}");
+            let cred = base64_encode(&hmac_sha1(shared_secret.as_bytes(), uname.as_bytes()));
+            return TurnResolveMode::Direct(TurnCredentials {
                 udp_urls,
-                username: username.to_string(),
-                credential: credential.to_string(),
-                error: None,
+                username: uname,
+                credential: cred,
             });
         }
-        None
+
+        // 4. Direct RFC 5766 UDP TURN URI(s): turn:host:3478 or turn:user:pass@host:3478
+        let mut embedded_user: Option<String> = None;
+        let mut embedded_pass: Option<String> = None;
+        let mut udp_urls = Vec::new();
+        for raw_part in ep.split(',') {
+            let part = raw_part.trim();
+            if part.is_empty() || part.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("turns:")) {
+                continue;
+            }
+            let without_scheme = if part.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("turn:")) {
+                &part[5..]
+            } else {
+                part
+            };
+            let without_slashes = without_scheme.trim_start_matches("//");
+            let host_part = if let Some((creds_part, host_rest)) = without_slashes.split_once('@') {
+                if embedded_user.is_none() {
+                    if let Some((u, p)) = creds_part.split_once(':') {
+                        if !u.trim().is_empty() && !p.trim().is_empty() {
+                            embedded_user = Some(u.trim().to_string());
+                            embedded_pass = Some(p.trim().to_string());
+                        }
+                    }
+                }
+                host_rest
+            } else {
+                without_slashes
+            };
+            if let Some(norm) = normalize_turn_host_port(host_part) {
+                udp_urls.push(norm);
+            }
+        }
+
+        let uname = embedded_user.unwrap_or_else(|| self.username.trim().to_string());
+        let pass = embedded_pass.unwrap_or_else(|| self.secret.trim().to_string());
+        if udp_urls.is_empty() || uname.is_empty() || pass.is_empty() {
+            TurnResolveMode::Disabled
+        } else {
+            TurnResolveMode::Direct(TurnCredentials {
+                udp_urls,
+                username: uname,
+                credential: pass,
+            })
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        !self.relay_enabled() || !matches!(self.resolve_mode(), TurnResolveMode::Disabled)
+    }
+
+    pub fn connection_failure_message(&self) -> &'static str {
+        if self.relay_enabled() {
+            "Không kết nối được P2P hoặc TURN đã cấu hình. Kiểm tra lại địa chỉ TURN/API và thông tin truy cập trên cả hai thiết bị."
+        } else {
+            "Không kết nối trực tiếp được (NAT/tường lửa chặn). Hãy vào Cài đặt → Nhập cấu hình TURN trên cả hai thiết bị."
+        }
     }
 }
 
@@ -535,23 +678,26 @@ fn parse_stun_message(pkt: &[u8]) -> Option<ParsedStunMsg> {
 }
 
 fn normalize_turn_host_port(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let raw = raw.trim();
+    let endpoint = raw.strip_prefix("turn:").unwrap_or(raw);
+    let (host_port, query) = endpoint
+        .split_once('?')
+        .unwrap_or((endpoint, "transport=udp"));
+    if !query.eq_ignore_ascii_case("transport=udp") {
         return None;
     }
-    let without_scheme = trimmed
-        .strip_prefix("turn:")
-        .or_else(|| trimmed.strip_prefix("turns:"))
-        .unwrap_or(trimmed);
-    let host_port = without_scheme.split('?').next()?.trim();
-    if host_port.is_empty() {
+    let (host, port) = match host_port.split_once(':') {
+        Some((host, port)) => (host, port.parse::<u16>().ok().filter(|port| *port > 0)?),
+        None => (host_port, 3478),
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte))
+    {
         return None;
     }
-    if host_port.contains(':') {
-        Some(host_port.to_string())
-    } else {
-        Some(format!("{host_port}:3478"))
-    }
+    Some(format!("{host}:{port}"))
 }
 
 async fn stun_udp_rpc(
@@ -1018,7 +1164,7 @@ pub async fn probe_udp_path(
     }
 }
 
-/// Decides whether Cloudflare TURN Relay should replace Direct P2P for cross-region paths.
+/// Decides whether a TURN relay should replace Direct P2P for cross-region paths.
 pub fn should_prefer_turn(p2p: &PathProbeStats, turn: &PathProbeStats) -> bool {
     if turn.received == 0 {
         return false;
@@ -1388,44 +1534,152 @@ mod tests {
     }
 
     #[test]
-    fn turn_config_defaults_byo_and_cf_json_parsing() {
-        let def = TurnConfig::default();
-        assert!(!def.smart_probe_enabled);
-        assert_eq!(def.effective_turn_bitrate_cap(), DEFAULT_TURN_MAX_BITRATE_KBPS);
-        assert!(def.cf_generate_url().is_none());
-        assert!(def.custom_turn_credentials().is_none());
+    fn direct_mode_skips_turn_and_resolves_vendor_agnostic_inputs() {
+        let default = TurnConfig::default();
+        assert!(!default.relay_enabled());
+        assert!(default.is_valid());
+        assert_eq!(default.resolve_mode(), TurnResolveMode::Disabled);
 
-        let custom = TurnConfig {
-            custom_urls: " turn:relay1.example.com:3478 , stun2.example.com:5349 ".to_string(),
-            custom_username: "alice".to_string(),
-            custom_credential: "secret".to_string(),
-            turn_max_bitrate_kbps: 1500,
-            smart_probe_enabled: true,
+        // Legacy fields still deserialize cleanly via serde aliases
+        let legacy = r#"{
+            "custom_urls":"relay.example.com:3478",
+            "custom_username":"alice",
+            "custom_credential":"password"
+        }"#;
+        let mut config: TurnConfig = serde_json::from_str(legacy).unwrap();
+        assert!(config.relay_enabled());
+        assert!(config.is_valid());
+        assert_eq!(
+            config.resolve_mode(),
+            TurnResolveMode::Direct(TurnCredentials {
+                udp_urls: vec!["relay.example.com:3478".to_string()],
+                username: "alice".to_string(),
+                credential: "password".to_string(),
+            })
+        );
+
+        config.enabled = Some(false);
+        assert!(config.is_valid());
+        assert_eq!(config.resolve_mode(), TurnResolveMode::Disabled);
+
+        // turn:user:pass@host:port inline URI
+        let inline_uri = TurnConfig {
+            enabled: Some(true),
+            endpoint: "turn:alice:s3cr3t@relay.example.com:3478?transport=udp".to_string(),
             ..Default::default()
         };
-        let creds = custom.custom_turn_credentials().expect("custom TURN parses");
-        assert_eq!(creds.udp_urls.len(), 2);
-        assert_eq!(creds.username, "alice");
-        assert_eq!(custom.effective_turn_bitrate_cap(), 1500);
+        assert!(inline_uri.is_valid());
+        assert_eq!(
+            inline_uri.resolve_mode(),
+            TurnResolveMode::Direct(TurnCredentials {
+                udp_urls: vec!["relay.example.com:3478".to_string()],
+                username: "alice".to_string(),
+                credential: "s3cr3t".to_string(),
+            })
+        );
 
-        let cf_json = br#"{
-            "iceServers": [
-                {"urls": ["stun:stun.cloudflare.com:3478"]},
-                {
-                    "urls": [
-                        "turn:turn.cloudflare.com:3478?transport=udp",
-                        "turn:turn.cloudflare.com:53?transport=udp",
-                        "turn:turn.cloudflare.com:3478?transport=tcp"
-                    ],
-                    "username": "u123",
-                    "credential": "c456"
-                }
-            ]
-        }"#;
-        let parsed = TurnConfig::parse_cf_ice_servers_json(cf_json).expect("parses CF JSON");
-        assert_eq!(parsed.provider.as_deref(), Some("byo-cloudflare"));
-        assert_eq!(parsed.udp_urls, vec!["turn.cloudflare.com:3478", "turn.cloudflare.com:53"]);
-        assert_eq!(parsed.username, "u123");
-        assert_eq!(parsed.credential, "c456");
+        // turn-secret:SECRET@host:port generates valid HMAC-SHA1 TTL credentials
+        let shared_secret = TurnConfig {
+            enabled: Some(true),
+            endpoint: "turn-secret:mysecret@relay.example.com:3478".to_string(),
+            username: "pc1".to_string(),
+            ..Default::default()
+        };
+        assert!(shared_secret.is_valid());
+        match shared_secret.resolve_mode() {
+            TurnResolveMode::Direct(creds) => {
+                assert_eq!(creds.udp_urls, ["relay.example.com:3478"]);
+                assert!(creds.username.ends_with(":pc1"));
+                assert_eq!(creds.credential.len(), 28); // 20-byte SHA1 base64 encoded
+                assert!(creds.credential.ends_with('='));
+            }
+            other => panic!("expected Direct HMAC credentials, got {other:?}"),
+        }
+
+        // Direct JSON iceServers pasted into endpoint
+        let raw_json = TurnConfig {
+            enabled: Some(true),
+            endpoint: r#"{"iceServers":[{"urls":["turn:relay.example.com:3478"],"username":"u1","credential":"p1"}]}"#.to_string(),
+            ..Default::default()
+        };
+        assert!(raw_json.is_valid());
+        assert_eq!(
+            raw_json.resolve_mode(),
+            TurnResolveMode::Direct(TurnCredentials {
+                udp_urls: vec!["relay.example.com:3478".to_string()],
+                username: "u1".to_string(),
+                credential: "p1".to_string(),
+            })
+        );
+
+        // Generic HTTP URL: GET when secret empty, POST+Bearer when secret present
+        let http_get = TurnConfig {
+            enabled: Some(true),
+            endpoint: "https://turn.example.com/ice?apiKey=abc".to_string(),
+            ..Default::default()
+        };
+        assert!(http_get.is_valid());
+        assert_eq!(
+            http_get.resolve_mode(),
+            TurnResolveMode::HttpGet {
+                url: "https://turn.example.com/ice?apiKey=abc".to_string(),
+            }
+        );
+
+        let http_post = TurnConfig {
+            enabled: Some(true),
+            endpoint: "https://turn.example.com/keys/123/generate-ice-servers".to_string(),
+            secret: "tok_xyz".to_string(),
+            ..Default::default()
+        };
+        assert!(http_post.is_valid());
+        assert_eq!(
+            http_post.resolve_mode(),
+            TurnResolveMode::HttpPostBearer {
+                url: "https://turn.example.com/keys/123/generate-ice-servers".to_string(),
+                bearer_token: "tok_xyz".to_string(),
+                body: br#"{"ttl":86400}"#,
+            }
+        );
+
+        // Missing credentials for static host should fail validation
+        let incomplete = TurnConfig {
+            enabled: Some(true),
+            endpoint: "relay.example.com:3478".to_string(),
+            ..Default::default()
+        };
+        assert!(!incomplete.is_valid());
+    }
+
+    #[test]
+    fn paste_keeps_udp_turn_urls_and_their_credentials() {
+        let pasted = br#"{"iceServers": [
+            {"urls": "stun:stun.example.com:3478"},
+            {"urls": ["turns:relay.example.com:5349", "turn:relay.example.com:80?transport=tcp"],
+             "username": "wrong", "credential": "wrong"},
+            {"urls": ["turn:relay.example.com:3478?transport=udp", "turn:backup.example.com"],
+             "username": "alice", "credential": "password"}
+        ]}"#;
+        let imported = TurnCredentials::from_ice_servers_json(pasted).unwrap();
+        assert_eq!(
+            imported.udp_urls,
+            ["relay.example.com:3478", "backup.example.com:3478"]
+        );
+        assert_eq!(imported.username, "alice");
+        assert_eq!(imported.credential, "password");
+
+        let entry =
+            br#"{"urls":"turn:relay.example.com:3478","username":"alice","credential":"password"}"#;
+        assert!(TurnCredentials::from_ice_servers_json(entry).is_some());
+        let array = format!("[{}]", std::str::from_utf8(entry).unwrap());
+        assert!(TurnCredentials::from_ice_servers_json(array.as_bytes()).is_some());
+        assert!(TurnCredentials::from_ice_servers_json(
+            br#"{"urls":"turn:example.com","username":"missing-password"}"#
+        )
+        .is_none());
+        assert!(TurnCredentials::from_ice_servers_json(
+            br#"{"urls":"turns:example.com","username":"u","credential":"p"}"#
+        )
+        .is_none());
     }
 }
