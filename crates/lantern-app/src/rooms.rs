@@ -20,8 +20,8 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use crate::wan_tunnel::{
     build_lp_packet, decrypt_udp_packet, derive_room_p2p_key, encrypt_udp_packet,
     gather_udp_candidates, is_local_coord, RemoteWsMsg, UdpFrameReassembler, DIR_CLIENT_TO_HOST,
-    DIR_HOST_TO_CLIENT, LP_HEADER_LEN, LP_MAGIC, MAX_UDP_CHUNK_PAYLOAD, PKT_CTRL, PKT_KEEPALIVE,
-    PKT_MEDIA,
+    DIR_HOST_TO_CLIENT, LP_HEADER_LEN, LP_MAGIC, MAX_UDP_CHUNK_PAYLOAD, PKT_CTRL, PKT_FEC,
+    PKT_KEEPALIVE, PKT_MEDIA,
 };
 use crate::ws::{handle_browser_cmd, origin_matches_host, read_ws_frame, write_ws_frame};
 use crate::ws_client::{connect_ws, WsClientReader, WsMsg};
@@ -1165,8 +1165,13 @@ fn spawn_room_mesh_peer(
                                     }
                                 }
                             }
-                        } else if pt.len() >= LP_HEADER_LEN && &pt[..2] == LP_MAGIC && pt[2] == PKT_MEDIA {
-                            if let Some(frame_bytes) = reasm.push_media_chunk(&pt) {
+                        } else if pt.len() >= LP_HEADER_LEN && &pt[..2] == LP_MAGIC && (pt[2] == PKT_MEDIA || pt[2] == PKT_FEC) {
+                            let frame_opt = if pt[2] == PKT_MEDIA {
+                                reasm.push_media_chunk(&pt)
+                            } else {
+                                reasm.push_fec_chunk(&pt)
+                            };
+                            if let Some(frame_bytes) = frame_opt {
                                 if frame_bytes.len() > 12 {
                                     let kind = frame_bytes[0];
                                     let flags = frame_bytes[1];
