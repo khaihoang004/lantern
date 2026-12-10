@@ -220,7 +220,16 @@ class MainActivity : ComponentActivity() {
         )
 
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            MaterialTheme(
+                colorScheme = darkColorScheme(
+                    background = Color(0xFF0E1117),
+                    surface = Color(0xFF161B22),
+                    surfaceVariant = Color(0xFF21262D),
+                    onBackground = Color(0xFFF0F6FC),
+                    onSurface = Color(0xFFF0F6FC),
+                    onSurfaceVariant = Color(0xFF8B949E),
+                ),
+            ) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = Color(0xFF0E1117),
@@ -822,7 +831,7 @@ class MainActivity : ComponentActivity() {
 
                 when (activeTab) {
                     ConsoleTab.CONNECT -> {
-                        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22))) {
+                        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22), contentColor = Color(0xFFF0F6FC))) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Text("Tham gia Kết nối 1-1 hoặc Phòng họp", fontWeight = FontWeight.SemiBold)
                                 Text(
@@ -942,7 +951,7 @@ class MainActivity : ComponentActivity() {
                                 Text(statusTextState.value, fontSize = 13.sp, color = Color(0xFF8B949E))
                             }
                         }
-                        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22))) {
+                        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22), contentColor = Color(0xFFF0F6FC))) {
                             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text("Phân biệt 2 chế độ trên Lantern", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                                 Text(
@@ -959,7 +968,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     ConsoleTab.ROOM -> {
-                        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22))) {
+                        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22), contentColor = Color(0xFFF0F6FC))) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Text("Tạo Phòng họp (Nhiều người · Mic · Cam · Chat)", fontWeight = FontWeight.SemiBold)
                                 Text(

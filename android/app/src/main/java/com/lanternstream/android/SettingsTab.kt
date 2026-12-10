@@ -38,7 +38,7 @@ internal fun SettingsTabContent(
     onSaveTurnConfig: () -> Boolean,
 ) {
     val context = LocalContext.current
-    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22))) {
+    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22), contentColor = Color(0xFFF0F6FC))) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("Cấu hình Chất lượng & Kết nối", fontWeight = FontWeight.SemiBold)
             OutlinedTextField(
@@ -71,7 +71,7 @@ internal fun SettingsTabContent(
             }
         }
     }
-    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22))) {
+    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22), contentColor = Color(0xFFF0F6FC))) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("Nhập cấu hình TURN", fontWeight = FontWeight.SemiBold)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -173,7 +173,7 @@ internal fun SettingsTabContent(
             }
         }
     }
-    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22))) {
+    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22), contentColor = Color(0xFFF0F6FC))) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("Thông tin ứng dụng", fontWeight = FontWeight.SemiBold)
             Text(
