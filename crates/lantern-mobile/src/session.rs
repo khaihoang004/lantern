@@ -344,7 +344,7 @@ async fn run_create_room(
         "room_mode": params.room_mode,
         "host_name": host_name,
         "access_pin": params.pin,
-        "allow_anyone_share": true,
+        "allow_anyone_share": params.room_mode.as_str() != "present",
     })
     .to_string();
 

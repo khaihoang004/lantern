@@ -21,9 +21,42 @@ enum NavTab {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ShareModeChoice {
-    RemoteControl,
-    Present,
-    Meeting,
+    DirectRemoteControl,
+    DirectViewOnly,
+    MeetingRoom,
+    PresentationRoom,
+}
+
+impl ShareModeChoice {
+    fn is_multi_room(self) -> bool {
+        matches!(self, Self::MeetingRoom | Self::PresentationRoom)
+    }
+
+    fn summary_vi(self) -> &'static str {
+        match self {
+            Self::DirectRemoteControl => {
+                "Kết nối riêng 1-1 có chuột, bàn phím & âm thanh máy. Có PIN 6 số & vé mời 1 lần."
+            }
+            Self::DirectViewOnly => {
+                "Chia sẻ riêng màn hình cho 1 người xem (không điều khiển). Độ trễ thấp nhất."
+            }
+            Self::MeetingRoom => {
+                "Phòng họp nhiều người (Mic, Camera, Chat). Mọi người đều có thể bật Mic/Cam và chia sẻ màn hình."
+            }
+            Self::PresentationRoom => {
+                "Phòng trình chiếu nhiều người (có Mic, Camera, Chat). Mặc định chỉ Chủ phòng chia sẻ màn hình."
+            }
+        }
+    }
+
+    fn start_button_label(self) -> &'static str {
+        match self {
+            Self::DirectRemoteControl => "▶ Bắt đầu chia sẻ 1-1 (Cho điều khiển)",
+            Self::DirectViewOnly => "▶ Bắt đầu chia sẻ 1-1 (Chỉ xem)",
+            Self::MeetingRoom => "👥 Mở Phòng họp nhóm",
+            Self::PresentationRoom => "📽 Mở Phòng trình chiếu",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -169,7 +202,11 @@ enum ConsentAction {
 }
 
 enum PendingRoomAction {
-    CreateQuick,
+    CreateQuick {
+        room_mode: String,
+        allow_anyone_share: bool,
+        title: String,
+    },
     CreateCustom,
     JoinRoom {
         room_code: String,
@@ -391,7 +428,7 @@ impl LanternDesktopApp {
             evt_rx,
             tab: NavTab::Connect,
             dark_mode: true,
-            share_mode: ShareModeChoice::RemoteControl,
+            share_mode: ShareModeChoice::DirectRemoteControl,
             capture_source: CaptureSourceChoice::FullScreen,
             host_quality: QuickQualityChoice::Auto,
             viewer_quality: QuickQualityChoice::Balanced720,
@@ -1120,11 +1157,19 @@ impl LanternDesktopApp {
         let pin = entry.pin.trim().to_string();
         let auto_share = entry.auto_share;
         match entry.action {
-            PendingRoomAction::CreateQuick => {
+            PendingRoomAction::CreateQuick {
+                room_mode,
+                allow_anyone_share,
+                title,
+            } => {
                 if !display_name.is_empty() {
                     self.room_create_name = display_name;
                 }
-                self.host_status = "Đang tạo Phòng họp...".into();
+                self.host_status = if room_mode == "present" {
+                    "Đang tạo Phòng trình chiếu...".into()
+                } else {
+                    "Đang tạo Phòng họp...".into()
+                };
                 let cap_src = self.capture_source.as_api_str();
                 let hq = self.host_quality.as_preset_str();
                 self.call_api("POST", "/api/host/capture-source".into(), Some(serde_json::json!({ "source": cap_src })), |_, _| {});
@@ -1134,8 +1179,9 @@ impl LanternDesktopApp {
                     "/api/rooms/create".into(),
                     Some(serde_json::json!({
                         "coord_url": self.coord_url_input.trim(),
-                        "room_mode": "meeting",
-                        "allow_anyone_share": true,
+                        "title": title,
+                        "room_mode": room_mode,
+                        "allow_anyone_share": allow_anyone_share,
                         "display_name": name_val,
                     })),
                     move |res, tx| match res {
@@ -1748,7 +1794,7 @@ impl LanternDesktopApp {
                 ui.label(format!("v{}", env!("CARGO_PKG_VERSION")));
                 ui.separator();
                 for (tab, lbl) in [
-                    (NavTab::Connect, "Kết nối nhanh"),
+                    (NavTab::Connect, "Trang chủ"),
                     (NavTab::Rooms, "Phòng họp"),
                     (NavTab::Devices, "Thiết bị & Tailscale"),
                     (NavTab::Dashboard, "Dashboard"),
@@ -1826,14 +1872,43 @@ impl LanternDesktopApp {
         ui.columns(2, |cols| {
             // Left: Share / Host
             cols[0].group(|ui| {
-                ui.heading("Chia sẻ & Phát màn hình (Host)");
-                ui.label("Chọn chế độ rồi bấm 1 chạm — không cần đăng nhập.");
-                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.share_mode, ShareModeChoice::RemoteControl, "🖱 Điều khiển từ xa");
-                    ui.selectable_value(&mut self.share_mode, ShareModeChoice::Present, "📽 Trình chiếu (Chỉ xem)");
-                    ui.selectable_value(&mut self.share_mode, ShareModeChoice::Meeting, "👥 Tạo Phòng họp");
+                    ui.heading("Bắt đầu chia sẻ hoặc Tạo phòng");
+                    if host_running {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.colored_label(egui::Color32::from_rgb(63, 185, 80), "⚡ Đang phát 1-1");
+                        });
+                    }
                 });
+                ui.label("Chọn đúng chế độ — kết nối riêng 1-1 hoặc Phòng nhiều người (không cần đăng nhập).");
+                ui.add_space(6.0);
+                ui.add_enabled_ui(!host_running, |ui| {
+                    ui.group(|ui| {
+                        ui.strong("⚡ Kết nối riêng 1-1 (1 người · Độ trễ thấp nhất)");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(&mut self.share_mode, ShareModeChoice::DirectRemoteControl, "🖱 Điều khiển từ xa");
+                            ui.selectable_value(&mut self.share_mode, ShareModeChoice::DirectViewOnly, "👁 Chỉ xem màn hình");
+                        });
+                        ui.small("Dùng để điều khiển máy tính hoặc chia sẻ nhanh cho 1 người. Không có phòng Mic/Cam/Chat.");
+                    });
+                    ui.add_space(4.0);
+                    ui.group(|ui| {
+                        ui.strong("👥 Phòng nhiều người (Mic · Camera · Chat)");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(&mut self.share_mode, ShareModeChoice::MeetingRoom, "👥 Phòng họp nhóm");
+                            ui.selectable_value(&mut self.share_mode, ShareModeChoice::PresentationRoom, "📽 Trình chiếu nhiều người");
+                        });
+                        ui.small("Trình chiếu nhiều người là một chế độ của Phòng họp — nhiều người xem, có Mic/Cam/Chat.");
+                    });
+                });
+                ui.add_space(4.0);
+                let info_color = if self.dark_mode {
+                    egui::Color32::from_rgb(88, 166, 255)
+                } else {
+                    egui::Color32::from_rgb(9, 105, 218)
+                };
+                ui.colored_label(info_color, format!("ℹ {}", self.share_mode.summary_vi()));
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label("Nguồn phát:");
                     let prev_src = self.capture_source;
@@ -1868,59 +1943,89 @@ impl LanternDesktopApp {
                         self.call_api("POST", "/api/host/quality".into(), Some(serde_json::json!({ "preset": preset })), |_, _| {});
                     }
                 });
-                let mut allow_audio = snap
-                    .get("policy")
-                    .and_then(|p| p.get("allow_audio"))
-                    .and_then(|x| x.as_bool())
-                    .unwrap_or(true);
-                if ui.checkbox(&mut allow_audio, "🔊 Phát âm thanh hệ thống (Audio)").changed() {
-                    let mut pol = self.state.policy.lock().unwrap().clone();
-                    pol.allow_audio = allow_audio;
-                    pol.save();
-                    *self.state.policy.lock().unwrap() = pol;
-                    self.refresh_state();
+                if !self.share_mode.is_multi_room() {
+                    let mut allow_audio = snap
+                        .get("policy")
+                        .and_then(|p| p.get("allow_audio"))
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(true);
+                    if ui.checkbox(&mut allow_audio, "🔊 Phát âm thanh hệ thống (Audio)").changed() {
+                        let mut pol = self.state.policy.lock().unwrap().clone();
+                        pol.allow_audio = allow_audio;
+                        pol.save();
+                        *self.state.policy.lock().unwrap() = pol;
+                        self.refresh_state();
+                    }
+                } else {
+                    ui.small("💡 Bấm nút bên dưới sẽ mở hộp thoại chọn Tên hiển thị, Micro & Camera trước khi vào phòng.");
                 }
                 ui.add_space(6.0);
                 if !host_running {
-                    if ui.button("▶ Bắt đầu chia sẻ").clicked() {
-                        if self.share_mode == ShareModeChoice::Meeting {
-                            let display_name = self.default_room_display_name(&self.room_create_name);
-                            self.open_room_prejoin(PendingRoomEntry {
-                                action: PendingRoomAction::CreateQuick,
-                                display_name,
-                                pin: String::new(),
-                                auto_share: true,
-                            });
-                        } else {
-                            let mode_str = if self.share_mode == ShareModeChoice::Present {
-                                "present"
-                            } else {
-                                "remote_control"
-                            };
-                            let cap_src = self.capture_source.as_api_str();
-                            let hq = self.host_quality.as_preset_str();
-                            self.host_status = "Đang khởi động Host & đăng ký mã 9 số...".into();
-                            self.call_api(
-                                "POST",
-                                "/api/host/quick-share".into(),
-                                Some(serde_json::json!({
-                                    "synthetic": false,
-                                    "room_mode": mode_str,
-                                    "capture_source": cap_src,
-                                    "quality": hq,
-                                })),
-                                |res, tx| {
-                                    let msg = match res {
-                                        Ok(v) => format!(
-                                            "Sẵn sàng · Mã P2P: {} · PIN: {}",
-                                            v["deviceCode"].as_str().unwrap_or("---"),
-                                            v["accessPin"].as_str().unwrap_or("------")
-                                        ),
-                                        Err(e) => e,
-                                    };
-                                    let _ = tx.send(UiEvent::StatusMsg("host".into(), msg));
-                                },
-                            );
+                    if ui
+                        .add(
+                            egui::Button::new(self.share_mode.start_button_label())
+                                .min_size(egui::vec2(260.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        match self.share_mode {
+                            ShareModeChoice::MeetingRoom => {
+                                let display_name = self.default_room_display_name(&self.room_create_name);
+                                self.open_room_prejoin(PendingRoomEntry {
+                                    action: PendingRoomAction::CreateQuick {
+                                        room_mode: "meeting".into(),
+                                        allow_anyone_share: true,
+                                        title: "Phòng họp nhóm".into(),
+                                    },
+                                    display_name,
+                                    pin: String::new(),
+                                    auto_share: false,
+                                });
+                            }
+                            ShareModeChoice::PresentationRoom => {
+                                let display_name = self.default_room_display_name(&self.room_create_name);
+                                self.open_room_prejoin(PendingRoomEntry {
+                                    action: PendingRoomAction::CreateQuick {
+                                        room_mode: "present".into(),
+                                        allow_anyone_share: false,
+                                        title: "Phòng trình chiếu".into(),
+                                    },
+                                    display_name,
+                                    pin: String::new(),
+                                    auto_share: true,
+                                });
+                            }
+                            ShareModeChoice::DirectRemoteControl | ShareModeChoice::DirectViewOnly => {
+                                let mode_str = if self.share_mode == ShareModeChoice::DirectViewOnly {
+                                    "present"
+                                } else {
+                                    "remote_control"
+                                };
+                                let cap_src = self.capture_source.as_api_str();
+                                let hq = self.host_quality.as_preset_str();
+                                self.host_status = "Đang khởi động Host 1-1 & đăng ký mã 9 số...".into();
+                                self.call_api(
+                                    "POST",
+                                    "/api/host/quick-share".into(),
+                                    Some(serde_json::json!({
+                                        "synthetic": false,
+                                        "room_mode": mode_str,
+                                        "capture_source": cap_src,
+                                        "quality": hq,
+                                    })),
+                                    |res, tx| {
+                                        let msg = match res {
+                                            Ok(v) => format!(
+                                                "Sẵn sàng · Mã P2P: {} · PIN: {}",
+                                                v["deviceCode"].as_str().unwrap_or("---"),
+                                                v["accessPin"].as_str().unwrap_or("------")
+                                            ),
+                                            Err(e) => e,
+                                        };
+                                        let _ = tx.send(UiEvent::StatusMsg("host".into(), msg));
+                                    },
+                                );
+                            }
                         }
                     }
                 } else {
@@ -2018,8 +2123,8 @@ impl LanternDesktopApp {
 
             // Right: Smart Join
             cols[1].group(|ui| {
-                ui.heading("Vào nhanh bằng Mã (Không cần đăng nhập)");
-                ui.label("Tự nhận diện Phòng họp, Trình chiếu hoặc Hỗ trợ từ xa.");
+                ui.heading("Tham gia bằng Mã / Link mời");
+                ui.label("Dùng chung cho cả Kết nối 1-1 lẫn Phòng họp / Trình chiếu — app tự nhận diện.");
                 ui.add_space(6.0);
                 ui.label("Dán dòng mời (lantern://...), Mã 9 số hoặc IP:");
                 let target_resp = ui.add(
@@ -2149,17 +2254,42 @@ impl LanternDesktopApp {
                 ui.label("Tên phòng:");
                 ui.text_edit_singleline(&mut self.room_create_title);
                 ui.label("Chế độ phòng:");
+                let prev_mode = self.room_create_mode.clone();
                 egui::ComboBox::from_id_salt("room_mode_cb")
                     .selected_text(match self.room_create_mode.as_str() {
-                        "present" => "Trình chiếu (Chỉ xem)",
-                        "remote_control" => "Hỗ trợ kỹ thuật (Cho điều khiển)",
-                        _ => "Phòng họp (ai cũng có thể chiếu · Chỉ xem)",
+                        "present" => "📽 Trình chiếu nhiều người (Chỉ chủ phòng chia sẻ · Mic/Cam/Chat)",
+                        "remote_control" => "🖱 Phòng hỗ trợ kỹ thuật (Cho phép điều khiển từ xa)",
+                        _ => "👥 Phòng họp nhóm (Ai cũng chia sẻ màn hình · Mic/Cam/Chat)",
                     })
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.room_create_mode, "meeting".into(), "Phòng họp (ai cũng có thể chiếu · Chỉ xem)");
-                        ui.selectable_value(&mut self.room_create_mode, "present".into(), "Trình chiếu (Chỉ xem)");
-                        ui.selectable_value(&mut self.room_create_mode, "remote_control".into(), "Hỗ trợ kỹ thuật (Cho điều khiển)");
+                        ui.selectable_value(
+                            &mut self.room_create_mode,
+                            "meeting".into(),
+                            "👥 Phòng họp nhóm (Ai cũng chia sẻ màn hình · Mic/Cam/Chat)",
+                        );
+                        ui.selectable_value(
+                            &mut self.room_create_mode,
+                            "present".into(),
+                            "📽 Trình chiếu nhiều người (Chỉ chủ phòng chia sẻ · Mic/Cam/Chat)",
+                        );
+                        ui.selectable_value(
+                            &mut self.room_create_mode,
+                            "remote_control".into(),
+                            "🖱 Phòng hỗ trợ kỹ thuật (Cho phép điều khiển từ xa)",
+                        );
                     });
+                if self.room_create_mode != prev_mode {
+                    match self.room_create_mode.as_str() {
+                        "present" => self.room_create_anyone = false,
+                        "meeting" => self.room_create_anyone = true,
+                        _ => {}
+                    }
+                }
+                ui.small(match self.room_create_mode.as_str() {
+                    "present" => "Nhiều người cùng xem & bật Mic/Cam/Chat; mặc định chỉ Chủ phòng chia sẻ màn hình.",
+                    "remote_control" => "Phòng nhiều người hỗ trợ kỹ thuật — Chủ phòng có thể cấp quyền điều khiển máy.",
+                    _ => "Mọi thành viên đều bình đẳng: bật Mic/Cam, Chat và tự chia sẻ màn hình.",
+                });
                 ui.label("PIN (bỏ trống = phòng mở):");
                 ui.text_edit_singleline(&mut self.room_create_pin);
                 ui.label("Tên hiển thị của bạn:");
@@ -3370,7 +3500,14 @@ impl LanternDesktopApp {
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     match &entry.action {
-                        PendingRoomAction::CreateQuick | PendingRoomAction::CreateCustom => {
+                        PendingRoomAction::CreateQuick { room_mode, .. } => {
+                            if room_mode == "present" {
+                                ui.label("Tạo Phòng trình chiếu nhiều người — xác nhận tên hiển thị và Mic/Camera trước khi vào.");
+                            } else {
+                                ui.label("Tạo Phòng họp nhóm mới — xác nhận tên hiển thị và Mic/Camera trước khi vào.");
+                            }
+                        }
+                        PendingRoomAction::CreateCustom => {
                             ui.label("Tạo phòng họp mới — xác nhận tên hiển thị và thiết bị trước khi vào.");
                         }
                         PendingRoomAction::JoinRoom {
@@ -3498,7 +3635,7 @@ impl LanternDesktopApp {
 
                     if matches!(
                         entry.action,
-                        PendingRoomAction::CreateQuick | PendingRoomAction::CreateCustom
+                        PendingRoomAction::CreateQuick { .. } | PendingRoomAction::CreateCustom
                     ) {
                         ui.add_space(4.0);
                         ui.checkbox(&mut entry.auto_share, "🖥 Chia sẻ màn hình ngay khi vào phòng");
@@ -3506,7 +3643,7 @@ impl LanternDesktopApp {
 
                     ui.add_space(8.0);
                     let ok_label = match entry.action {
-                        PendingRoomAction::CreateQuick | PendingRoomAction::CreateCustom => "🚀 Tạo & Vào phòng",
+                        PendingRoomAction::CreateQuick { .. } | PendingRoomAction::CreateCustom => "🚀 Tạo & Vào phòng",
                         PendingRoomAction::JoinRoom { .. } => "✅ Vào phòng ngay",
                     };
                     ui.horizontal(|ui| {
