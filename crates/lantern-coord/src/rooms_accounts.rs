@@ -1017,6 +1017,21 @@ async fn process_room_text_cmd(
                     broadcast_room_state(room);
                 }
             }
+            "end_room" if my_role == "owner" => {
+                let notice = serde_json::json!({
+                    "type": "room_closed",
+                    "reason": "Chủ phòng đã kết thúc phòng họp",
+                })
+                .to_string();
+                for (pid, entry) in room.members.drain() {
+                    if pid != member_id {
+                        let _ = entry.tx.try_send(RoomWsMsg::Text(notice.clone()));
+                    }
+                    let _ = entry.tx.try_send(RoomWsMsg::Close(4000, "room_closed".to_string()));
+                }
+                guard.rooms.remove(room_code);
+                return;
+            }
             "request_share" => {
                 let notice = serde_json::json!({
                     "type": "share_request",

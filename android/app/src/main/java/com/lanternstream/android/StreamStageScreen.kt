@@ -131,7 +131,7 @@ internal fun MainActivity.StreamStageScreen() {
 
         if (waitingRoomState.value) {
             Box(Modifier.fillMaxSize().background(Color(0xAA000000)), contentAlignment = Alignment.Center) {
-                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22))) {
+                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22), contentColor = Color(0xFFF0F6FC))) {
                     Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         CircularProgressIndicator()
                         Spacer(Modifier.height(12.dp))
@@ -146,7 +146,7 @@ internal fun MainActivity.StreamStageScreen() {
             val isOwner = myRoomRoleState.value == "owner"
             val canShareNow = isOwner || myRoomRoleState.value == "presenter" || allowAnyoneShareState.value
             Box(Modifier.fillMaxSize().background(Color(0xCC0D1117)), contentAlignment = Alignment.Center) {
-                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22))) {
+                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22), contentColor = Color(0xFFF0F6FC))) {
                     Column(
                         Modifier.padding(22.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -164,12 +164,14 @@ internal fun MainActivity.StreamStageScreen() {
                                 onClick = { toggleMic(!micOnState.value) },
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = if (micOnState.value) Color(0xFF238636) else Color(0xFF30363D),
+                                    contentColor = Color.White,
                                 ),
                             ) { Text(if (micOnState.value) "🎤 Đang bật Mic" else "🎤 Bật Mic") }
                             Button(
                                 onClick = { toggleCamera(!camOnState.value) },
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = if (camOnState.value) Color(0xFF238636) else Color(0xFF30363D),
+                                    contentColor = Color.White,
                                 ),
                             ) { Text(if (camOnState.value) "📷 Đang bật Cam" else "📷 Bật Cam") }
                         }
@@ -187,16 +189,25 @@ internal fun MainActivity.StreamStageScreen() {
                                 modifier = Modifier.fillMaxWidth(),
                             ) { Text("✋ Xin quyền chia sẻ màn hình") }
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(
                                 onClick = {
                                     val link = buildLanternInviteLink(rc, activeRoomPinState.value, coordUrlState.value)
                                     copyText(link, "Đã copy dòng mời — gửi để vào ngay")
                                 },
-                            ) { Text("📋 Copy dòng mời") }
-                            OutlinedButton(onClick = { copyText(rc, "Đã copy mã phòng") }) { Text("Copy mã") }
-                            OutlinedButton(onClick = { stopSession() }) { Text("Rời phòng") }
+                                modifier = Modifier.weight(1.4f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            ) { Text("📋 Copy dòng mời", maxLines = 1, fontSize = 12.sp) }
+                            OutlinedButton(
+                                onClick = { copyText(rc, "Đã copy mã phòng") },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            ) { Text("Copy mã", maxLines = 1, fontSize = 12.sp) }
                         }
+                        OutlinedButton(
+                            onClick = { stopSession() },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("Rời phòng", color = Color(0xFFF85149)) }
                     }
                 }
             }
@@ -232,7 +243,7 @@ internal fun MainActivity.StreamStageScreen() {
                         TextButton(onClick = { showHud = false }) { Text("Ẩn") }
                         Button(
                             onClick = { stopSession() },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDA3633)),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDA3633), contentColor = Color.White),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         ) {
                             Text(

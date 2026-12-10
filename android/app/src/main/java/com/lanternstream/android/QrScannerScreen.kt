@@ -282,7 +282,7 @@ fun QrScannerScreen(
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .padding(bottom = 28.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDA3633)),
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDA3633), contentColor = Color.White),
         ) {
             Text("Đóng camera")
         }
