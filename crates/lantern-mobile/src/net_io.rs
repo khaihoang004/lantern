@@ -257,6 +257,16 @@ pub async fn http_request(
     body: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), String> {
+    http_request_with_headers(method, url, &[], body, timeout).await
+}
+
+pub async fn http_request_with_headers(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>), String> {
     let parsed = parse_url(url)?;
     tokio::time::timeout(timeout, async move {
         let mut stream = open_stream(&parsed).await?;
@@ -264,6 +274,9 @@ pub async fn http_request(
             "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: LanternMobile/0.7\r\nAccept: application/json\r\nConnection: close\r\n",
             parsed.path_and_query, parsed.host_header
         );
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
         if let Some(b) = body {
             req.push_str(&format!(
                 "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",

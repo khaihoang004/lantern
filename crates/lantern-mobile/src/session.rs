@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use lantern_net::punch::{punch_dual_stack_candidates, punch_udp_candidates, DualPunchSuccess, PunchSockets};
 use lantern_net::turn::{
-    probe_udp_path, should_prefer_turn, spawn_turn_udp_bridge, TurnAllocation, TurnCredentials,
-    SMART_PROBE_RTT_THRESHOLD_MS,
+    probe_udp_path, should_prefer_turn, spawn_turn_udp_bridge, TurnAllocation, TurnConfig,
+    TurnCredentials, SMART_PROBE_RTT_THRESHOLD_MS,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ use serde_json::Value;
 use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::net_io::{connect_ws, http_request, WsMsg, WsReader};
+use crate::net_io::{connect_ws, http_request, http_request_with_headers, WsMsg, WsReader};
 use crate::p2p_proto::{
     agree_x25519_ephemeral, build_lp_packet, ct_eq_32, decrypt_ice_candidates,
     decrypt_udp_packet, derive_room_p2p_key, derive_zk_material, encrypt_ice_candidates,
@@ -108,7 +108,58 @@ struct RoomP2pTurn {
     relayed_addr: String,
 }
 
-async fn fetch_turn_credentials(coord_url: &str) -> Option<TurnCredentials> {
+fn clamp_ctrl_json_bitrate(txt: &str, max_kbps: u32) -> String {
+    let Ok(mut v) = serde_json::from_str::<Value>(txt) else {
+        return txt.to_string();
+    };
+    let t = v.get("t").and_then(|x| x.as_str()).unwrap_or("");
+    if t == "start" {
+        if let Some(br) = v.get("bitrate").and_then(|x| x.as_u64()) {
+            if br > max_kbps as u64 {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("bitrate".to_string(), Value::from(max_kbps));
+                }
+                return v.to_string();
+            }
+        }
+    } else if t == "abr" {
+        if let Some(br) = v.get("kbps").and_then(|x| x.as_u64()) {
+            if br > max_kbps as u64 {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("kbps".to_string(), Value::from(max_kbps));
+                }
+                return v.to_string();
+            }
+        }
+    }
+    txt.to_string()
+}
+
+async fn fetch_turn_credentials(coord_url: &str, cfg: &TurnConfig) -> Option<TurnCredentials> {
+    if let Some(cf_url) = cfg.cf_generate_url() {
+        let auth = format!("Bearer {}", cfg.cf_api_token.trim());
+        let body = br#"{"ttl":86400}"#;
+        if let Ok((st, raw)) = http_request_with_headers(
+            "POST",
+            &cf_url,
+            &[("Authorization", auth.as_str())],
+            Some(body),
+            Duration::from_secs(5),
+        )
+        .await
+        {
+            if (200..300).contains(&st) {
+                if let Some(creds) = TurnConfig::parse_cf_ice_servers_json(&raw) {
+                    return Some(creds);
+                }
+            }
+        }
+    }
+
+    if let Some(custom) = cfg.custom_turn_credentials() {
+        return Some(custom);
+    }
+
     let base = coord_url.trim().trim_end_matches('/');
     let url = format!("{base}/v1/turn/credentials");
     let (st, raw) = http_request("POST", &url, Some(b"{}"), Duration::from_secs(4))
@@ -208,6 +259,7 @@ pub struct MobileEngine {
     rt: tokio::runtime::Runtime,
     active: Mutex<Option<ActiveSession>>,
     local_media_tx: broadcast::Sender<OutboundMediaFrame>,
+    turn_config: Mutex<TurnConfig>,
 }
 
 impl MobileEngine {
@@ -222,7 +274,12 @@ impl MobileEngine {
             rt,
             active: Mutex::new(None),
             local_media_tx,
+            turn_config: Mutex::new(TurnConfig::default()),
         })
+    }
+
+    pub fn set_turn_config(&self, cfg: TurnConfig) {
+        *self.turn_config.lock().unwrap() = cfg;
     }
 
     pub fn disconnect(&self) {
@@ -278,9 +335,10 @@ impl MobileEngine {
         let mut norm_params = params;
         norm_params.code = clean_code;
         let local_media_tx = self.local_media_tx.clone();
+        let turn_cfg = self.turn_config.lock().unwrap().clone();
 
         self.rt.spawn(async move {
-            run_smart_join(norm_params, cancel, to_peer_tx, to_peer_rx, local_media_tx, cb).await;
+            run_smart_join(norm_params, turn_cfg, cancel, to_peer_tx, to_peer_rx, local_media_tx, cb).await;
         });
     }
 
@@ -293,9 +351,10 @@ impl MobileEngine {
             to_peer_tx: to_peer_tx.clone(),
         });
         let local_media_tx = self.local_media_tx.clone();
+        let turn_cfg = self.turn_config.lock().unwrap().clone();
 
         self.rt.spawn(async move {
-            run_create_room(params, cancel, to_peer_tx, to_peer_rx, local_media_tx, cb).await;
+            run_create_room(params, turn_cfg, cancel, to_peer_tx, to_peer_rx, local_media_tx, cb).await;
         });
     }
 }
@@ -343,6 +402,7 @@ fn spawn_ws_reader_chan(mut reader: WsReader) -> mpsc::Receiver<WsMsg> {
 
 async fn run_smart_join(
     params: JoinParams,
+    turn_cfg: TurnConfig,
     cancel: Arc<AtomicBool>,
     to_peer_tx: mpsc::Sender<String>,
     to_peer_rx: mpsc::Receiver<String>,
@@ -366,6 +426,7 @@ async fn run_smart_join(
                         params.req_height,
                         params.req_fps,
                         params.req_bitrate_kbps,
+                        turn_cfg,
                         cancel,
                         to_peer_tx,
                         to_peer_rx,
@@ -383,11 +444,12 @@ async fn run_smart_join(
         return;
     }
 
-    run_wan_1on1_client(params, cancel, to_peer_rx, cb).await;
+    run_wan_1on1_client(params, turn_cfg, cancel, to_peer_rx, cb).await;
 }
 
 async fn run_create_room(
     params: CreateRoomParams,
+    turn_cfg: TurnConfig,
     cancel: Arc<AtomicBool>,
     to_peer_tx: mpsc::Sender<String>,
     to_peer_rx: mpsc::Receiver<String>,
@@ -452,6 +514,7 @@ async fn run_create_room(
         params.req_height,
         params.req_fps,
         params.req_bitrate_kbps,
+        turn_cfg,
         cancel,
         to_peer_tx,
         to_peer_rx,
@@ -477,6 +540,7 @@ fn map_ws_err(err: &str) -> String {
 
 async fn run_wan_1on1_client(
     params: JoinParams,
+    turn_cfg: TurnConfig,
     cancel: Arc<AtomicBool>,
     mut to_peer_rx: mpsc::Receiver<String>,
     cb: Arc<dyn SessionCallback>,
@@ -710,14 +774,15 @@ async fn run_wan_1on1_client(
         let mut chosen_addr = punch.peer_addr;
         let mut chosen_rtt = punch.rtt_ms;
 
-        if punch.rtt_ms >= SMART_PROBE_RTT_THRESHOLD_MS
+        if turn_cfg.smart_probe_enabled
+            && punch.rtt_ms >= SMART_PROBE_RTT_THRESHOLD_MS
             && !local_only
             && params.public_stun
             && !cancel.load(Ordering::Acquire)
         {
             let _ = writer.send_text(r#"{"type":"zk_probe_start"}"#).await;
             let mut turn_opt: Option<(Arc<UdpSocket>, SocketAddr, Arc<AtomicBool>)> = None;
-            if let Some(creds) = fetch_turn_credentials(&params.coord_url).await {
+            if let Some(creds) = fetch_turn_credentials(&params.coord_url, &turn_cfg).await {
                 if let Ok(alloc) = TurnAllocation::allocate(
                     &creds.udp_urls,
                     &creds.username,
@@ -818,7 +883,7 @@ async fn run_wan_1on1_client(
     } else {
         let mut turn_connected: Option<(Arc<UdpSocket>, SocketAddr, u32)> = None;
         if !local_only && params.public_stun && !cancel.load(Ordering::Acquire) {
-            if let Some(creds) = fetch_turn_credentials(&params.coord_url).await {
+            if let Some(creds) = fetch_turn_credentials(&params.coord_url, &turn_cfg).await {
                 if let Ok(alloc) = TurnAllocation::allocate(
                     &creds.udp_urls,
                     &creds.username,
@@ -932,6 +997,13 @@ async fn run_wan_1on1_client(
         .to_string(),
     );
 
+    let turn_cap = turn_cfg.effective_turn_bitrate_cap();
+    let eff_req_bitrate = if active_transport == "turn-relay" {
+        params.req_bitrate_kbps.min(turn_cap)
+    } else {
+        params.req_bitrate_kbps
+    };
+
     let mut seq = 1u64;
     let mut ctrl_tx = lantern_net::ctrl_arq::CtrlArqSender::new();
     let mut ctrl_rx = lantern_net::ctrl_arq::CtrlArqReceiver::new();
@@ -940,7 +1012,7 @@ async fn run_wan_1on1_client(
         "w": params.req_width.clamp(320, 3840),
         "h": params.req_height.clamp(240, 2160),
         "fps": params.req_fps.clamp(15, 120),
-        "bitrate": params.req_bitrate_kbps.clamp(500, 50_000),
+        "bitrate": eff_req_bitrate.clamp(500, 50_000),
         "codec": 0
     })
     .to_string();
@@ -952,7 +1024,7 @@ async fn run_wan_1on1_client(
     }
 
     let mut reasm = UdpFrameReassembler::new();
-    let mut abr = lantern_net::abr::AbrController::new(params.req_bitrate_kbps.clamp(800, 50_000));
+    let mut abr = lantern_net::abr::AbrController::new(eff_req_bitrate.clamp(500, 50_000));
     let ping_base = Instant::now();
     let mut pending_ping: Option<(u64, Instant)> = None;
     let mut buf = [0u8; 4096];
@@ -1074,11 +1146,21 @@ async fn run_wan_1on1_client(
                 }
             }
             maybe_cmd = to_peer_rx.recv() => {
-                let Some(txt) = maybe_cmd else { break; };
+                let Some(raw_txt) = maybe_cmd else { break; };
+                let txt = if active_transport == "turn-relay" {
+                    clamp_ctrl_json_bitrate(&raw_txt, turn_cap)
+                } else {
+                    raw_txt
+                };
                 if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                     if v.get("t").and_then(|x| x.as_str()) == Some("start") {
                         if let Some(br) = v.get("bitrate").and_then(|x| x.as_u64()) {
-                            abr.set_user_cap(br as u32);
+                            let capped = if active_transport == "turn-relay" {
+                                (br as u32).min(turn_cap)
+                            } else {
+                                br as u32
+                            };
+                            abr.set_user_cap(capped);
                         }
                     }
                 }
@@ -1228,6 +1310,7 @@ fn spawn_mobile_room_mesh_peer(
     req_h: u32,
     req_fps: u32,
     req_bitrate: u32,
+    turn_cfg: TurnConfig,
     to_peer_tx: mpsc::Sender<String>,
     local_media_tx: broadcast::Sender<OutboundMediaFrame>,
     pending_offers: &MobilePendingOffers,
@@ -1439,7 +1522,7 @@ fn spawn_mobile_room_mesh_peer(
                             );
                         }
                         let mut turn_rx = subscribe_mobile_signal(&turn_sigs_owned, &peer_id, &tok_hex);
-                        if let Some(creds) = fetch_turn_credentials(&coord_url).await {
+                        if let Some(creds) = fetch_turn_credentials(&coord_url, &turn_cfg).await {
                             if let Ok(alloc) = TurnAllocation::allocate(
                                 &creds.udp_urls,
                                 &creds.username,
@@ -1543,7 +1626,7 @@ fn spawn_mobile_room_mesh_peer(
                     let mut ready_rx = subscribe_mobile_signal(&ready_sigs_owned, &peer_id, &token_hex);
 
                     let should_probe = if is_initiator {
-                        if rtt_ms >= SMART_PROBE_RTT_THRESHOLD_MS {
+                        if turn_cfg.smart_probe_enabled && rtt_ms >= SMART_PROBE_RTT_THRESHOLD_MS {
                             let start_msg = RoomP2pTurn {
                                 kind: "room_mesh_turn".to_string(),
                                 target_id: peer_id.clone(),
@@ -1578,7 +1661,7 @@ fn spawn_mobile_room_mesh_peer(
 
                     if should_probe {
                         let mut turn_opt: Option<(Arc<UdpSocket>, SocketAddr, Arc<AtomicBool>)> = None;
-                        if let Some(creds) = fetch_turn_credentials(&coord_url).await {
+                        if let Some(creds) = fetch_turn_credentials(&coord_url, &turn_cfg).await {
                             if let Ok(alloc) = TurnAllocation::allocate(
                                 &creds.udp_urls,
                                 &creds.username,
@@ -1714,6 +1797,13 @@ fn spawn_mobile_room_mesh_peer(
             .to_string(),
         );
 
+        let eff_bitrate = if used_turn {
+            req_bitrate.min(turn_cfg.effective_turn_bitrate_cap())
+        } else {
+            req_bitrate
+        }
+        .clamp(500, 50_000);
+
         let is_active_pres = active_presenter.lock().unwrap().as_deref() == Some(peer_id.as_str());
         if is_active_pres {
             let _ = to_peer_tx
@@ -1723,7 +1813,7 @@ fn spawn_mobile_room_mesh_peer(
                         "w": req_w.clamp(320, 3840),
                         "h": req_h.clamp(240, 2160),
                         "fps": req_fps.clamp(15, 120),
-                        "bitrate": req_bitrate.clamp(500, 50_000),
+                        "bitrate": eff_bitrate,
                         "codec": 0
                     })
                     .to_string(),
@@ -1738,7 +1828,8 @@ fn spawn_mobile_room_mesh_peer(
             (DIR_HOST_TO_CLIENT, DIR_CLIENT_TO_HOST)
         };
         let mut reasm = UdpFrameReassembler::new();
-        let mut abr = lantern_net::abr::AbrController::new(req_bitrate.clamp(800, 50_000));
+        let mut abr = lantern_net::abr::AbrController::new(eff_bitrate);
+        let mut was_pres = is_active_pres;
         let ping_base = Instant::now();
         let mut pending_ping: Option<(u64, Instant)> = None;
         let mut out_rx = local_media_tx.subscribe();
@@ -1858,7 +1949,11 @@ fn spawn_mobile_room_mesh_peer(
                 },
                 _ = abr_tick.tick() => {
                     let snap = reasm.take_loss_snapshot();
-                    if active_presenter.lock().unwrap().as_deref() == Some(peer_id.as_str()) {
+                    let is_pres_now = active_presenter.lock().unwrap().as_deref() == Some(peer_id.as_str());
+                    if is_pres_now {
+                        if !was_pres && used_turn {
+                            let _ = to_peer_tx.send(format!(r#"{{"t":"abr","kbps":{eff_bitrate}}}"#)).await;
+                        }
                         let now = Instant::now();
                         let ts = ping_base.elapsed().as_millis() as u64;
                         let ping_txt = format!(r#"{{"t":"ping","ts":{ts}}}"#);
@@ -1871,12 +1966,14 @@ fn spawn_mobile_room_mesh_peer(
                         }
                         let dec = abr.on_interval(snap, now);
                         if let Some(kbps) = dec.new_bitrate_kbps {
-                            let _ = to_peer_tx.send(format!(r#"{{"t":"abr","kbps":{kbps}}}"#)).await;
+                            let capped = if used_turn { kbps.min(eff_bitrate) } else { kbps };
+                            let _ = to_peer_tx.send(format!(r#"{{"t":"abr","kbps":{capped}}}"#)).await;
                         }
                         if dec.request_idr {
                             let _ = to_peer_tx.send(r#"{"t":"idr"}"#.to_string()).await;
                         }
                     }
+                    was_pres = is_pres_now;
                 }
                 _ = keepalive.tick() => {
                     let lp = build_lp_packet(PKT_KEEPALIVE, 0, 0, 0, 1, 0, 0, 0, &[]);
@@ -1905,6 +2002,7 @@ async fn run_room_client(
     req_h: u32,
     req_fps: u32,
     req_bitrate: u32,
+    turn_cfg: TurnConfig,
     cancel: Arc<AtomicBool>,
     to_peer_tx: mpsc::Sender<String>,
     mut to_peer_rx: mpsc::Receiver<String>,
@@ -1981,6 +2079,7 @@ async fn run_room_client(
                                             req_h,
                                             req_fps,
                                             req_bitrate,
+                                            turn_cfg.clone(),
                                             to_peer_tx.clone(),
                                             local_media_tx.clone(),
                                             &pending_mesh_offers,
@@ -2103,6 +2202,7 @@ async fn run_room_client(
                                                     req_h,
                                                     req_fps,
                                                     req_bitrate,
+                                                    turn_cfg.clone(),
                                                     to_peer_tx.clone(),
                                                     local_media_tx.clone(),
                                                     &pending_mesh_offers,

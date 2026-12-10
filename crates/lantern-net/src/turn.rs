@@ -44,6 +44,7 @@ const ATTR_REQUESTED_TRANSPORT: u16 = 0x0019;
 const TRANSPORT_UDP: [u8; 4] = [17, 0, 0, 0];
 
 pub const SMART_PROBE_RTT_THRESHOLD_MS: u32 = 60;
+pub const DEFAULT_TURN_MAX_BITRATE_KBPS: u32 = 2_500;
 const PROBE_MAGIC: &[u8; 6] = b"LNTPRB";
 const PROBE_REQ: u8 = 0x01;
 const PROBE_RESP: u8 = 0x02;
@@ -73,6 +74,118 @@ pub struct TurnCredentials {
     pub credential: String,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+fn default_turn_bitrate_kbps() -> u32 {
+    DEFAULT_TURN_MAX_BITRATE_KBPS
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TurnConfig {
+    pub cf_key_id: String,
+    pub cf_api_token: String,
+    pub custom_urls: String,
+    pub custom_username: String,
+    pub custom_credential: String,
+    #[serde(default = "default_turn_bitrate_kbps")]
+    pub turn_max_bitrate_kbps: u32,
+    pub smart_probe_enabled: bool,
+}
+
+impl Default for TurnConfig {
+    fn default() -> Self {
+        Self {
+            cf_key_id: String::new(),
+            cf_api_token: String::new(),
+            custom_urls: String::new(),
+            custom_username: String::new(),
+            custom_credential: String::new(),
+            turn_max_bitrate_kbps: DEFAULT_TURN_MAX_BITRATE_KBPS,
+            smart_probe_enabled: false,
+        }
+    }
+}
+
+impl TurnConfig {
+    pub fn effective_turn_bitrate_cap(&self) -> u32 {
+        self.turn_max_bitrate_kbps.clamp(500, 15_000)
+    }
+
+    pub fn cf_generate_url(&self) -> Option<String> {
+        let kid = self.cf_key_id.trim();
+        let tok = self.cf_api_token.trim();
+        if kid.is_empty() || tok.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "https://rtc.live.cloudflare.com/v1/turn/keys/{kid}/credentials/generate-ice-servers"
+            ))
+        }
+    }
+
+    pub fn custom_turn_credentials(&self) -> Option<TurnCredentials> {
+        let urls: Vec<String> = self
+            .custom_urls
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let user = self.custom_username.trim();
+        let cred = self.custom_credential.trim();
+        if urls.is_empty() || user.is_empty() || cred.is_empty() {
+            return None;
+        }
+        Some(TurnCredentials {
+            available: true,
+            provider: Some("byo-turn".to_string()),
+            ttl: 3600,
+            udp_urls: urls,
+            username: user.to_string(),
+            credential: cred.to_string(),
+            error: None,
+        })
+    }
+
+    pub fn parse_cf_ice_servers_json(raw: &[u8]) -> Option<TurnCredentials> {
+        let val: serde_json::Value = serde_json::from_slice(raw).ok()?;
+        let servers = val.get("iceServers")?.as_array()?;
+        for entry in servers {
+            let Some(username) = entry.get("username").and_then(|x| x.as_str()) else {
+                continue;
+            };
+            let Some(credential) = entry.get("credential").and_then(|x| x.as_str()) else {
+                continue;
+            };
+            let Some(urls_arr) = entry.get("urls").and_then(|x| x.as_array()) else {
+                continue;
+            };
+            let mut udp_urls = Vec::new();
+            for u in urls_arr.iter().filter_map(|x| x.as_str()) {
+                if u.starts_with("turn:") && !u.contains("transport=tcp") {
+                    let clean = u.strip_prefix("turn:").unwrap_or(u).split('?').next().unwrap_or("");
+                    if !clean.is_empty() {
+                        udp_urls.push(clean.to_string());
+                    }
+                }
+            }
+            if udp_urls.is_empty() {
+                udp_urls.push("turn.cloudflare.com:3478".to_string());
+                udp_urls.push("turn.cloudflare.com:53".to_string());
+            }
+            return Some(TurnCredentials {
+                available: true,
+                provider: Some("byo-cloudflare".to_string()),
+                ttl: 3600,
+                udp_urls,
+                username: username.to_string(),
+                credential: credential.to_string(),
+                error: None,
+            });
+        }
+        None
+    }
 }
 
 pub struct TurnAllocation {
@@ -1272,5 +1385,47 @@ mod tests {
         assert!(ra.avg_rtt_ms < 50);
         assert_eq!(rb.received, 5);
         assert_eq!(rb.loss_pct, 0.0);
+    }
+
+    #[test]
+    fn turn_config_defaults_byo_and_cf_json_parsing() {
+        let def = TurnConfig::default();
+        assert!(!def.smart_probe_enabled);
+        assert_eq!(def.effective_turn_bitrate_cap(), DEFAULT_TURN_MAX_BITRATE_KBPS);
+        assert!(def.cf_generate_url().is_none());
+        assert!(def.custom_turn_credentials().is_none());
+
+        let custom = TurnConfig {
+            custom_urls: " turn:relay1.example.com:3478 , stun2.example.com:5349 ".to_string(),
+            custom_username: "alice".to_string(),
+            custom_credential: "secret".to_string(),
+            turn_max_bitrate_kbps: 1500,
+            smart_probe_enabled: true,
+            ..Default::default()
+        };
+        let creds = custom.custom_turn_credentials().expect("custom TURN parses");
+        assert_eq!(creds.udp_urls.len(), 2);
+        assert_eq!(creds.username, "alice");
+        assert_eq!(custom.effective_turn_bitrate_cap(), 1500);
+
+        let cf_json = br#"{
+            "iceServers": [
+                {"urls": ["stun:stun.cloudflare.com:3478"]},
+                {
+                    "urls": [
+                        "turn:turn.cloudflare.com:3478?transport=udp",
+                        "turn:turn.cloudflare.com:53?transport=udp",
+                        "turn:turn.cloudflare.com:3478?transport=tcp"
+                    ],
+                    "username": "u123",
+                    "credential": "c456"
+                }
+            ]
+        }"#;
+        let parsed = TurnConfig::parse_cf_ice_servers_json(cf_json).expect("parses CF JSON");
+        assert_eq!(parsed.provider.as_deref(), Some("byo-cloudflare"));
+        assert_eq!(parsed.udp_urls, vec!["turn.cloudflare.com:3478", "turn.cloudflare.com:53"]);
+        assert_eq!(parsed.username, "u123");
+        assert_eq!(parsed.credential, "c456");
     }
 }

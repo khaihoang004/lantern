@@ -169,6 +169,24 @@ pub struct AppState {
     pub room_sessions: Arc<Mutex<HashMap<String, rooms::ActiveRoomSession>>>,
     pub host_capture_source: Arc<Mutex<String>>,
     pub host_quality: Arc<Mutex<HostQualityCap>>,
+    pub turn_config: Arc<Mutex<lantern_net::turn::TurnConfig>>,
+}
+
+pub fn load_turn_config() -> lantern_net::turn::TurnConfig {
+    let path = lantern_protocol::identity::lantern_state_dir().join("turn_config.json");
+    std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_turn_config(cfg: &lantern_net::turn::TurnConfig) {
+    let dir = lantern_protocol::identity::lantern_state_dir();
+    if std::fs::create_dir_all(&dir).is_ok() {
+        if let Ok(bytes) = serde_json::to_vec_pretty(cfg) {
+            let _ = std::fs::write(dir.join("turn_config.json"), bytes);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -280,6 +298,7 @@ impl Default for AppState {
             room_sessions: Arc::new(Mutex::new(HashMap::new())),
             host_capture_source: Arc::new(Mutex::new("monitor".to_string())),
             host_quality: Arc::new(Mutex::new(HostQualityCap::default())),
+            turn_config: Arc::new(Mutex::new(load_turn_config())),
         }
     }
 }
@@ -312,6 +331,7 @@ pub struct StateResp {
     pub consent: consent::ExternalConsent,
     pub host_capture_source: String,
     pub host_quality: HostQualityCap,
+    pub turn_config: lantern_net::turn::TurnConfig,
 }
 
 #[derive(Deserialize)]
@@ -517,6 +537,7 @@ pub fn build_app_router(state: AppState) -> Router {
         .route("/api/tailscale/config", post(api_v04::post_tailscale_config))
         .route("/api/tailscale/import", post(api_v04::post_tailscale_import))
         .route("/api/consent", get(api_v04::get_consent).post(api_v04::post_consent))
+        .route("/api/turn-config", get(get_turn_config).post(post_turn_config))
         .route("/api/auto-settings", get(api_v04::get_auto_settings).post(api_v04::post_auto_settings))
         .route("/api/auto-settings/recommend", get(api_v04::get_auto_settings_recommend))
         .route("/api/auto-settings/apply", post(api_v04::post_auto_settings_apply))
@@ -632,6 +653,7 @@ async fn get_state(State(state): State<AppState>) -> Json<StateResp> {
     let auto_settings = state.auto_settings.lock().unwrap().clone();
     let host_capture_source = state.host_capture_source.lock().unwrap().clone();
     let host_quality = state.host_quality.lock().unwrap().clone();
+    let turn_config = state.turn_config.lock().unwrap().clone();
     Json(StateResp {
         interfaces,
         paired_hosts,
@@ -659,7 +681,21 @@ async fn get_state(State(state): State<AppState>) -> Json<StateResp> {
         consent,
         host_capture_source,
         host_quality,
+        turn_config,
     })
+}
+
+async fn get_turn_config(State(state): State<AppState>) -> Json<lantern_net::turn::TurnConfig> {
+    Json(state.turn_config.lock().unwrap().clone())
+}
+
+async fn post_turn_config(
+    State(state): State<AppState>,
+    Json(cfg): Json<lantern_net::turn::TurnConfig>,
+) -> Json<serde_json::Value> {
+    save_turn_config(&cfg);
+    *state.turn_config.lock().unwrap() = cfg.clone();
+    Json(serde_json::json!({ "ok": true, "turn_config": cfg }))
 }
 
 async fn post_host_quality(

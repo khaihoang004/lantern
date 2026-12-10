@@ -948,6 +948,7 @@ fn spawn_room_mesh_peer(
         }
 
         let consent = state.consent.lock().unwrap().clone();
+        let turn_cfg = state.turn_config.lock().unwrap().clone();
         let mut connected: Option<(Arc<UdpSocket>, String, u32, SocketAddr)> = None;
         let mut used_turn = false;
         let mut active_turn_cancel: Option<Arc<AtomicBool>> = None;
@@ -1096,7 +1097,7 @@ fn spawn_room_mesh_peer(
                             ));
                         }
                         let mut turn_rx = subscribe_mesh_signal(&turn_sigs_owned, &peer_id, &tok_hex);
-                        if let Some(creds) = fetch_turn_credentials(&coord_url_owned).await {
+                        if let Some(creds) = fetch_turn_credentials(&coord_url_owned, &turn_cfg).await {
                             if let Ok(alloc) = TurnAllocation::allocate(
                                 &creds.udp_urls,
                                 &creds.username,
@@ -1213,7 +1214,7 @@ fn spawn_room_mesh_peer(
                     let mut ready_rx = subscribe_mesh_signal(&ready_sigs_owned, &peer_id, &token_hex);
 
                     let should_probe = if is_initiator {
-                        if rtt_ms >= SMART_PROBE_RTT_THRESHOLD_MS {
+                        if turn_cfg.smart_probe_enabled && rtt_ms >= SMART_PROBE_RTT_THRESHOLD_MS {
                             let start_msg = RoomP2pTurn {
                                 kind: "room_mesh_turn".to_string(),
                                 target_id: peer_id.clone(),
@@ -1250,7 +1251,7 @@ fn spawn_room_mesh_peer(
 
                     if should_probe {
                         let mut turn_opt: Option<(Arc<UdpSocket>, SocketAddr, Arc<AtomicBool>)> = None;
-                        if let Some(creds) = fetch_turn_credentials(&coord_url_owned).await {
+                        if let Some(creds) = fetch_turn_credentials(&coord_url_owned, &turn_cfg).await {
                             if let Ok(alloc) = TurnAllocation::allocate(
                                 &creds.udp_urls,
                                 &creds.username,
@@ -1391,11 +1392,22 @@ fn spawn_room_mesh_peer(
             })
             .to_string(),
         ));
+        let turn_cap = if used_turn {
+            Some(turn_cfg.effective_turn_bitrate_cap())
+        } else {
+            None
+        };
         if mesh.active_presenter_id.lock().unwrap().as_deref() == Some(peer_id.as_str()) {
             let _ = ws_text_tx.send(r#"{"t":"idr"}"#.to_string()).await;
+            if let Some(cap) = turn_cap {
+                let _ = ws_text_tx.send(format!(r#"{{"t":"abr","kbps":{cap}}}"#)).await;
+            }
         }
         if mesh.is_presenting.load(Ordering::Acquire) {
             if let Some(host) = state.host.lock().unwrap().as_ref() {
+                if let Some(cap) = turn_cap {
+                    host.set_web_bitrate(cap);
+                }
                 if host.telemetry().session_active {
                     host.request_idr();
                 }
@@ -1414,7 +1426,7 @@ fn spawn_room_mesh_peer(
         let mut cam_rx = mesh.local_cam_tx.subscribe();
         let mut screen_rx = state.web_tx.subscribe();
         let mut reasm = UdpFrameReassembler::new();
-        let mut abr = lantern_net::abr::AbrController::new(6_000);
+        let mut abr = lantern_net::abr::AbrController::new(turn_cap.unwrap_or(6_000));
         let ping_base = Instant::now();
         let mut pending_ping: Option<(u64, Instant)> = None;
         let mut cam_dec: Option<MemVideoDecoder> = None;
@@ -1550,6 +1562,9 @@ fn spawn_room_mesh_peer(
                             was_presenting = true;
                             awaiting_screen_idr = true;
                             if let Some(host) = state.host.lock().unwrap().as_ref() {
+                                if let Some(cap) = turn_cap {
+                                    host.set_web_bitrate(cap);
+                                }
                                 host.request_idr();
                             }
                         }
