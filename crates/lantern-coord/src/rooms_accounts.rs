@@ -1214,7 +1214,7 @@ async fn process_room_text_cmd(
                 room.updated_at_ms = now_ms();
                 broadcast_room_state(room);
             }
-            "room_mesh_hello" | "room_mesh_offer" | "room_mesh_ready" | "room_mesh_failed" => {
+            "room_mesh_hello" | "room_mesh_offer" | "room_mesh_turn" | "room_mesh_ready" | "room_mesh_failed" => {
                 if let Some(target_id) = cmd.get("target_id").and_then(|v| v.as_str()) {
                     if target_id != member_id {
                         if let Some(target_entry) = room.members.get(target_id) {

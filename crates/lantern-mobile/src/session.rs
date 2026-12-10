@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lantern_net::punch::{punch_dual_stack_candidates, DualPunchSuccess, PunchSockets};
+use lantern_net::punch::{punch_dual_stack_candidates, punch_udp_candidates, DualPunchSuccess, PunchSockets};
+use lantern_net::turn::{spawn_turn_udp_bridge, TurnAllocation, TurnCredentials};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -84,6 +85,62 @@ struct ZkIceOfferMsg {
     #[serde(rename = "type")]
     kind: String,
     enc_ice_hex: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ZkTurnOfferMsg {
+    #[serde(rename = "type")]
+    kind: String,
+    enc_addr_hex: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RoomP2pTurn {
+    #[serde(rename = "type")]
+    kind: String,
+    target_id: String,
+    #[serde(default)]
+    from_id: Option<String>,
+    session_token_hex: String,
+    relayed_addr: String,
+}
+
+async fn fetch_turn_credentials(coord_url: &str) -> Option<TurnCredentials> {
+    let base = coord_url.trim().trim_end_matches('/');
+    let url = format!("{base}/v1/turn/credentials");
+    let (st, raw) = http_request("POST", &url, Some(b"{}"), Duration::from_secs(4))
+        .await
+        .ok()?;
+    if !(200..300).contains(&st) {
+        return None;
+    }
+    let creds: TurnCredentials = serde_json::from_slice(&raw).ok()?;
+    if creds.available && !creds.udp_urls.is_empty() && !creds.username.is_empty() {
+        Some(creds)
+    } else {
+        None
+    }
+}
+
+async fn bind_and_verify_turn_relay(
+    mut alloc: TurnAllocation,
+    peer_relayed: SocketAddr,
+    punch_token: &[u8; 16],
+    cancel: Arc<AtomicBool>,
+) -> Option<(Arc<UdpSocket>, SocketAddr, u32)> {
+    if alloc
+        .bind_peer_channel(peer_relayed, 0x4000, Duration::from_secs(3))
+        .await
+        .is_err()
+    {
+        return None;
+    }
+    let bridge = spawn_turn_udp_bridge(alloc, peer_relayed, 0x4000, cancel).await.ok()?;
+    let cands = [bridge.bridge_addr];
+    let res = punch_udp_candidates(&bridge.app_sock, &cands, punch_token, Duration::from_secs(4))
+        .await
+        .ok()?;
+    Some((bridge.app_sock, bridge.bridge_addr, res.rtt_ms))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -631,35 +688,101 @@ async fn run_wan_1on1_client(
         return;
     };
 
-    let punch = match punch_dual_stack_candidates(
+    let punch_res = punch_dual_stack_candidates(
         sockets,
         &host_cands,
         &zk.punch_token,
-        Duration::from_millis(5500),
+        Duration::from_millis(3500),
         !local_only,
     )
     .await
-    {
-        Ok(p) => p,
-        Err(_) => {
+    .ok();
+
+    let mut active_transport = "p2p-udp".to_string();
+    let (sock, mut peer_addr, rtt_ms) = if let Some(punch) = punch_res {
+        (punch.socket, punch.peer_addr, punch.rtt_ms)
+    } else {
+        let mut turn_connected: Option<(Arc<UdpSocket>, SocketAddr, u32)> = None;
+        if !local_only && params.public_stun && !cancel.load(Ordering::Acquire) {
+            if let Some(creds) = fetch_turn_credentials(&params.coord_url).await {
+                if let Ok(alloc) = TurnAllocation::allocate(
+                    &creds.udp_urls,
+                    &creds.username,
+                    &creds.credential,
+                    Duration::from_secs(3),
+                )
+                .await
+                {
+                    if let Some(enc_addr_hex) = encrypt_ice_candidates(
+                        &zk.session_key,
+                        DIR_CLIENT_TO_HOST,
+                        &[alloc.relayed_addr],
+                    ) {
+                        let offer = ZkTurnOfferMsg {
+                            kind: "zk_turn_offer".to_string(),
+                            enc_addr_hex,
+                        };
+                        let _ = writer.send_text(&serde_json::to_string(&offer).unwrap()).await;
+                        let mut host_relayed: Option<SocketAddr> = None;
+                        let td = Instant::now() + Duration::from_secs(6);
+                        while Instant::now() < td && !cancel.load(Ordering::Acquire) {
+                            let rem = td.saturating_duration_since(Instant::now());
+                            match tokio::time::timeout(rem, ws_in_rx.recv()).await {
+                                Ok(Some(WsMsg::Ping(p))) => {
+                                    let _ = writer.send_pong(&p).await;
+                                }
+                                Ok(Some(WsMsg::Text(txt))) => {
+                                    if let Ok(tmsg) = serde_json::from_str::<ZkTurnOfferMsg>(&txt) {
+                                        if tmsg.kind == "zk_turn_offer" {
+                                            if let Some(addrs) = decrypt_ice_candidates(
+                                                &zk.session_key,
+                                                DIR_HOST_TO_CLIENT,
+                                                &tmsg.enc_addr_hex,
+                                            ) {
+                                                host_relayed = addrs.into_iter().next();
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(Some(_)) => {}
+                                _ => break,
+                            }
+                        }
+                        if let Some(pr) = host_relayed {
+                            turn_connected = bind_and_verify_turn_relay(
+                                alloc,
+                                pr,
+                                &zk.punch_token,
+                                Arc::clone(&cancel),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(tc) = turn_connected {
+            active_transport = "turn-relay".to_string();
+            tc
+        } else {
             let _ = writer
                 .send_text(r#"{"type":"wan_p2p_failed","error":"NAT chặn P2P UDP từ Android"}"#)
                 .await;
             let _ = writer.close().await;
             emit_err(
                 &*cb,
-                "Không đục lỗ P2P UDP trực tiếp được (NAT/4G chặn). Video/Audio không đi qua Coordinator.",
+                "Không nối được P2P UDP trực tiếp hoặc TURN Relay (NAT/4G chặn). Hãy cấu hình Cloudflare TURN trên Coordinator hoặc kiểm tra mạng.",
             );
             return;
         }
     };
-    let sock = punch.socket;
     let key = zk.session_key;
 
     let ready = WanReadyMsg {
         kind: "wan_ready".to_string(),
-        transport: "p2p-udp".to_string(),
-        rtt_ms: punch.rtt_ms,
+        transport: active_transport.clone(),
+        rtt_ms,
     };
     let _ = writer.send_text(&serde_json::to_string(&ready).unwrap()).await;
 
@@ -688,14 +811,13 @@ async fn run_wan_1on1_client(
     cb.on_event_json(
         &serde_json::json!({
             "type": "wan_connected",
-            "transport": "p2p-udp",
-            "rtt_ms": punch.rtt_ms,
+            "transport": active_transport,
+            "rtt_ms": rtt_ms,
             "code": params.code,
         })
         .to_string(),
     );
 
-    let mut peer_addr = punch.peer_addr;
     let mut seq = 1u64;
     let mut ctrl_tx = lantern_net::ctrl_arq::CtrlArqSender::new();
     let mut ctrl_rx = lantern_net::ctrl_arq::CtrlArqReceiver::new();
@@ -938,6 +1060,8 @@ fn extract_room_member_id(m: &Value) -> Option<&str> {
 }
 
 type MobilePendingOffers = Arc<Mutex<HashMap<String, (String, oneshot::Sender<RoomP2pOffer>)>>>;
+type MobilePendingTurns = Arc<Mutex<HashMap<String, (String, oneshot::Sender<SocketAddr>)>>>;
+type MobileEarlyTurns = Arc<Mutex<HashMap<String, (String, SocketAddr)>>>;
 type MobileMeshPeersMap = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
 
 #[allow(clippy::too_many_arguments)]
@@ -954,6 +1078,8 @@ fn spawn_mobile_room_mesh_peer(
     to_peer_tx: mpsc::Sender<String>,
     local_media_tx: broadcast::Sender<OutboundMediaFrame>,
     pending_offers: &MobilePendingOffers,
+    pending_turns: &MobilePendingTurns,
+    early_turns: &MobileEarlyTurns,
     mesh_peers: &MobileMeshPeersMap,
     mesh_rtts: Arc<Mutex<HashMap<String, u32>>>,
     active_presenter: Arc<Mutex<Option<String>>>,
@@ -976,6 +1102,8 @@ fn spawn_mobile_room_mesh_peer(
     let peer_cancel_bg = Arc::clone(&peer_cancel);
     let local_only = is_local_coord(&coord_url);
     let pending_owned = Arc::clone(pending_offers);
+    let pending_turns_owned = Arc::clone(pending_turns);
+    let early_turns_owned = Arc::clone(early_turns);
     let peers_map = Arc::clone(mesh_peers);
 
     tokio::spawn(async move {
@@ -984,6 +1112,7 @@ fn spawn_mobile_room_mesh_peer(
             if peers.get(&peer_id).is_some_and(|c| Arc::ptr_eq(c, &peer_cancel_bg)) {
                 peers.remove(&peer_id);
             }
+            early_turns_owned.lock().unwrap().remove(&peer_id);
         };
 
         if mesh_rtts.lock().unwrap().is_empty() {
@@ -998,6 +1127,8 @@ fn spawn_mobile_room_mesh_peer(
         }
 
         let mut connected: Option<(Arc<UdpSocket>, String, u32, SocketAddr)> = None;
+        let mut used_turn = false;
+        let mut turn_token_hex: Option<String> = None;
         let mut last_err = "Không kết nối được P2P UDP trực tiếp trong phòng (NAT/4G chặn).".to_string();
 
         if let Some(hello) = incoming_hello {
@@ -1049,37 +1180,26 @@ fn spawn_mobile_room_mesh_peer(
                     sockets,
                     &hello.udp_candidates,
                     &tok,
-                    Duration::from_millis(5500),
+                    Duration::from_millis(3500),
                     !local_only,
                 )
                 .await
                 {
                     connected = Some((socket, hello.session_token_hex, rtt_ms, peer_addr));
+                } else {
+                    turn_token_hex = Some(hello.session_token_hex);
                 }
             }
         } else {
-            for attempt in 0..2 {
-                if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
-                    remove_peer_slot();
-                    return;
+            let sockets = match PunchSockets::bind(local_only).await {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    last_err = format!("Không mở được UDP P2P: {e}");
+                    None
                 }
-                if attempt > 0 {
-                    tokio::time::sleep(Duration::from_millis(1000)).await;
-                    if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
-                        remove_peer_slot();
-                        return;
-                    }
-                }
-
-                let sockets = match PunchSockets::bind(local_only).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        last_err = format!("Không mở được UDP P2P: {e}");
-                        continue;
-                    }
-                };
+            };
+            if let Some(sockets) = sockets {
                 let udp_candidates = gather_udp_candidates(&sockets, local_only, public_stun).await;
-
                 let mut token = [0u8; 16];
                 rand::thread_rng().fill_bytes(&mut token);
                 let token_hex = hex::encode(token);
@@ -1107,36 +1227,125 @@ fn spawn_mobile_room_mesh_peer(
                     return;
                 }
 
-                let offer = match tokio::time::timeout(Duration::from_secs(8), offer_rx).await {
-                    Ok(Ok(o)) => o,
+                match tokio::time::timeout(Duration::from_secs(7), offer_rx).await {
+                    Ok(Ok(offer)) => {
+                        pending_owned.lock().unwrap().remove(&peer_id);
+                        if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
+                            remove_peer_slot();
+                            return;
+                        }
+                        if let Ok(DualPunchSuccess { socket, peer_addr, rtt_ms }) = punch_dual_stack_candidates(
+                            sockets,
+                            &offer.udp_candidates,
+                            &token,
+                            Duration::from_millis(3500),
+                            !local_only,
+                        )
+                        .await
+                        {
+                            connected = Some((socket, token_hex, rtt_ms, peer_addr));
+                        } else {
+                            turn_token_hex = Some(token_hex);
+                        }
+                    }
                     _ => {
                         pending_owned.lock().unwrap().remove(&peer_id);
                         last_err = "Hết thời gian chờ ứng viên P2P từ thành viên trong phòng.".to_string();
-                        continue;
                     }
-                };
-                pending_owned.lock().unwrap().remove(&peer_id);
-
-                if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
-                    remove_peer_slot();
-                    return;
                 }
+            }
+        }
 
-                match punch_dual_stack_candidates(
-                    sockets,
-                    &offer.udp_candidates,
-                    &token,
-                    Duration::from_millis(5500),
-                    !local_only,
-                )
-                .await
-                {
-                    Ok(DualPunchSuccess { socket, peer_addr, rtt_ms }) => {
-                        connected = Some((socket, token_hex, rtt_ms, peer_addr));
-                        break;
-                    }
-                    Err(_) => {
-                        last_err = "Không kết nối được P2P UDP trực tiếp trong phòng (NAT/4G chặn).".to_string();
+        if connected.is_none()
+            && !local_only
+            && public_stun
+            && !peer_cancel_bg.load(Ordering::Acquire)
+            && !session_cancel.load(Ordering::Acquire)
+        {
+            if let Some(tok_hex) = turn_token_hex.take() {
+                if let Ok(tb) = hex::decode(&tok_hex) {
+                    if tb.len() == 16 {
+                        let mut tok = [0u8; 16];
+                        tok.copy_from_slice(&tb);
+                        if mesh_rtts.lock().unwrap().is_empty() {
+                            cb.on_event_json(
+                                &serde_json::json!({
+                                    "type": "room_media_transport",
+                                    "transport": "turn-connecting",
+                                    "peer_id": peer_id,
+                                })
+                                .to_string(),
+                            );
+                        }
+                        let mut early_addr: Option<SocketAddr> = None;
+                        let mut turn_rx_opt: Option<oneshot::Receiver<SocketAddr>> = None;
+                        {
+                            let mut eg = early_turns_owned.lock().unwrap();
+                            if eg.get(&peer_id).is_some_and(|(t, _)| *t == tok_hex) {
+                                early_addr = eg.remove(&peer_id).map(|(_, a)| a);
+                            } else {
+                                let (ttx, trx) = oneshot::channel::<SocketAddr>();
+                                pending_turns_owned
+                                    .lock()
+                                    .unwrap()
+                                    .insert(peer_id.clone(), (tok_hex.clone(), ttx));
+                                turn_rx_opt = Some(trx);
+                            }
+                        }
+
+                        if let Some(creds) = fetch_turn_credentials(&coord_url).await {
+                            if let Ok(alloc) = TurnAllocation::allocate(
+                                &creds.udp_urls,
+                                &creds.username,
+                                &creds.credential,
+                                Duration::from_secs(3),
+                            )
+                            .await
+                            {
+                                let turn_msg = RoomP2pTurn {
+                                    kind: "room_mesh_turn".to_string(),
+                                    target_id: peer_id.clone(),
+                                    from_id: None,
+                                    session_token_hex: tok_hex.clone(),
+                                    relayed_addr: alloc.relayed_addr.to_string(),
+                                };
+                                let _ = to_peer_tx.send(serde_json::to_string(&turn_msg).unwrap()).await;
+                                let peer_relayed = if let Some(a) = early_addr {
+                                    Some(a)
+                                } else if let Some(trx) = turn_rx_opt {
+                                    tokio::time::timeout(Duration::from_secs(6), trx)
+                                        .await
+                                        .ok()
+                                        .and_then(|r| r.ok())
+                                } else {
+                                    None
+                                };
+                                pending_turns_owned.lock().unwrap().remove(&peer_id);
+                                if let Some(pr) = peer_relayed {
+                                    if let Some((sock, bridge_addr, rtt_ms)) = bind_and_verify_turn_relay(
+                                        alloc,
+                                        pr,
+                                        &tok,
+                                        Arc::clone(&peer_cancel_bg),
+                                    )
+                                    .await
+                                    {
+                                        connected = Some((sock, tok_hex.clone(), rtt_ms, bridge_addr));
+                                        used_turn = true;
+                                    } else {
+                                        last_err = "Kết nối TURN Relay thất bại.".to_string();
+                                    }
+                                } else {
+                                    last_err = "Không nhận được địa chỉ TURN Relay từ thành viên.".to_string();
+                                }
+                            } else {
+                                pending_turns_owned.lock().unwrap().remove(&peer_id);
+                                last_err = "Không khởi tạo được kết nối tới Cloudflare TURN server.".to_string();
+                            }
+                        } else {
+                            pending_turns_owned.lock().unwrap().remove(&peer_id);
+                            last_err = "Không kết nối được P2P UDP (NAT/4G chặn) và Coordinator chưa cấu hình Cloudflare TURN.".to_string();
+                        }
                     }
                 }
             }
@@ -1162,6 +1371,7 @@ fn spawn_mobile_room_mesh_peer(
             return;
         }
 
+        let tr_name = if used_turn { "turn-relay" } else { "p2p-udp" };
         let key = derive_room_p2p_key(&format!("mesh:{room_code}"), &token_hex);
         mesh_rtts.lock().unwrap().insert(peer_id.clone(), rtt_ms);
 
@@ -1169,14 +1379,14 @@ fn spawn_mobile_room_mesh_peer(
             kind: "room_mesh_ready".to_string(),
             target_id: peer_id.clone(),
             session_token_hex: token_hex,
-            transport: "p2p-udp".to_string(),
+            transport: tr_name.to_string(),
             rtt_ms,
         };
         let _ = to_peer_tx.send(serde_json::to_string(&ready).unwrap()).await;
         cb.on_event_json(
             &serde_json::json!({
                 "type": "room_media_transport",
-                "transport": "p2p-udp",
+                "transport": tr_name,
                 "rtt_ms": rtt_ms,
                 "peer_id": peer_id,
             })
@@ -1415,6 +1625,8 @@ async fn run_room_client(
     let mesh_peers: MobileMeshPeersMap = Arc::new(Mutex::new(HashMap::new()));
     let mesh_rtts: Arc<Mutex<HashMap<String, u32>>> = Arc::new(Mutex::new(HashMap::new()));
     let pending_mesh_offers: MobilePendingOffers = Arc::new(Mutex::new(HashMap::new()));
+    let pending_mesh_turns: MobilePendingTurns = Arc::new(Mutex::new(HashMap::new()));
+    let early_mesh_turns: MobileEarlyTurns = Arc::new(Mutex::new(HashMap::new()));
     let mut ping_iv = tokio::time::interval(Duration::from_secs(20));
 
     while !cancel.load(Ordering::Acquire) {
@@ -1451,6 +1663,8 @@ async fn run_room_client(
                                             to_peer_tx.clone(),
                                             local_media_tx.clone(),
                                             &pending_mesh_offers,
+                                            &pending_mesh_turns,
+                                            &early_mesh_turns,
                                             &mesh_peers,
                                             Arc::clone(&mesh_rtts),
                                             Arc::clone(&active_presenter),
@@ -1471,6 +1685,28 @@ async fn run_room_client(
                                             let _ = tx.send(offer);
                                         } else {
                                             g.insert(peer_id, (expected, tx));
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if tp == "room_mesh_turn" {
+                            if let Ok(tmsg) = serde_json::from_value::<RoomP2pTurn>(v) {
+                                if let Some(peer_id) = tmsg.from_id.clone() {
+                                    if let Ok(addr) = tmsg.relayed_addr.parse::<SocketAddr>() {
+                                        let mut g = pending_mesh_turns.lock().unwrap();
+                                        if let Some((expected, tx)) = g.remove(&peer_id) {
+                                            if expected == tmsg.session_token_hex {
+                                                let _ = tx.send(addr);
+                                            } else {
+                                                g.insert(peer_id, (expected, tx));
+                                            }
+                                        } else {
+                                            early_mesh_turns
+                                                .lock()
+                                                .unwrap()
+                                                .insert(peer_id, (tmsg.session_token_hex, addr));
                                         }
                                     }
                                 }
@@ -1546,6 +1782,8 @@ async fn run_room_client(
                                                     to_peer_tx.clone(),
                                                     local_media_tx.clone(),
                                                     &pending_mesh_offers,
+                                                    &pending_mesh_turns,
+                                                    &early_mesh_turns,
                                                     &mesh_peers,
                                                     Arc::clone(&mesh_rtts),
                                                     Arc::clone(&active_presenter),

@@ -953,6 +953,7 @@ export class RoomCoordinator extends DurableObject {
     if (
       cmd.type === "room_mesh_hello" ||
       cmd.type === "room_mesh_offer" ||
+      cmd.type === "room_mesh_turn" ||
       cmd.type === "room_mesh_ready" ||
       cmd.type === "room_mesh_failed"
     ) {
@@ -1133,7 +1134,69 @@ export default {
     }
     const url = new URL(request.url);
     if (url.pathname === "/healthz") {
-      return json({ ok: true, service: "lantern-coord-edge", version: "0.6.0", zero_media: true });
+      return json({ ok: true, service: "lantern-coord-edge", version: "0.8.0", zero_media: true });
+    }
+
+    if (url.pathname === "/v1/turn/credentials" && request.method === "POST") {
+      if (env.CF_TURN_KEY_ID && env.CF_TURN_API_TOKEN) {
+        try {
+          const cfResp = await fetch(
+            `https://rtc.live.cloudflare.com/v1/turn/keys/${env.CF_TURN_KEY_ID}/credentials/generate-ice-servers`,
+            {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${env.CF_TURN_API_TOKEN}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({ ttl: 3600 }),
+            }
+          );
+          if (!cfResp.ok) {
+            const errTxt = await cfResp.text().catch(() => "");
+            return json({ available: false, error: `Cloudflare TURN API HTTP ${cfResp.status}: ${errTxt}` });
+          }
+          const data = await cfResp.json();
+          const servers = Array.isArray(data.iceServers) ? data.iceServers : [];
+          const turnEntry = servers.find((s) => s && s.username && s.credential && Array.isArray(s.urls));
+          if (!turnEntry) {
+            return json({ available: false, error: "Cloudflare TURN response missing iceServers credentials" });
+          }
+          const rawUrls = turnEntry.urls.filter(
+            (u) => typeof u === "string" && u.startsWith("turn:") && !u.includes("transport=tcp")
+          );
+          const udpUrls = rawUrls
+            .map((u) => u.replace(/^turn:/, "").split("?")[0])
+            .filter(Boolean);
+          return json({
+            available: true,
+            provider: "cloudflare-calls",
+            ttl: 3600,
+            udp_urls: udpUrls.length ? udpUrls : ["turn.cloudflare.com:3478", "turn.cloudflare.com:53"],
+            username: turnEntry.username,
+            credential: turnEntry.credential,
+          });
+        } catch (err) {
+          return json({ available: false, error: `Cloudflare TURN fetch error: ${String(err)}` });
+        }
+      }
+      if (env.TURN_URLS && env.TURN_USERNAME && env.TURN_CREDENTIAL) {
+        const udpUrls = String(env.TURN_URLS)
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        return json({
+          available: udpUrls.length > 0,
+          provider: "custom-turn",
+          ttl: 3600,
+          udp_urls: udpUrls,
+          username: env.TURN_USERNAME,
+          credential: env.TURN_CREDENTIAL,
+        });
+      }
+      return json({
+        available: false,
+        error: "TURN chưa được cấu hình trên Coordinator (thiếu CF_TURN_KEY_ID / CF_TURN_API_TOKEN)",
+      });
     }
 
     if (url.pathname === "/v1/auth/register" || url.pathname === "/v1/auth/login") {
