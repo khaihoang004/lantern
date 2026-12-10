@@ -714,7 +714,21 @@ pub(crate) async fn room_settings(
     Ok(Json(serde_json::json!({ "ok": true, "room": room_state_json(room) })))
 }
 
-async fn write_ws_frame<W: AsyncWrite + Unpin>(
+pub(crate) fn build_ws_switching_response(key_hdr: &str) -> Option<axum::response::Response> {
+    let digest = openssl::sha::sha1(format!("{key_hdr}{WS_GUID}").as_bytes());
+    let accept = openssl::base64::encode_block(&digest);
+    let accept_val = HeaderValue::from_str(&accept).ok()?;
+    let mut headers = HeaderMap::new();
+    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    headers.insert(
+        header::HeaderName::from_static("sec-websocket-accept"),
+        accept_val,
+    );
+    Some((StatusCode::SWITCHING_PROTOCOLS, headers).into_response())
+}
+
+pub(crate) async fn write_ws_frame<W: AsyncWrite + Unpin>(
     w: &mut W,
     opcode: u8,
     payload: &[u8],
@@ -738,7 +752,7 @@ async fn write_ws_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn read_ws_frame<R: AsyncRead + Unpin>(
+pub(crate) async fn read_ws_frame<R: AsyncRead + Unpin>(
     r: &mut R,
 ) -> std::io::Result<Option<(u8, Vec<u8>)>> {
     let mut b = [0u8; 2];
@@ -790,9 +804,7 @@ pub(crate) async fn room_ws_upgrade(
     else {
         return (StatusCode::BAD_REQUEST, "Missing Sec-WebSocket-Key").into_response();
     };
-    let digest = openssl::sha::sha1(format!("{key_hdr}{WS_GUID}").as_bytes());
-    let accept = openssl::base64::encode_block(&digest);
-    let Ok(accept_val) = HeaderValue::from_str(&accept) else {
+    let Some(ws_resp) = build_ws_switching_response(key_hdr) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
 
@@ -871,14 +883,7 @@ pub(crate) async fn room_ws_upgrade(
         }
     });
 
-    let mut headers = HeaderMap::new();
-    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
-    headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
-    headers.insert(
-        header::HeaderName::from_static("sec-websocket-accept"),
-        accept_val,
-    );
-    (StatusCode::SWITCHING_PROTOCOLS, headers).into_response()
+    ws_resp
 }
 
 async fn handle_room_ws_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(

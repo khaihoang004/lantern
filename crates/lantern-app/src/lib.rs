@@ -692,10 +692,22 @@ async fn get_turn_config(State(state): State<AppState>) -> Json<lantern_net::tur
 async fn post_turn_config(
     State(state): State<AppState>,
     Json(cfg): Json<lantern_net::turn::TurnConfig>,
-) -> Json<serde_json::Value> {
+) -> (StatusCode, Json<serde_json::Value>) {
+    if !cfg.is_valid() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "Nhập địa chỉ TURN/API hợp lệ (kèm Username/Password hoặc Secret nếu cần)."
+            })),
+        );
+    }
     save_turn_config(&cfg);
     *state.turn_config.lock().unwrap() = cfg.clone();
-    Json(serde_json::json!({ "ok": true, "turn_config": cfg }))
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "turn_config": cfg })),
+    )
 }
 
 async fn post_host_quality(
