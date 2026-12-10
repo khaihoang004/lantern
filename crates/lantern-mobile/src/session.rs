@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -581,164 +582,279 @@ async fn run_wan_1on1_client(
     cb.on_event_json(r#"{"type":"disconnected"}"#);
 }
 
+fn extract_room_member_id(m: &Value) -> Option<&str> {
+    m.get("id")
+        .or_else(|| m.get("member_id"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+}
+
+type MobilePendingOffers = Arc<Mutex<HashMap<String, (String, oneshot::Sender<RoomP2pOffer>)>>>;
+type MobileMeshPeersMap = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
+
 #[allow(clippy::too_many_arguments)]
-fn spawn_room_viewer_p2p(
+fn spawn_mobile_room_mesh_peer(
     coord_url: String,
     room_code: String,
-    presenter_id: String,
+    peer_id: String,
+    incoming_hello: Option<RoomP2pHello>,
     public_stun: bool,
     req_w: u32,
     req_h: u32,
     req_fps: u32,
     req_bitrate: u32,
     to_peer_tx: mpsc::Sender<String>,
-    pending_offer: Arc<Mutex<Option<(String, oneshot::Sender<RoomP2pOffer>)>>>,
+    pending_offers: &MobilePendingOffers,
+    mesh_peers: &MobileMeshPeersMap,
+    mesh_rtts: Arc<Mutex<HashMap<String, u32>>>,
+    active_presenter: Arc<Mutex<Option<String>>>,
     session_cancel: Arc<AtomicBool>,
-    prev_cancel: Option<Arc<AtomicBool>>,
     cb: Arc<dyn SessionCallback>,
-) -> Arc<AtomicBool> {
-    if let Some(prev) = prev_cancel {
-        prev.store(true, Ordering::Release);
-    }
+) {
+    let is_initiator = incoming_hello.is_none();
     let peer_cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut peers = mesh_peers.lock().unwrap();
+        if let Some(prev) = peers.remove(&peer_id) {
+            prev.store(true, Ordering::Release);
+        }
+        if peers.len() >= 12 {
+            return;
+        }
+        peers.insert(peer_id.clone(), Arc::clone(&peer_cancel));
+    }
+
     let peer_cancel_bg = Arc::clone(&peer_cancel);
     let local_only = is_local_coord(&coord_url);
+    let pending_owned = Arc::clone(pending_offers);
+    let peers_map = Arc::clone(mesh_peers);
 
     tokio::spawn(async move {
-        cb.on_event_json(
-            &serde_json::json!({
-                "type": "room_media_transport",
-                "transport": "p2p-connecting",
-                "presenter_id": presenter_id,
-            })
-            .to_string(),
-        );
+        let remove_peer_slot = || {
+            let mut peers = peers_map.lock().unwrap();
+            if peers.get(&peer_id).is_some_and(|c| Arc::ptr_eq(c, &peer_cancel_bg)) {
+                peers.remove(&peer_id);
+            }
+        };
+
+        if mesh_rtts.lock().unwrap().is_empty() {
+            cb.on_event_json(
+                &serde_json::json!({
+                    "type": "room_media_transport",
+                    "transport": "p2p-connecting",
+                    "peer_id": peer_id,
+                })
+                .to_string(),
+            );
+        }
 
         let mut connected: Option<(Arc<UdpSocket>, [u8; 16], String, lantern_net::punch::PunchSuccess)> = None;
-        let mut last_err = String::new();
-        for attempt in 0..2 {
-            if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
+        let mut last_err = "Không kết nối được P2P UDP trực tiếp trong phòng (NAT/4G chặn).".to_string();
+
+        if let Some(hello) = incoming_hello {
+            let Ok(tb) = hex::decode(&hello.session_token_hex) else {
+                remove_peer_slot();
+                return;
+            };
+            if tb.len() != 16 {
+                remove_peer_slot();
                 return;
             }
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(1000)).await;
-                if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
-                    return;
-                }
-            }
-
+            let mut tok = [0u8; 16];
+            tok.copy_from_slice(&tb);
             let sock = match UdpSocket::bind("0.0.0.0:0").await {
                 Ok(s) => Arc::new(s),
                 Err(e) => {
                     last_err = format!("Không mở được UDP P2P: {e}");
-                    continue;
+                    if mesh_rtts.lock().unwrap().is_empty() {
+                        cb.on_event_json(
+                            &serde_json::json!({
+                                "type": "room_media_transport",
+                                "transport": "p2p-failed",
+                                "error": last_err,
+                            })
+                            .to_string(),
+                        );
+                    }
+                    remove_peer_slot();
+                    return;
                 }
             };
-            let udp_candidates = gather_udp_candidates(&sock, local_only, public_stun).await;
-
-            let mut token = [0u8; 16];
-            rand::thread_rng().fill_bytes(&mut token);
-            let token_hex = hex::encode(token);
-
-            let (offer_tx, offer_rx) = oneshot::channel::<RoomP2pOffer>();
-            *pending_offer.lock().unwrap() = Some((token_hex.clone(), offer_tx));
-
-            let hello = RoomP2pHello {
-                kind: "room_p2p_hello".to_string(),
-                target_id: presenter_id.clone(),
+            let cands = if hello.udp_candidates.is_empty() {
+                Vec::new()
+            } else {
+                gather_udp_candidates(&sock, local_only, public_stun).await
+            };
+            let offer = RoomP2pOffer {
+                kind: "room_mesh_offer".to_string(),
+                target_id: peer_id.clone(),
                 from_id: None,
-                session_token_hex: token_hex.clone(),
-                udp_candidates,
+                session_token_hex: hello.session_token_hex.clone(),
+                udp_candidates: cands,
             };
-            if to_peer_tx
-                .send(serde_json::to_string(&hello).unwrap())
+            if let Ok(txt) = serde_json::to_string(&offer) {
+                let _ = to_peer_tx.send(txt).await;
+            }
+            if !peer_cancel_bg.load(Ordering::Acquire) && !session_cancel.load(Ordering::Acquire) {
+                if let Ok(p) = punch_udp_candidates(
+                    &sock,
+                    &hello.udp_candidates,
+                    &tok,
+                    Duration::from_millis(5000),
+                )
                 .await
-                .is_err()
-            {
-                return;
-            }
-
-            let offer = match tokio::time::timeout(Duration::from_secs(8), offer_rx).await {
-                Ok(Ok(o)) => o,
-                _ => {
-                    *pending_offer.lock().unwrap() = None;
-                    last_err = "Hết thời gian chờ P2P từ người trình bày trong phòng.".to_string();
-                    continue;
+                {
+                    connected = Some((sock, tok, hello.session_token_hex, p));
                 }
-            };
-
-            if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
-                return;
             }
-
-            match punch_udp_candidates(
-                &sock,
-                &offer.udp_candidates,
-                &token,
-                Duration::from_millis(5000),
-            )
-            .await
-            {
-                Ok(p) => {
-                    connected = Some((sock, token, token_hex, p));
-                    break;
+        } else {
+            for attempt in 0..2 {
+                if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
+                    remove_peer_slot();
+                    return;
                 }
-                Err(_) => {
-                    last_err = "Không kết nối được P2P UDP trực tiếp tới người trình bày (NAT/4G chặn).".to_string();
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                    if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
+                        remove_peer_slot();
+                        return;
+                    }
+                }
+
+                let sock = match UdpSocket::bind("0.0.0.0:0").await {
+                    Ok(s) => Arc::new(s),
+                    Err(e) => {
+                        last_err = format!("Không mở được UDP P2P: {e}");
+                        continue;
+                    }
+                };
+                let udp_candidates = gather_udp_candidates(&sock, local_only, public_stun).await;
+
+                let mut token = [0u8; 16];
+                rand::thread_rng().fill_bytes(&mut token);
+                let token_hex = hex::encode(token);
+
+                let (offer_tx, offer_rx) = oneshot::channel::<RoomP2pOffer>();
+                pending_owned
+                    .lock()
+                    .unwrap()
+                    .insert(peer_id.clone(), (token_hex.clone(), offer_tx));
+
+                let hello = RoomP2pHello {
+                    kind: "room_mesh_hello".to_string(),
+                    target_id: peer_id.clone(),
+                    from_id: None,
+                    session_token_hex: token_hex.clone(),
+                    udp_candidates,
+                };
+                if to_peer_tx
+                    .send(serde_json::to_string(&hello).unwrap())
+                    .await
+                    .is_err()
+                {
+                    pending_owned.lock().unwrap().remove(&peer_id);
+                    remove_peer_slot();
+                    return;
+                }
+
+                let offer = match tokio::time::timeout(Duration::from_secs(8), offer_rx).await {
+                    Ok(Ok(o)) => o,
+                    _ => {
+                        pending_owned.lock().unwrap().remove(&peer_id);
+                        last_err = "Hết thời gian chờ ứng viên P2P từ thành viên trong phòng.".to_string();
+                        continue;
+                    }
+                };
+                pending_owned.lock().unwrap().remove(&peer_id);
+
+                if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
+                    remove_peer_slot();
+                    return;
+                }
+
+                match punch_udp_candidates(
+                    &sock,
+                    &offer.udp_candidates,
+                    &token,
+                    Duration::from_millis(5000),
+                )
+                .await
+                {
+                    Ok(p) => {
+                        connected = Some((sock, token, token_hex, p));
+                        break;
+                    }
+                    Err(_) => {
+                        last_err = "Không kết nối được P2P UDP trực tiếp trong phòng (NAT/4G chặn).".to_string();
+                    }
                 }
             }
         }
 
         let Some((sock, _token, token_hex, punch)) = connected else {
-            cb.on_event_json(
-                &serde_json::json!({
-                    "type": "room_media_transport",
-                    "transport": "p2p-failed",
-                    "error": last_err,
-                })
-                .to_string(),
-            );
+            if mesh_rtts.lock().unwrap().is_empty() {
+                cb.on_event_json(
+                    &serde_json::json!({
+                        "type": "room_media_transport",
+                        "transport": "p2p-failed",
+                        "error": last_err,
+                    })
+                    .to_string(),
+                );
+            }
+            remove_peer_slot();
             return;
         };
-        let key = derive_room_p2p_key(&room_code, &token_hex);
 
         if peer_cancel_bg.load(Ordering::Acquire) || session_cancel.load(Ordering::Acquire) {
+            remove_peer_slot();
             return;
         }
 
+        let key = derive_room_p2p_key(&format!("mesh:{room_code}"), &token_hex);
+        mesh_rtts.lock().unwrap().insert(peer_id.clone(), punch.rtt_ms);
+
         let ready = RoomP2pReady {
-            kind: "room_p2p_ready".to_string(),
-            target_id: presenter_id.clone(),
+            kind: "room_mesh_ready".to_string(),
+            target_id: peer_id.clone(),
             session_token_hex: token_hex,
             transport: "p2p-udp".to_string(),
             rtt_ms: punch.rtt_ms,
         };
         let _ = to_peer_tx.send(serde_json::to_string(&ready).unwrap()).await;
-        let _ = to_peer_tx
-            .send(
-                serde_json::json!({
-                    "t": "start",
-                    "w": req_w.clamp(320, 3840),
-                    "h": req_h.clamp(240, 2160),
-                    "fps": req_fps.clamp(15, 120),
-                    "bitrate": req_bitrate.clamp(500, 50_000),
-                    "codec": 0
-                })
-                .to_string(),
-            )
-            .await;
-        let _ = to_peer_tx.send(r#"{"t":"idr"}"#.to_string()).await;
-
         cb.on_event_json(
             &serde_json::json!({
                 "type": "room_media_transport",
                 "transport": "p2p-udp",
                 "rtt_ms": punch.rtt_ms,
-                "presenter_id": presenter_id,
+                "peer_id": peer_id,
             })
             .to_string(),
         );
 
+        let is_active_pres = active_presenter.lock().unwrap().as_deref() == Some(peer_id.as_str());
+        if is_active_pres {
+            let _ = to_peer_tx
+                .send(
+                    serde_json::json!({
+                        "t": "start",
+                        "w": req_w.clamp(320, 3840),
+                        "h": req_h.clamp(240, 2160),
+                        "fps": req_fps.clamp(15, 120),
+                        "bitrate": req_bitrate.clamp(500, 50_000),
+                        "codec": 0
+                    })
+                    .to_string(),
+                )
+                .await;
+            let _ = to_peer_tx.send(r#"{"t":"idr"}"#.to_string()).await;
+        }
+
+        let (send_dir, recv_dir) = if is_initiator {
+            (DIR_CLIENT_TO_HOST, DIR_HOST_TO_CLIENT)
+        } else {
+            (DIR_HOST_TO_CLIENT, DIR_CLIENT_TO_HOST)
+        };
         let mut reasm = UdpFrameReassembler::new();
         let mut seq = 1u64;
         let mut buf = [0u8; 4096];
@@ -756,32 +872,38 @@ fn spawn_room_viewer_p2p(
                         }
                         continue;
                     }
-                    if let Some(pt) = decrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, pkt) {
+                    if let Some(pt) = decrypt_udp_packet(&key, recv_dir, pkt) {
                         if pt.len() >= LP_HEADER_LEN && &pt[..2] == LP_MAGIC && pt[2] == PKT_MEDIA {
                             if let Some(frame) = reasm.push_media_chunk(&pt) {
-                                cb.on_media_frame(
-                                    frame.kind,
-                                    frame.flags,
-                                    frame.codec,
-                                    frame.ts_us,
-                                    &frame.payload,
-                                );
+                                if frame.kind == 1 || frame.kind == 2 {
+                                    let pres_match = active_presenter.lock().unwrap().as_deref() == Some(peer_id.as_str());
+                                    if pres_match {
+                                        cb.on_media_frame(
+                                            frame.kind,
+                                            frame.flags,
+                                            frame.codec,
+                                            frame.ts_us,
+                                            &frame.payload,
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
                 }
                 _ = keepalive.tick() => {
                     let lp = build_lp_packet(PKT_KEEPALIVE, 0, 0, 0, 1, 0, 0, 0, &[]);
-                    if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
+                    if let Some(enc) = encrypt_udp_packet(&key, send_dir, seq, &lp) {
                         seq += 1;
                         let _ = sock.send_to(&enc, punch.peer_addr).await;
                     }
                 }
             }
         }
-    });
 
-    peer_cancel
+        mesh_rtts.lock().unwrap().remove(&peer_id);
+        remove_peer_slot();
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -831,10 +953,11 @@ async fn run_room_client(
 
     let mut my_id: Option<String> = None;
     let mut approved = true;
-    let mut active_presenter_p2p: Option<String> = None;
-    let mut viewer_p2p_cancel: Option<Arc<AtomicBool>> = None;
-    let pending_offer: Arc<Mutex<Option<(String, oneshot::Sender<RoomP2pOffer>)>>> =
-        Arc::new(Mutex::new(None));
+    let mut started_presenter: Option<String> = None;
+    let active_presenter: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let mesh_peers: MobileMeshPeersMap = Arc::new(Mutex::new(HashMap::new()));
+    let mesh_rtts: Arc<Mutex<HashMap<String, u32>>> = Arc::new(Mutex::new(HashMap::new()));
+    let pending_mesh_offers: MobilePendingOffers = Arc::new(Mutex::new(HashMap::new()));
     let mut ping_iv = tokio::time::interval(Duration::from_secs(20));
 
     while !cancel.load(Ordering::Acquire) {
@@ -854,14 +977,43 @@ async fn run_room_client(
                 Some(WsMsg::Text(txt)) => {
                     if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                         let tp = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
-                        if tp == "room_p2p_offer" {
+                        if tp == "room_mesh_hello" {
+                            if approved {
+                                if let Ok(hello) = serde_json::from_value::<RoomP2pHello>(v) {
+                                    if let Some(peer_id) = hello.from_id.clone() {
+                                        spawn_mobile_room_mesh_peer(
+                                            coord_url.to_string(),
+                                            room_code.to_string(),
+                                            peer_id,
+                                            Some(hello),
+                                            public_stun,
+                                            req_w,
+                                            req_h,
+                                            req_fps,
+                                            req_bitrate,
+                                            to_peer_tx.clone(),
+                                            &pending_mesh_offers,
+                                            &mesh_peers,
+                                            Arc::clone(&mesh_rtts),
+                                            Arc::clone(&active_presenter),
+                                            Arc::clone(&cancel),
+                                            Arc::clone(&cb),
+                                        );
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if tp == "room_mesh_offer" {
                             if let Ok(offer) = serde_json::from_value::<RoomP2pOffer>(v) {
-                                let mut g = pending_offer.lock().unwrap();
-                                if let Some((expected, tx)) = g.take() {
-                                    if expected == offer.session_token_hex {
-                                        let _ = tx.send(offer);
-                                    } else {
-                                        *g = Some((expected, tx));
+                                if let Some(peer_id) = offer.from_id.clone() {
+                                    let mut g = pending_mesh_offers.lock().unwrap();
+                                    if let Some((expected, tx)) = g.remove(&peer_id) {
+                                        if expected == offer.session_token_hex {
+                                            let _ = tx.send(offer);
+                                        } else {
+                                            g.insert(peer_id, (expected, tx));
+                                        }
                                     }
                                 }
                             }
@@ -871,7 +1023,15 @@ async fn run_room_client(
                             cb.on_event_json(&txt);
                             break;
                         }
-                        if matches!(tp, "room_p2p_hello" | "room_p2p_ready" | "room_p2p_failed") {
+                        if matches!(
+                            tp,
+                            "room_p2p_hello"
+                                | "room_p2p_offer"
+                                | "room_p2p_ready"
+                                | "room_p2p_failed"
+                                | "room_mesh_ready"
+                                | "room_mesh_failed"
+                        ) {
                             continue;
                         }
                         if matches!(tp, "room_welcome" | "room_state" | "room_approved") {
@@ -883,33 +1043,96 @@ async fn run_room_client(
                             }
                             let room_obj = v.get("room").unwrap_or(&v);
                             let presenter = room_obj.get("active_presenter_id").and_then(|x| x.as_str());
+                            *active_presenter.lock().unwrap() = presenter.map(str::to_string);
+
+                            if approved {
+                                if let (Some(mid), Some(arr)) = (
+                                    my_id.as_deref(),
+                                    room_obj.get("members").and_then(|x| x.as_array()),
+                                ) {
+                                    let active_approved: HashSet<String> = arr
+                                        .iter()
+                                        .filter(|m| m.get("approved").and_then(|x| x.as_bool()).unwrap_or(true))
+                                        .filter_map(extract_room_member_id)
+                                        .map(str::to_string)
+                                        .collect();
+                                    {
+                                        let mut mp = mesh_peers.lock().unwrap();
+                                        let mut rtts = mesh_rtts.lock().unwrap();
+                                        mp.retain(|pid, p_cancel| {
+                                            let keep = active_approved.contains(pid);
+                                            if !keep {
+                                                p_cancel.store(true, Ordering::Release);
+                                                rtts.remove(pid);
+                                            }
+                                            keep
+                                        });
+                                    }
+                                    for pid in &active_approved {
+                                        if pid != mid && mid < pid.as_str() {
+                                            let need_spawn = {
+                                                let mp = mesh_peers.lock().unwrap();
+                                                mp.get(pid).map(|c| c.load(Ordering::Acquire)).unwrap_or(true)
+                                            };
+                                            if need_spawn {
+                                                spawn_mobile_room_mesh_peer(
+                                                    coord_url.to_string(),
+                                                    room_code.to_string(),
+                                                    pid.clone(),
+                                                    None,
+                                                    public_stun,
+                                                    req_w,
+                                                    req_h,
+                                                    req_fps,
+                                                    req_bitrate,
+                                                    to_peer_tx.clone(),
+                                                    &pending_mesh_offers,
+                                                    &mesh_peers,
+                                                    Arc::clone(&mesh_rtts),
+                                                    Arc::clone(&active_presenter),
+                                                    Arc::clone(&cancel),
+                                                    Arc::clone(&cb),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             if approved && matches!(presenter, Some(pid) if Some(pid) != my_id.as_deref()) {
                                 if let Some(pid) = presenter {
-                                    if active_presenter_p2p.as_deref() != Some(pid) {
-                                        let pc = spawn_room_viewer_p2p(
-                                            coord_url.to_string(),
-                                            room_code.to_string(),
-                                            pid.to_string(),
-                                            public_stun,
-                                            req_w,
-                                            req_h,
-                                            req_fps,
-                                            req_bitrate,
-                                            to_peer_tx.clone(),
-                                            Arc::clone(&pending_offer),
-                                            Arc::clone(&cancel),
-                                            viewer_p2p_cancel.take(),
-                                            Arc::clone(&cb),
-                                        );
-                                        viewer_p2p_cancel = Some(pc);
-                                        active_presenter_p2p = Some(pid.to_string());
+                                    if started_presenter.as_deref() != Some(pid) {
+                                        started_presenter = Some(pid.to_string());
+                                        let rtt_opt = mesh_rtts.lock().unwrap().get(pid).copied();
+                                        if let Some(rtt_ms) = rtt_opt {
+                                            let _ = to_peer_tx
+                                                .send(
+                                                    serde_json::json!({
+                                                        "t": "start",
+                                                        "w": req_w.clamp(320, 3840),
+                                                        "h": req_h.clamp(240, 2160),
+                                                        "fps": req_fps.clamp(15, 120),
+                                                        "bitrate": req_bitrate.clamp(500, 50_000),
+                                                        "codec": 0
+                                                    })
+                                                    .to_string(),
+                                                )
+                                                .await;
+                                            let _ = to_peer_tx.send(r#"{"t":"idr"}"#.to_string()).await;
+                                            cb.on_event_json(
+                                                &serde_json::json!({
+                                                    "type": "room_media_transport",
+                                                    "transport": "p2p-udp",
+                                                    "rtt_ms": rtt_ms,
+                                                    "presenter_id": pid,
+                                                })
+                                                .to_string(),
+                                            );
+                                        }
                                     }
                                 }
                             } else {
-                                if let Some(prev) = viewer_p2p_cancel.take() {
-                                    prev.store(true, Ordering::Release);
-                                }
-                                active_presenter_p2p = None;
+                                started_presenter = None;
                             }
                         }
                     }
@@ -924,8 +1147,11 @@ async fn run_room_client(
         }
     }
 
-    if let Some(prev) = viewer_p2p_cancel.take() {
-        prev.store(true, Ordering::Release);
+    {
+        let mut mp = mesh_peers.lock().unwrap();
+        for (_, p_cancel) in mp.drain() {
+            p_cancel.store(true, Ordering::Release);
+        }
     }
     let _ = writer.close().await;
     cb.on_event_json(r#"{"type":"disconnected"}"#);

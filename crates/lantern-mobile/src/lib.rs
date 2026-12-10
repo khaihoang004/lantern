@@ -12,9 +12,9 @@ mod tests {
     use std::time::Duration;
 
     use crate::p2p_proto::{
-        build_lp_packet, decrypt_udp_packet, derive_wan_key, encrypt_udp_packet,
-        UdpFrameReassembler, DIR_CLIENT_TO_HOST, DIR_HOST_TO_CLIENT, LP_HEADER_LEN, PKT_CTRL,
-        PKT_MEDIA,
+        build_lp_packet, decrypt_udp_packet, derive_room_p2p_key, derive_wan_key,
+        encrypt_udp_packet, UdpFrameReassembler, DIR_CLIENT_TO_HOST, DIR_HOST_TO_CLIENT,
+        LP_HEADER_LEN, PKT_CTRL, PKT_MEDIA,
     };
     use crate::session::{JoinParams, MobileEngine, SessionCallback};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -230,6 +230,252 @@ mod tests {
         assert_eq!(frames[0].1, 1);
         assert_eq!(frames[0].2, vec![0, 0, 0, 1, 0x65, 0x88]);
         assert!(got_btn, "Host must receive mobile mouse button event over encrypted UDP");
+    }
+
+    #[tokio::test]
+    async fn mobile_engine_room_opens_unified_mesh_on_join_and_receives_late_share() {
+        let coord_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_addr = coord_listener.local_addr().unwrap();
+        let host_udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let host_udp_addr = host_udp.local_addr().unwrap();
+
+        let hello_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let saw_start = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hello_count_bg = Arc::clone(&hello_count);
+        let saw_start_bg = Arc::clone(&saw_start);
+
+        let coord_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut tcp, _)) = coord_listener.accept().await else { break; };
+                let host_udp_clone = Arc::clone(&host_udp);
+                let hello_cnt = Arc::clone(&hello_count_bg);
+                let start_flag = Arc::clone(&saw_start_bg);
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0u8; 4096];
+                    let n = tcp.read(&mut req_buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                    if !req_str.contains("/ws") {
+                        let body = serde_json::json!({
+                            "kind": "room",
+                            "room_code": "987654321",
+                            "title": "Unified Mesh Test",
+                            "room_mode": "meeting",
+                            "requires_pin": false,
+                            "waiting_room": false,
+                            "locked": false,
+                            "allow_anyone_share": true,
+                            "active_presenter_id": null,
+                            "participant_count": 1,
+                            "members": [{"id": "bbb_host", "name": "Host", "role": "owner", "approved": true}]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = tcp.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    let key_hdr = req_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("sec-websocket-key") {
+                                Some(v.trim().to_string())
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap();
+                    let mut h = Sha1::new();
+                    h.update(format!("{key_hdr}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes());
+                    use base64::Engine;
+                    let accept = base64::engine::general_purpose::STANDARD.encode(h.finalize());
+                    let hs = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    tcp.write_all(hs.as_bytes()).await.unwrap();
+
+                    // 1. Send room_welcome WITHOUT active_presenter_id (screen share is OFF).
+                    let welcome = serde_json::json!({
+                        "type": "room_welcome",
+                        "member_id": "aaa_mobile",
+                        "role": "viewer",
+                        "approved": true,
+                        "room": {
+                            "room_code": "987654321",
+                            "title": "Unified Mesh Test",
+                            "room_mode": "meeting",
+                            "active_presenter_id": null,
+                            "members": [
+                                {"id": "aaa_mobile", "name": "Mobile", "role": "viewer", "approved": true},
+                                {"id": "bbb_host", "name": "Host", "role": "owner", "approved": true}
+                            ]
+                        }
+                    })
+                    .to_string();
+                    write_unmasked_text(&mut tcp, &welcome).await;
+
+                    // 2. MobileEngine must immediately send room_mesh_hello BEFORE any screen share.
+                    let hello = read_non_keepalive_json(&mut tcp).await.expect("expected room_mesh_hello");
+                    assert_eq!(hello["type"], "room_mesh_hello");
+                    assert_eq!(hello["target_id"], "bbb_host");
+                    hello_cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+                    let tok_hex = hello["session_token_hex"].as_str().unwrap().to_string();
+                    let client_cands: Vec<SocketAddr> =
+                        serde_json::from_value(hello["udp_candidates"].clone()).unwrap();
+
+                    let offer = serde_json::json!({
+                        "type": "room_mesh_offer",
+                        "from_id": "bbb_host",
+                        "target_id": "aaa_mobile",
+                        "session_token_hex": tok_hex,
+                        "udp_candidates": [host_udp_addr],
+                    })
+                    .to_string();
+                    write_unmasked_text(&mut tcp, &offer).await;
+
+                    let tok_bytes = hex::decode(&tok_hex).unwrap();
+                    let mut tok = [0u8; 16];
+                    tok.copy_from_slice(&tok_bytes);
+                    let peer_addr = lantern_net::punch::punch_udp_candidates(
+                        &host_udp_clone,
+                        &client_cands,
+                        &tok,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    .unwrap()
+                    .peer_addr;
+
+                    // Expect room_mesh_ready right away.
+                    let ready = read_non_keepalive_json(&mut tcp).await.expect("expected room_mesh_ready");
+                    assert_eq!(ready["type"], "room_mesh_ready");
+
+                    // 3. Now Host starts sharing screen AFTER join (no new room_mesh_hello should occur).
+                    let state_share = serde_json::json!({
+                        "type": "room_state",
+                        "room": {
+                            "room_code": "987654321",
+                            "title": "Unified Mesh Test",
+                            "room_mode": "meeting",
+                            "active_presenter_id": "bbb_host",
+                            "active_presenter_name": "Host",
+                            "members": [
+                                {"id": "aaa_mobile", "name": "Mobile", "role": "viewer", "approved": true},
+                                {"id": "bbb_host", "name": "Host", "role": "owner", "approved": true}
+                            ]
+                        }
+                    })
+                    .to_string();
+                    write_unmasked_text(&mut tcp, &state_share).await;
+
+                    let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+                    while tokio::time::Instant::now() < dl {
+                        if let Ok(Some(txt)) =
+                            tokio::time::timeout(Duration::from_millis(250), read_masked_text(&mut tcp)).await
+                        {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                                if v.get("type").and_then(|x| x.as_str()) == Some("room_mesh_hello") {
+                                    hello_cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                }
+                                if v.get("t").and_then(|x| x.as_str()) == Some("start") {
+                                    start_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    // Send screen share IDR frame over the ALREADY-OPEN unified mesh UDP socket & key.
+                    let key = derive_room_p2p_key("mesh:987654321", &tok_hex);
+                    let lp = build_lp_packet(PKT_MEDIA, 1, 1, 0, 1, 1, 0, 5678, &[0, 0, 0, 1, 0x65, 0x99]);
+                    let enc = encrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, 1, &lp).unwrap();
+                    let _ = host_udp_clone.send_to(&enc, peer_addr).await;
+
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                });
+            }
+        });
+
+        let eng = MobileEngine::new().unwrap();
+        let sink = Arc::new(TestSink::default());
+        eng.smart_join(
+            JoinParams {
+                coord_url: format!("http://{coord_addr}"),
+                code: "987654321".to_string(),
+                pin: String::new(),
+                display_name: "MobileTest".to_string(),
+                public_stun: false,
+                req_width: 1280,
+                req_height: 720,
+                req_fps: 60,
+                req_bitrate_kbps: 6000,
+            },
+            sink.clone(),
+        );
+
+        for _ in 0..40 {
+            if !sink.frames.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        eng.disconnect();
+        coord_task.abort();
+        tokio::task::spawn_blocking(move || drop(eng)).await.unwrap();
+
+        let frames = sink.frames.lock().unwrap();
+        assert!(!frames.is_empty(), "Mobile must receive late screen share over already-open mesh");
+        assert_eq!(frames[0].0, 1);
+        assert_eq!(frames[0].1, 1);
+        assert_eq!(frames[0].2, vec![0, 0, 0, 1, 0x65, 0x99]);
+        assert_eq!(hello_count.load(std::sync::atomic::Ordering::SeqCst), 1, "must open mesh only once on join");
+        assert!(saw_start.load(std::sync::atomic::Ordering::SeqCst), "must send start command on late share");
+        let events = sink.events.lock().unwrap();
+        assert!(
+            events.iter().any(|e| e.contains(r#""transport":"p2p-udp""#)),
+            "must emit connected p2p-udp event: {events:?}"
+        );
+    }
+
+    async fn read_non_keepalive_json(r: &mut tokio::net::TcpStream) -> Option<serde_json::Value> {
+        for _ in 0..8 {
+            let txt = read_masked_text(r).await?;
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                if v.get("type").and_then(|x| x.as_str()) == Some("keepalive") {
+                    continue;
+                }
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    async fn read_masked_text(r: &mut tokio::net::TcpStream) -> Option<String> {
+        let mut hdr = [0u8; 2];
+        r.read_exact(&mut hdr).await.ok()?;
+        let len7 = hdr[1] & 0x7F;
+        let len = if len7 == 126 {
+            let mut ext = [0u8; 2];
+            r.read_exact(&mut ext).await.ok()?;
+            u16::from_be_bytes(ext) as usize
+        } else {
+            len7 as usize
+        };
+        let mut mask = [0u8; 4];
+        r.read_exact(&mut mask).await.ok()?;
+        let mut pl = vec![0u8; len];
+        r.read_exact(&mut pl).await.ok()?;
+        for (i, b) in pl.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+        String::from_utf8(pl).ok()
     }
 
     async fn write_unmasked_text(w: &mut tokio::net::TcpStream, s: &str) {
