@@ -41,5 +41,13 @@ object LanternNative {
 
     external fun sendJson(json: String): Boolean
 
+    external fun sendMediaFrame(
+        kind: Int,
+        flags: Int,
+        codec: Int,
+        tsUs: Long,
+        data: ByteArray,
+    ): Boolean
+
     external fun disconnect()
 }

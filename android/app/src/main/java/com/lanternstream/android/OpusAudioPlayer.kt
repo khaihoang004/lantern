@@ -14,7 +14,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
-class OpusAudioPlayer {
+class OpusAudioPlayer(private val channels: Int = 2) {
     @Volatile
     private var codec: MediaCodec? = null
 
@@ -38,10 +38,10 @@ class OpusAudioPlayer {
             if (running.get()) return
             try {
                 val sampleRate = 48000
-                val channels = 2
+                val chMask = if (channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
                 val minBuf = AudioTrack.getMinBufferSize(
                     sampleRate,
-                    AudioFormat.CHANNEL_OUT_STEREO,
+                    chMask,
                     AudioFormat.ENCODING_PCM_16BIT,
                 ).coerceAtLeast(4096)
 
@@ -56,7 +56,7 @@ class OpusAudioPlayer {
                         AudioFormat.Builder()
                             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                             .setSampleRate(sampleRate)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                            .setChannelMask(chMask)
                             .build(),
                     )
                     .setBufferSizeInBytes(minBuf * 4)

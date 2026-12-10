@@ -1,12 +1,15 @@
 package com.lanternstream.android
 
 import android.Manifest
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -45,6 +48,25 @@ import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
+private data class RoomMemberUi(
+    val id: String,
+    val name: String,
+    val role: String,
+    val approved: Boolean,
+    val micOn: Boolean,
+    val camOn: Boolean,
+    val handRaised: Boolean,
+)
+
+private data class PendingPreJoin(
+    val coordUrl: String,
+    val title: String,
+    val mode: String,
+    val pin: String,
+    val publicStun: Boolean,
+    val preset: QualityPreset,
+)
+
 private enum class ConsoleTab { CONNECT, ROOM, SETTINGS }
 private enum class QualityPreset(val label: String, val w: Int, val h: Int, val fps: Int, val bitrate: Int) {
     MOBILE_4G("480p · 30fps · 2 Mbps (Tiết kiệm 4G)", 854, 480, 30, 2000),
@@ -59,6 +81,10 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var videoDecoder: HardwareVideoDecoder
     private lateinit var audioPlayer: OpusAudioPlayer
+    private lateinit var voicePlayer: OpusAudioPlayer
+    private val micCapturer = AndroidMicCapturer()
+    private val cameraCapturer = AndroidCameraCapturer()
+    private val screenCapturer = AndroidScreenCapturer()
 
     private val isStreamingState = mutableStateOf(false)
     private val statusTextState = mutableStateOf("Sẵn sàng kết nối P2P UDP (0 media qua Coordinator)")
@@ -72,7 +98,23 @@ class MainActivity : ComponentActivity() {
     private val myMemberIdState = mutableStateOf<String?>(null)
     private val activePresenterIdState = mutableStateOf<String?>(null)
     private val activePresenterNameState = mutableStateOf<String?>(null)
+    private val allowAnyoneShareState = mutableStateOf(true)
+    private val roomWaitingEnabledState = mutableStateOf(false)
+    private val roomLockedState = mutableStateOf(false)
     private val audioMutedState = mutableStateOf(false)
+    private val micOnState = mutableStateOf(false)
+    private val camOnState = mutableStateOf(false)
+    private val camFrontState = mutableStateOf(true)
+    private val screenShareOnState = mutableStateOf(false)
+    private val handRaisedState = mutableStateOf(false)
+    private val remoteCamActiveState = mutableStateOf(false)
+    private val roomMembers = mutableStateListOf<RoomMemberUi>()
+    private val pendingPreJoinState = mutableStateOf<PendingPreJoin?>(null)
+    private val preJoinMicWant = mutableStateOf(false)
+    private val preJoinCamWant = mutableStateOf(false)
+    private var appliedPreJoinMedia = false
+    private var pendingPermAction: (() -> Unit)? = null
+
     private val fpsState = mutableIntStateOf(0)
     private val kbpsState = mutableIntStateOf(0)
     private val videoWidthState = mutableIntStateOf(1280)
@@ -91,6 +133,61 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val micPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val act = pendingPermAction
+        pendingPermAction = null
+        if (granted) {
+            act?.invoke()
+        } else {
+            Toast.makeText(this, "Cần cấp quyền Micro để bật tiếng trong phòng họp", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private val camCapturePermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val act = pendingPermAction
+        pendingPermAction = null
+        if (granted) {
+            act?.invoke()
+        } else {
+            Toast.makeText(this, "Cần cấp quyền Camera để phát hình trong phòng họp", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private val screenShareLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { res ->
+        if (res.resultCode == Activity.RESULT_OK && res.data != null) {
+            LanternScreenShareService.start(this)
+            val dataIntent = res.data!!
+            val code = res.resultCode
+            mainHandler.postDelayed({
+                if (!isStreamingState.value) {
+                    LanternScreenShareService.stop(this)
+                    return@postDelayed
+                }
+                val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                val mp = try {
+                    mpm.getMediaProjection(code, dataIntent)
+                } catch (t: Throwable) {
+                    Log.w("LanternScreen", "getMediaProjection error: ${t.message}")
+                    null
+                }
+                if (mp != null && screenCapturer.start(this, mp)) {
+                    screenShareOnState.value = true
+                    LanternNative.sendJson("{\"type\":\"start_share\"}")
+                    Toast.makeText(this, "Đang chia sẻ màn hình điện thoại", Toast.LENGTH_SHORT).show()
+                } else {
+                    LanternScreenShareService.stop(this)
+                    Toast.makeText(this, "Không thể khởi động chia sẻ màn hình", Toast.LENGTH_SHORT).show()
+                }
+            }, 140)
+        }
+    }
+
     private val coordUrlState = mutableStateOf(DEFAULT_COORD_URL)
     private val codeInputState = mutableStateOf("")
     private val pinInputState = mutableStateOf("")
@@ -104,7 +201,8 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         LanternNative.init()
 
-        audioPlayer = OpusAudioPlayer()
+        audioPlayer = OpusAudioPlayer(2)
+        voicePlayer = OpusAudioPlayer(1)
         videoDecoder = HardwareVideoDecoder(
             onStats = { fps, w, h ->
                 val kbps = ((bytesCounter.getAndSet(0) * 8L) / 1000L).toInt()
@@ -147,25 +245,166 @@ class MainActivity : ComponentActivity() {
                     } else {
                         ConsoleScreen()
                     }
+                    pendingPreJoinState.value?.let { pj ->
+                        var tmpName by remember(pj) { mutableStateOf(displayNameState.value) }
+                        var wantMic by preJoinMicWant
+                        var wantCam by preJoinCamWant
+                        AlertDialog(
+                            onDismissRequest = { pendingPreJoinState.value = null },
+                            title = { Text("Chuẩn bị vào Phòng họp") },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    OutlinedTextField(
+                                        value = tmpName,
+                                        onValueChange = { tmpName = it.take(32) },
+                                        label = { Text("Tên hiển thị") },
+                                        singleLine = true,
+                                    )
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text("🎤 Bật Micro khi vào phòng")
+                                        Switch(checked = wantMic, onCheckedChange = { wantMic = it })
+                                    }
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text("📷 Bật Camera khi vào phòng")
+                                        Switch(checked = wantCam, onCheckedChange = { wantCam = it })
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                Button(onClick = {
+                                    val cleanName = tmpName.trim().ifEmpty { android.os.Build.MODEL ?: "Android" }
+                                    displayNameState.value = cleanName
+                                    pendingPreJoinState.value = null
+                                    startCreateRoom(pj.coordUrl, pj.title, pj.mode, pj.pin, cleanName, pj.publicStun, pj.preset)
+                                }) { Text("Vào phòng") }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { pendingPreJoinState.value = null }) { Text("Huỷ") }
+                            },
+                        )
+                    }
                 }
             }
         }
     }
 
     override fun onDestroy() {
+        stopLocalMediaTracks()
         LanternNative.disconnect()
         videoDecoder.stop()
         audioPlayer.stop()
+        voicePlayer.stop()
         super.onDestroy()
+    }
+
+    private fun stopLocalMediaTracks() {
+        micCapturer.stop()
+        micOnState.value = false
+        cameraCapturer.stop()
+        camOnState.value = false
+        screenCapturer.stop()
+        screenShareOnState.value = false
+        LanternScreenShareService.stop(this)
+    }
+
+    private fun syncRoomMediaState() {
+        if (roomCodeState.value == null) return
+        val obj = JSONObject()
+            .put("type", "media_state")
+            .put("mic_on", micOnState.value)
+            .put("cam_on", camOnState.value)
+            .put("hand_raised", handRaisedState.value)
+            .put("noise_filter", true)
+        LanternNative.sendJson(obj.toString())
+    }
+
+    private fun toggleMic(enable: Boolean) {
+        if (!enable) {
+            micCapturer.stop()
+            micOnState.value = false
+            syncRoomMediaState()
+            return
+        }
+        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            pendingPermAction = { toggleMic(true) }
+            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        if (micCapturer.start()) {
+            micOnState.value = true
+            syncRoomMediaState()
+        } else {
+            Toast.makeText(this, "Không mở được micro", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun toggleCamera(enable: Boolean) {
+        if (!enable) {
+            cameraCapturer.stop()
+            camOnState.value = false
+            syncRoomMediaState()
+            return
+        }
+        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            pendingPermAction = { toggleCamera(true) }
+            camCapturePermLauncher.launch(Manifest.permission.CAMERA)
+            return
+        }
+        if (cameraCapturer.start(this, camFrontState.value)) {
+            camOnState.value = true
+            syncRoomMediaState()
+        } else {
+            Toast.makeText(this, "Không mở được camera", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun switchCamera() {
+        if (!camOnState.value) return
+        if (cameraCapturer.switchCamera(this)) {
+            camFrontState.value = cameraCapturer.isFront()
+        }
+    }
+
+    private fun toggleScreenShare(enable: Boolean) {
+        if (!enable) {
+            screenCapturer.stop()
+            LanternScreenShareService.stop(this)
+            screenShareOnState.value = false
+            LanternNative.sendJson("{\"type\":\"stop_share\"}")
+            return
+        }
+        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        screenShareLauncher.launch(mpm.createScreenCaptureIntent())
     }
 
     private fun makeCallback(): LanternCallback = object : LanternCallback {
         override fun onMediaFrame(kind: Int, flags: Int, codec: Int, tsUs: Long, data: ByteArray) {
             bytesCounter.addAndGet(data.size.toLong())
-            if (kind == 1) {
-                videoDecoder.pushPacket(codec, flags, tsUs, data)
-            } else if (kind == 2) {
-                audioPlayer.pushPacket(tsUs, data)
+            when (kind) {
+                1 -> videoDecoder.pushPacket(codec, flags, tsUs, data)
+                2 -> audioPlayer.pushPacket(tsUs, data)
+                4 -> voicePlayer.pushPacket(tsUs, data)
+                3 -> {
+                    if (activePresenterIdState.value.isNullOrEmpty() && !screenShareOnState.value) {
+                        if (!remoteCamActiveState.value) {
+                            mainHandler.post { remoteCamActiveState.value = true }
+                        }
+                        // Room camera stream (kind=3) uses H.264 AVC (codecId=0 in HardwareVideoDecoder)
+                        videoDecoder.pushPacket(0, flags, tsUs, data)
+                    }
+                }
             }
         }
 
@@ -209,13 +448,66 @@ class MainActivity : ComponentActivity() {
                 activePresenterIdState.value = presenterId
                 activePresenterNameState.value = roomObj.optString("active_presenter_name").takeIf { it.isNotEmpty() && it != "null" }
                 val assistId = roomObj.optString("remote_assist_member_id").takeIf { it.isNotEmpty() && it != "null" }
+                allowAnyoneShareState.value = roomObj.optBoolean("allow_anyone_share", true)
+                roomWaitingEnabledState.value = roomObj.optBoolean("waiting_room", false)
+                roomLockedState.value = roomObj.optBoolean("locked", false)
+                val membersArr = roomObj.optJSONArray("members")
+                if (membersArr != null) {
+                    val list = mutableListOf<RoomMemberUi>()
+                    var anyRemoteCam = false
+                    val myIdNow = myMemberIdState.value
+                    for (i in 0 until membersArr.length()) {
+                        val m = membersArr.optJSONObject(i) ?: continue
+                        val id = m.optString("id").ifEmpty { m.optString("member_id") }
+                        if (id.isEmpty()) continue
+                        val camOn = m.optBoolean("cam_on", false)
+                        if (camOn && id != myIdNow) anyRemoteCam = true
+                        list.add(
+                            RoomMemberUi(
+                                id = id,
+                                name = m.optString("name", "Thành viên"),
+                                role = m.optString("role", "viewer"),
+                                approved = m.optBoolean("approved", true),
+                                micOn = m.optBoolean("mic_on", false),
+                                camOn = camOn,
+                                handRaised = m.optBoolean("hand_raised", false),
+                            ),
+                        )
+                    }
+                    roomMembers.clear()
+                    roomMembers.addAll(list)
+                    if (!anyRemoteCam) {
+                        remoteCamActiveState.value = false
+                    }
+                }
                 if (v.optString("type") == "room_welcome") {
                     waitingRoomState.value = !v.optBoolean("approved", true)
                 } else if (v.optString("type") == "room_approved") {
                     waitingRoomState.value = false
                 }
                 val myId = myMemberIdState.value
+                if (screenShareOnState.value && presenterId != myId) {
+                    screenCapturer.stop()
+                    LanternScreenShareService.stop(this)
+                    screenShareOnState.value = false
+                }
                 viewOnlyState.value = !(mode == "remote_control" || (!myId.isNullOrEmpty() && myId == assistId))
+                if (!waitingRoomState.value && !appliedPreJoinMedia) {
+                    appliedPreJoinMedia = true
+                    if (preJoinMicWant.value) toggleMic(true)
+                    if (preJoinCamWant.value) toggleCamera(true)
+                }
+            }
+            "director_cmd" -> {
+                val act = v.optString("action")
+                val by = v.optString("by", "Chủ phòng")
+                if (act == "mute_mic") {
+                    toggleMic(false)
+                    Toast.makeText(this, "$by đã tắt micro của bạn", Toast.LENGTH_SHORT).show()
+                } else if (act == "stop_cam") {
+                    toggleCamera(false)
+                    Toast.makeText(this, "$by đã tắt camera của bạn", Toast.LENGTH_SHORT).show()
+                }
             }
             "room_waiting" -> {
                 waitingRoomState.value = true
@@ -319,13 +611,19 @@ class MainActivity : ComponentActivity() {
             return
         }
         chatMessages.clear()
+        roomMembers.clear()
+        appliedPreJoinMedia = false
+        remoteCamActiveState.value = false
+        handRaisedState.value = false
         roomCodeState.value = null
         activeRoomPinState.value = pin.trim()
         transportState.value = "Đang dò STUN & P2P UDP..."
         statusTextState.value = "Đang kết nối tới $digits..."
         videoDecoder.start()
         audioPlayer.start()
+        voicePlayer.start()
         audioPlayer.setMuted(audioMutedState.value)
+        voicePlayer.setMuted(audioMutedState.value)
         isStreamingState.value = true
         LanternNative.smartJoin(
             coordUrl,
@@ -351,12 +649,18 @@ class MainActivity : ComponentActivity() {
         preset: QualityPreset,
     ) {
         chatMessages.clear()
+        roomMembers.clear()
+        appliedPreJoinMedia = false
+        remoteCamActiveState.value = false
+        handRaisedState.value = false
         roomCodeState.value = null
         activeRoomPinState.value = pin.trim()
         transportState.value = "Đang tạo phòng họp P2P..."
         videoDecoder.start()
         audioPlayer.start()
+        voicePlayer.start()
         audioPlayer.setMuted(audioMutedState.value)
+        voicePlayer.setMuted(audioMutedState.value)
         isStreamingState.value = true
         LanternNative.createRoom(
             coordUrl,
@@ -374,6 +678,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun stopSession() {
+        stopLocalMediaTracks()
         val isOwner = roomCodeState.value != null && myRoomRoleState.value == "owner"
         if (isOwner) {
             LanternNative.sendJson("{\"type\":\"end_room\"}")
@@ -386,14 +691,20 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun stopStreamUiOnly() {
+        stopLocalMediaTracks()
         videoDecoder.stop()
         audioPlayer.stop()
+        voicePlayer.stop()
         isStreamingState.value = false
         roomCodeState.value = null
         myRoomRoleState.value = "viewer"
         myMemberIdState.value = null
         activePresenterIdState.value = null
         activePresenterNameState.value = null
+        remoteCamActiveState.value = false
+        handRaisedState.value = false
+        appliedPreJoinMedia = false
+        roomMembers.clear()
         waitingRoomState.value = false
         activeRoomPinState.value = ""
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -637,7 +948,14 @@ class MainActivity : ComponentActivity() {
                                 )
                                 Button(
                                     onClick = {
-                                        startCreateRoom(coordUrl, roomTitle, roomMode, roomPin, displayName, publicStun, preset)
+                                        pendingPreJoinState.value = PendingPreJoin(
+                                            coordUrl = coordUrl,
+                                            title = roomTitle,
+                                            mode = roomMode,
+                                            pin = roomPin,
+                                            publicStun = publicStun,
+                                            preset = preset,
+                                        )
                                     },
                                     modifier = Modifier.fillMaxWidth().height(48.dp),
                                 ) {
@@ -706,6 +1024,7 @@ class MainActivity : ComponentActivity() {
         var showHud by remember { mutableStateOf(true) }
         var showKeyboardDialog by remember { mutableStateOf(false) }
         var showChatDialog by remember { mutableStateOf(false) }
+        var showParticipantsDialog by remember { mutableStateOf(false) }
         var typedText by remember { mutableStateOf("") }
         var chatDraft by remember { mutableStateOf("") }
         val context = LocalContext.current
@@ -814,22 +1133,52 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-            } else if (roomCodeState.value != null && activePresenterIdState.value.isNullOrEmpty()) {
+            } else if (roomCodeState.value != null && activePresenterIdState.value.isNullOrEmpty() && !remoteCamActiveState.value && !screenShareOnState.value) {
                 val rc = roomCodeState.value ?: ""
+                val isOwner = myRoomRoleState.value == "owner"
+                val canShareNow = isOwner || myRoomRoleState.value == "presenter" || allowAnyoneShareState.value
                 Box(Modifier.fillMaxSize().background(Color(0xCC0D1117)), contentAlignment = Alignment.Center) {
                     Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22))) {
                         Column(
-                            Modifier.padding(24.dp),
+                            Modifier.padding(22.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Text("Phòng họp đã sẵn sàng", fontWeight = FontWeight.Bold, fontSize = 18.sp)
                             Text("Mã phòng: $rc", color = Color(0xFF58A6FF), fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                             Text(
-                                "Đang chờ người trình bày chia sẻ màn hình...",
+                                "${roomMembers.size.coerceAtLeast(1)} thành viên · Bật Mic, Camera hoặc Chia sẻ màn hình bên dưới",
                                 color = Color(0xFF8B949E),
-                                fontSize = 13.sp,
+                                fontSize = 12.sp,
                             )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = { toggleMic(!micOnState.value) },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (micOnState.value) Color(0xFF238636) else Color(0xFF30363D),
+                                    ),
+                                ) { Text(if (micOnState.value) "🎤 Đang bật Mic" else "🎤 Bật Mic") }
+                                Button(
+                                    onClick = { toggleCamera(!camOnState.value) },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (camOnState.value) Color(0xFF238636) else Color(0xFF30363D),
+                                    ),
+                                ) { Text(if (camOnState.value) "📷 Đang bật Cam" else "📷 Bật Cam") }
+                            }
+                            if (canShareNow) {
+                                Button(
+                                    onClick = { toggleScreenShare(true) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) { Text("🖥 Chia sẻ màn hình điện thoại") }
+                            } else {
+                                OutlinedButton(
+                                    onClick = {
+                                        LanternNative.sendJson("{\"type\":\"request_share\"}")
+                                        Toast.makeText(context, "Đã gửi yêu cầu xin chia sẻ màn hình", Toast.LENGTH_SHORT).show()
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) { Text("✋ Xin quyền chia sẻ màn hình") }
+                            }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(
                                     onClick = {
@@ -919,10 +1268,67 @@ class MainActivity : ComponentActivity() {
                                 val next = !audioMutedState.value
                                 audioMutedState.value = next
                                 audioPlayer.setMuted(next)
+                                voicePlayer.setMuted(next)
                             },
-                            label = { Text(if (audioMutedState.value) "🔇 Tắt tiếng" else "🔊 Tiếng", fontSize = 11.sp) },
+                            label = { Text(if (audioMutedState.value) "🔇 Loa tắt" else "🔊 Loa", fontSize = 11.sp) },
                         )
                         if (roomCodeState.value != null) {
+                            val isOwner = myRoomRoleState.value == "owner"
+                            val canShareNow = isOwner || myRoomRoleState.value == "presenter" || allowAnyoneShareState.value
+                            AssistChip(
+                                onClick = { toggleMic(!micOnState.value) },
+                                colors = AssistChipDefaults.assistChipColors(
+                                    containerColor = if (micOnState.value) Color(0xFF1F4D2B) else Color.Transparent,
+                                ),
+                                label = { Text(if (micOnState.value) "🎤 Mic BẬT" else "🎤 Mic", fontSize = 11.sp) },
+                            )
+                            AssistChip(
+                                onClick = { toggleCamera(!camOnState.value) },
+                                colors = AssistChipDefaults.assistChipColors(
+                                    containerColor = if (camOnState.value) Color(0xFF1F4D2B) else Color.Transparent,
+                                ),
+                                label = { Text(if (camOnState.value) "📷 Cam BẬT" else "📷 Cam", fontSize = 11.sp) },
+                            )
+                            if (camOnState.value) {
+                                AssistChip(
+                                    onClick = { switchCamera() },
+                                    label = { Text(if (camFrontState.value) "🔄 Cam sau" else "🔄 Cam trước", fontSize = 11.sp) },
+                                )
+                            }
+                            if (screenShareOnState.value) {
+                                AssistChip(
+                                    onClick = { toggleScreenShare(false) },
+                                    colors = AssistChipDefaults.assistChipColors(containerColor = Color(0xFF7A2828)),
+                                    label = { Text("⏹ Dừng chia sẻ", fontSize = 11.sp) },
+                                )
+                            } else if (canShareNow) {
+                                AssistChip(
+                                    onClick = { toggleScreenShare(true) },
+                                    label = { Text("🖥 Chia sẻ màn", fontSize = 11.sp) },
+                                )
+                            } else {
+                                AssistChip(
+                                    onClick = {
+                                        LanternNative.sendJson("{\"type\":\"request_share\"}")
+                                        Toast.makeText(context, "Đã gửi xin quyền chia sẻ", Toast.LENGTH_SHORT).show()
+                                    },
+                                    label = { Text("✋ Xin chia sẻ", fontSize = 11.sp) },
+                                )
+                            }
+                            AssistChip(
+                                onClick = {
+                                    handRaisedState.value = !handRaisedState.value
+                                    syncRoomMediaState()
+                                },
+                                colors = AssistChipDefaults.assistChipColors(
+                                    containerColor = if (handRaisedState.value) Color(0xFF5A430D) else Color.Transparent,
+                                ),
+                                label = { Text(if (handRaisedState.value) "✋ Đang giơ tay" else "✋ Giơ tay", fontSize = 11.sp) },
+                            )
+                            AssistChip(
+                                onClick = { showParticipantsDialog = true },
+                                label = { Text("👥 ${roomMembers.size.coerceAtLeast(1)}", fontSize = 11.sp) },
+                            )
                             AssistChip(
                                 onClick = { showChatDialog = true },
                                 label = { Text("💬 Chat (${chatMessages.size})", fontSize = 11.sp) },
@@ -1030,6 +1436,126 @@ class MainActivity : ComponentActivity() {
                 },
                 dismissButton = {
                     TextButton(onClick = { showChatDialog = false }) { Text("Đóng") }
+                },
+            )
+        }
+
+        if (showParticipantsDialog) {
+            val isOwner = myRoomRoleState.value == "owner"
+            AlertDialog(
+                onDismissRequest = { showParticipantsDialog = false },
+                title = { Text("Thành viên (${roomMembers.size}) & Cài đặt phòng") },
+                text = {
+                    Column(
+                        Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (isOwner) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("Cho phép mọi người chia sẻ màn", fontSize = 13.sp, modifier = Modifier.weight(1f))
+                                Switch(
+                                    checked = allowAnyoneShareState.value,
+                                    onCheckedChange = {
+                                        LanternNative.sendJson(
+                                            JSONObject().put("type", "update_room").put("allow_anyone_share", it).toString(),
+                                        )
+                                    },
+                                )
+                            }
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("Bật phòng chờ duyệt", fontSize = 13.sp, modifier = Modifier.weight(1f))
+                                Switch(
+                                    checked = roomWaitingEnabledState.value,
+                                    onCheckedChange = {
+                                        LanternNative.sendJson(
+                                            JSONObject().put("type", "update_room").put("waiting_room", it).toString(),
+                                        )
+                                    },
+                                )
+                            }
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("Khoá phòng (chặn vào mới)", fontSize = 13.sp, modifier = Modifier.weight(1f))
+                                Switch(
+                                    checked = roomLockedState.value,
+                                    onCheckedChange = {
+                                        LanternNative.sendJson(
+                                            JSONObject().put("type", "update_room").put("locked", it).toString(),
+                                        )
+                                    },
+                                )
+                            }
+                            HorizontalDivider()
+                        }
+                        roomMembers.forEach { m ->
+                            val badges = buildString {
+                                if (m.role == "owner") append("👑 ")
+                                if (m.micOn) append("🎤 ")
+                                if (m.camOn) append("📷 ")
+                                if (m.handRaised) append("✋ ")
+                                if (!m.approved) append("⏳ ")
+                            }
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("$badges${m.name}", fontSize = 13.sp, modifier = Modifier.weight(1f))
+                                if (isOwner && m.id != myMemberIdState.value) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        if (!m.approved) {
+                                            TextButton(
+                                                onClick = {
+                                                    LanternNative.sendJson(
+                                                        JSONObject().put("type", "approve_member").put("member_id", m.id).put("approve", true).toString(),
+                                                    )
+                                                },
+                                            ) { Text("Duyệt", fontSize = 11.sp) }
+                                        }
+                                        if (m.micOn) {
+                                            TextButton(
+                                                onClick = {
+                                                    LanternNative.sendJson(
+                                                        JSONObject().put("type", "director_mute_mic").put("member_id", m.id).toString(),
+                                                    )
+                                                },
+                                            ) { Text("Tắt Mic", fontSize = 11.sp) }
+                                        }
+                                        if (m.camOn) {
+                                            TextButton(
+                                                onClick = {
+                                                    LanternNative.sendJson(
+                                                        JSONObject().put("type", "director_stop_cam").put("member_id", m.id).toString(),
+                                                    )
+                                                },
+                                            ) { Text("Tắt Cam", fontSize = 11.sp) }
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                LanternNative.sendJson(
+                                                    JSONObject().put("type", "kick_member").put("member_id", m.id).toString(),
+                                                )
+                                            },
+                                        ) { Text("Đuổi", fontSize = 11.sp, color = Color(0xFFF85149)) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showParticipantsDialog = false }) { Text("Đóng") }
                 },
             )
         }
