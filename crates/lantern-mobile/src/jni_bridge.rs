@@ -22,7 +22,7 @@ struct JniCallback {
 }
 
 impl SessionCallback for JniCallback {
-    fn on_media_frame(&self, kind: u8, flags: u8, codec: u8, ts_us: u64, data: &[u8]) {
+    fn on_media_frame(&self, peer_tag: u32, kind: u8, flags: u8, codec: u8, ts_us: u64, data: &[u8]) {
         let Ok(mut env) = self.vm.attach_current_thread_permanently() else {
             return;
         };
@@ -32,8 +32,9 @@ impl SessionCallback for JniCallback {
         let _ = env.call_method(
             self.cb_ref.as_obj(),
             "onMediaFrame",
-            "(IIIJ[B)V",
+            "(IIIIJ[B)V",
             &[
+                JValue::Int(peer_tag as jint),
                 JValue::Int(kind as jint),
                 JValue::Int(flags as jint),
                 JValue::Int(codec as jint),
