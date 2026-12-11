@@ -4,6 +4,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <mmsystem.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <mmdeviceapi.h>
@@ -225,8 +226,14 @@ static uint64_t mono_us(void) {
 
 static void sleep_us_precise(uint64_t us) {
     if (us == 0) return;
-    DWORD ms = (DWORD)(us / 1000ULL);
-    if (ms > 0) Sleep(ms);
+    uint64_t target = mono_us() + us;
+    if (us >= 2000ULL) {
+        DWORD ms = (DWORD)((us - 1000ULL) / 1000ULL);
+        if (ms > 0) Sleep(ms);
+    }
+    while (mono_us() < target) {
+        SwitchToThread();
+    }
 }
 
 static uint32_t read_le32(const uint8_t* p) {
@@ -592,7 +599,7 @@ static bool grab_win_frame(WinCaptureCtx* cap) {
 
     DXGI_OUTDUPL_FRAME_INFO fi = {0};
     IDXGIResource* res = NULL;
-    HRESULT hr = cap->dup->lpVtbl->AcquireNextFrame(cap->dup, 16, &fi, &res);
+    HRESULT hr = cap->dup->lpVtbl->AcquireNextFrame(cap->dup, 4, &fi, &res);
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
         return true; // Reuse latest frame cleanly
     }
@@ -966,6 +973,7 @@ static void* video_worker_fn(void* arg) {
     uint64_t fps_win_t0 = mono_us();
     uint32_t fps_win_cnt = 0;
     int last_kbps = kbps;
+    bool timer_hi = (timeBeginPeriod(1) == TIMERR_NOERROR);
 
     while (atomic_load(&g_host.session_active)) {
         uint64_t t_start = mono_us();
@@ -1066,6 +1074,7 @@ static void* video_worker_fn(void* arg) {
         }
     }
 
+    if (timer_hi) timeEndPeriod(1);
     destroy_video_send_scratch(&scratch);
     if (sws) sws_freeContext(sws);
     free(synth_buf);
@@ -1217,6 +1226,8 @@ static void* audio_worker_fn(void* arg) {
     fec_pkt.rtp.header = 0x80;
     fec_pkt.rtp.packetType = 127;
     fec_pkt.fecHeader.payloadType = 97;
+    bool timer_hi = (timeBeginPeriod(1) == TIMERR_NOERROR);
+    uint64_t next_tick_us = mono_us();
 
     while (atomic_load(&g_host.session_active)) {
         uint64_t t0 = mono_us();
@@ -1318,10 +1329,16 @@ static void* audio_worker_fn(void* arg) {
         }
         seq++;
         rtp_ts += 5;
-        uint64_t elapsed = mono_us() - t0;
-        if (elapsed < 5000) sleep_us_precise(5000 - elapsed);
+        next_tick_us += 5000ULL;
+        uint64_t now_us = mono_us();
+        if (next_tick_us > now_us) {
+            sleep_us_precise(next_tick_us - now_us);
+        } else if (now_us - next_tick_us > 25000ULL) {
+            next_tick_us = now_us;
+        }
     }
 
+    if (timer_hi) timeEndPeriod(1);
     if (wasapi.active || wasapi.com_init) destroy_wasapi_loopback(&wasapi);
     if (cbc_ctx) EVP_CIPHER_CTX_free(cbc_ctx);
     if (rs) reed_solomon_release(rs);

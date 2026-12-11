@@ -3,12 +3,14 @@ package com.lanternstream.android
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class HardwareVideoDecoder(
     private val onStats: (fps: Int, width: Int, height: Int) -> Unit,
@@ -38,6 +40,20 @@ class HardwareVideoDecoder(
     private val curWidth = AtomicInteger(1280)
     private val curHeight = AtomicInteger(720)
     private var worker: Thread? = null
+    private val lastFrameAt = AtomicLong(0)
+
+    fun hasRecentFrame(): Boolean {
+        val lastFrame = lastFrameAt.get()
+        return lastFrame != 0L && SystemClock.elapsedRealtime() - lastFrame < 5_000L
+    }
+
+    fun resetVideoSource() {
+        synchronized(surfaceLock) {
+            resetKeyWait()
+            releaseCodecLocked()
+            lastFrameAt.set(0)
+        }
+    }
 
     fun attachSurface(surface: Surface?) {
         var needIdr = false
@@ -66,6 +82,7 @@ class HardwareVideoDecoder(
 
     fun start() {
         if (running.getAndSet(true)) return
+        lastFrameAt.set(0)
         awaitingKey.set(true)
         worker = Thread({ decodeLoop() }, "LanternVideoDec").apply { start() }
     }
@@ -187,6 +204,7 @@ class HardwareVideoDecoder(
                             when {
                                 outIdx >= 0 -> {
                                     mc.releaseOutputBuffer(outIdx, true)
+                                    lastFrameAt.set(SystemClock.elapsedRealtime())
                                     fpsCount++
                                 }
                                 outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {

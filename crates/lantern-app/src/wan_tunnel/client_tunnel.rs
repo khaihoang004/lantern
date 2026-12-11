@@ -265,10 +265,10 @@ pub async fn connect_wan_hybrid(
             && turn_cfg.smart_probe_enabled
             && punch.rtt_ms >= SMART_PROBE_RTT_THRESHOLD_MS
             && !local_only
-            && consent.public_stun
         {
             let _ = writer.send_text(r#"{"type":"zk_probe_start"}"#).await;
             let mut turn_opt: Option<(Arc<UdpSocket>, SocketAddr, Arc<AtomicBool>)> = None;
+            let mut sent_turn_offer = false;
             if let Some(creds) = fetch_turn_credentials(&turn_cfg).await {
                 if let Ok(alloc) = TurnAllocation::allocate(
                     &creds.udp_urls,
@@ -288,6 +288,7 @@ pub async fn connect_wan_hybrid(
                             enc_addr_hex,
                         };
                         let _ = writer.send_text(&serde_json::to_string(&offer).unwrap()).await;
+                        sent_turn_offer = true;
                         let mut host_relayed: Option<SocketAddr> = None;
                         let td = Instant::now() + Duration::from_secs(5);
                         while Instant::now() < td {
@@ -333,6 +334,9 @@ pub async fn connect_wan_hybrid(
                     }
                 }
             }
+            if !sent_turn_offer {
+                let _ = writer.send_text(r#"{"type":"zk_probe_abort"}"#).await;
+            }
             if let Some((turn_sock, turn_addr, turn_cancel)) = turn_opt {
                 let (p2p_stats, turn_stats) = tokio::join!(
                     probe_udp_path(
@@ -369,7 +373,7 @@ pub async fn connect_wan_hybrid(
         (chosen_sock, chosen_addr, chosen_rtt)
     } else {
         let mut turn_connected: Option<(Arc<UdpSocket>, SocketAddr, u32)> = None;
-        if !local_only && consent.public_stun {
+        if !local_only && turn_cfg.relay_enabled() {
             if let Some(creds) = fetch_turn_credentials(&turn_cfg).await {
                 if let Ok(alloc) = TurnAllocation::allocate(
                     &creds.udp_urls,

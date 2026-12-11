@@ -140,12 +140,16 @@ class MainActivity : ComponentActivity() {
                     Log.w("LanternScreen", "getMediaProjection error: ${t.message}")
                     null
                 }
+                val quality = presetState.value
                 val capKbps = if (transportState.value.contains("TURN", ignoreCase = true)) {
-                    turnMaxBitrateKbpsState.intValue
+                    minOf(quality.bitrate, turnMaxBitrateKbpsState.intValue)
                 } else {
-                    3_000
+                    quality.bitrate
                 }
-                if (mp != null && screenCapturer.start(this, mp, capKbps)) {
+                if (mp != null && screenCapturer.start(this, mp, quality, capKbps) {
+                    Log.i("LanternScreen", "Android stopped projection; sending stop_share")
+                    if (screenShareOnState.value) toggleScreenShare(false)
+                }) {
                     screenShareOnState.value = true
                     LanternNative.sendJson("{\"type\":\"start_share\"}")
                     Toast.makeText(this, "Đang chia sẻ màn hình điện thoại", Toast.LENGTH_SHORT).show()
@@ -163,7 +167,7 @@ class MainActivity : ComponentActivity() {
     internal val activeRoomPinState = mutableStateOf("")
     private val displayNameState = mutableStateOf(android.os.Build.MODEL ?: "Android")
     private val publicStunState = mutableStateOf(true)
-    private val presetState = mutableStateOf(QualityPreset.BALANCED)
+    private val presetState = mutableStateOf(QualityPreset())
     private val turnEnabledState = mutableStateOf(false)
     private val turnEndpointState = mutableStateOf("")
     private val turnUsernameState = mutableStateOf("")
@@ -400,7 +404,12 @@ class MainActivity : ComponentActivity() {
         override fun onMediaFrame(peerTag: Int, kind: Int, flags: Int, codec: Int, tsUs: Long, data: ByteArray) {
             bytesCounter.addAndGet(data.size.toLong())
             when (kind) {
-                1 -> videoDecoder.pushPacket(codec, flags, tsUs, data)
+                1 -> {
+                    val presenter = activePresenterIdState.value
+                    if (roomCodeState.value == null || (presenter != null && presenter != myMemberIdState.value)) {
+                        videoDecoder.pushPacket(codec, flags, tsUs, data)
+                    }
+                }
                 2 -> audioPlayer.pushPacket(tsUs, data)
                 4 -> voiceMixer.pushPacket(peerTag, tsUs, data)
                 3 -> {
@@ -461,6 +470,11 @@ class MainActivity : ComponentActivity() {
                 val mode = roomObj.optString("room_mode", "meeting")
                 roomModeState.value = mode
                 val presenterId = roomObj.optString("active_presenter_id").takeIf { it.isNotEmpty() && it != "null" }
+                if (activePresenterIdState.value != presenterId) {
+                    videoDecoder.resetVideoSource()
+                    remoteCamActiveState.value = false
+                    Log.i("LanternScreen", if (presenterId == null) "Remote presenter stopped" else "Remote presenter changed")
+                }
                 activePresenterIdState.value = presenterId
                 activePresenterNameState.value = roomObj.optString("active_presenter_name").takeIf { it.isNotEmpty() && it != "null" }
                 val assistId = roomObj.optString("remote_assist_member_id").takeIf { it.isNotEmpty() && it != "null" }
@@ -705,7 +719,13 @@ class MainActivity : ComponentActivity() {
 
     internal fun stopSession() {
         stopLocalMediaTracks()
-        val isOwner = roomCodeState.value != null && myRoomRoleState.value == "owner"
+        val isRoom = roomCodeState.value != null
+        val isOwner = isRoom && myRoomRoleState.value == "owner"
+        statusTextState.value = when {
+            isOwner -> "Đã kết thúc phòng họp"
+            isRoom -> "Đã rời phòng họp"
+            else -> "Đã ngắt kết nối"
+        }
         if (isOwner) {
             LanternNative.sendJson("{\"type\":\"end_room\"}")
             stopStreamUiOnly()
@@ -883,24 +903,7 @@ class MainActivity : ComponentActivity() {
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
-                                Text("Chất lượng nhận:", fontSize = 12.sp, color = Color(0xFF8B949E))
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    listOf(
-                                        QualityPreset.MOBILE_4G to "480p · 4G",
-                                        QualityPreset.BALANCED to "720p · 60fps",
-                                        QualityPreset.HIGH_WIFI to "1080p · 60fps",
-                                        QualityPreset.QUAD_HD_2K to "2K · 60fps",
-                                    ).forEach { (p, shortLbl) ->
-                                        FilterChip(
-                                            selected = preset == p,
-                                            onClick = { preset = p },
-                                            label = { Text(shortLbl, fontSize = 11.sp) },
-                                        )
-                                    }
-                                }
+                                VideoQualitySelector(preset) { preset = it }
                                 Button(
                                     onClick = {
                                         startJoin(coordUrl, codeInput, pinInput, displayName, publicStun, preset)

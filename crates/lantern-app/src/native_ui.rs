@@ -145,8 +145,16 @@ struct DecodedRgbaFrame {
     seq: u64,
 }
 
+const SCREEN_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct ScreenFeed {
+    pending: Option<DecodedRgbaFrame>,
+    last_decoded_at: Option<Instant>,
+}
+
 struct StreamFeedState {
-    latest_frame: Arc<Mutex<Option<DecodedRgbaFrame>>>,
+    screen: Mutex<ScreenFeed>,
     room_state: Arc<Mutex<Option<Value>>>,
     chat_log: Arc<Mutex<Vec<(String, String)>>>,
     clip_text: Arc<Mutex<String>>,
@@ -164,7 +172,7 @@ struct StreamFeedState {
 impl StreamFeedState {
     fn new() -> Self {
         Self {
-            latest_frame: Arc::new(Mutex::new(None)),
+            screen: Mutex::new(ScreenFeed::default()),
             room_state: Arc::new(Mutex::new(None)),
             chat_log: Arc::new(Mutex::new(Vec::new())),
             clip_text: Arc::new(Mutex::new(String::new())),
@@ -265,7 +273,8 @@ struct LanternDesktopApp {
     share_mode: ShareModeChoice,
     capture_source: CaptureSourceChoice,
     host_quality: QuickQualityChoice,
-    viewer_quality: QuickQualityChoice,
+    viewer_resolution: QuickQualityChoice,
+    viewer_fps: u32,
     stage: ActiveStage,
 
     // Cached backend snapshots
@@ -332,7 +341,9 @@ struct LanternDesktopApp {
     turn_secret: String,
     turn_max_bitrate_kbps: u32,
     turn_smart_probe: bool,
+    turn_secret_visible: bool,
     turn_status: String,
+    turn_test_running: bool,
 
     // Modals
     show_account_modal: bool,
@@ -347,6 +358,7 @@ struct LanternDesktopApp {
     feed: Option<Arc<StreamFeedState>>,
     video_tex: Option<egui::TextureHandle>,
     last_tex_seq: u64,
+    last_mouse_abs: Option<(i32, i32)>,
     ime_preedit_active: bool,
     active_room_pin: String,
     room_chat_input: String,
@@ -430,7 +442,8 @@ impl LanternDesktopApp {
             share_mode: ShareModeChoice::DirectRemoteControl,
             capture_source: CaptureSourceChoice::FullScreen,
             host_quality: QuickQualityChoice::Auto,
-            viewer_quality: QuickQualityChoice::Balanced720,
+            viewer_resolution: QuickQualityChoice::Balanced720,
+            viewer_fps: 60,
             stage: ActiveStage::Console,
             snapshot: None,
             devices: Vec::new(),
@@ -487,7 +500,9 @@ impl LanternDesktopApp {
             turn_secret: initial_turn.secret,
             turn_max_bitrate_kbps: initial_turn.turn_max_bitrate_kbps,
             turn_smart_probe: initial_turn.smart_probe_enabled,
+            turn_secret_visible: false,
             turn_status: String::new(),
+            turn_test_running: false,
             show_account_modal: false,
             auth_username: String::new(),
             auth_display: String::new(),
@@ -498,6 +513,7 @@ impl LanternDesktopApp {
             feed: None,
             video_tex: None,
             last_tex_seq: 0,
+            last_mouse_abs: None,
             ime_preedit_active: false,
             active_room_pin: String::new(),
             room_chat_input: String::new(),
@@ -608,7 +624,7 @@ impl LanternDesktopApp {
         let to_tx = sess.to_remote_tx.clone();
         let f_clone = Arc::clone(&feed);
         let evt_tx = self.evt_tx.clone();
-        let (vw, vh, vfps, vbr) = self.viewer_quality.params();
+        let (vw, vh, vfps, vbr) = self.viewer_params();
         self.rt.spawn(async move {
             let start_cmd = serde_json::json!({
                 "t": "start",
@@ -650,12 +666,10 @@ impl LanternDesktopApp {
                             if let Some(ref mut d) = dec {
                                 if let Some((w, h, rgba)) = d.decode_rgba(payload) {
                                     awaiting_key = false;
-                                    *f_clone.latest_frame.lock().unwrap() = Some(DecodedRgbaFrame {
-                                        width: w,
-                                        height: h,
-                                        rgba,
-                                        seq,
-                                    });
+                                    *f_clone.screen.lock().unwrap() = ScreenFeed {
+                                        pending: Some(DecodedRgbaFrame { width: w, height: h, rgba, seq }),
+                                        last_decoded_at: Some(Instant::now()),
+                                    };
                                     seq += 1;
                                     frames_sec += 1;
                                     ctx.request_repaint();
@@ -683,6 +697,7 @@ impl LanternDesktopApp {
                     }
                     Ok(Err(_)) => {
                         if !f_clone.stop_flag.load(Ordering::Acquire) {
+                            log_screen_event("WAN feed closed");
                             let _ = evt_tx.send(UiEvent::StageClosed {
                                 is_room: false,
                                 reason: "Máy phát đã dừng chia sẻ".into(),
@@ -704,6 +719,12 @@ impl LanternDesktopApp {
         });
     }
 
+    fn viewer_params(&self) -> (u32, u32, u32, u32) {
+        let (width, height, default_fps, default_kbps) = self.viewer_resolution.params();
+        let bitrate = default_kbps * self.viewer_fps / default_fps;
+        (width, height, self.viewer_fps, bitrate)
+    }
+
     fn start_room_feed(&mut self, ctx: egui::Context, session_id: &str) {
         self.stop_feed();
         let sess = self.state.room_sessions.lock().unwrap().get(session_id).cloned();
@@ -720,7 +741,7 @@ impl LanternDesktopApp {
         let to_tx = sess.to_room_tx.clone();
         let f_clone = Arc::clone(&feed);
         let evt_tx = self.evt_tx.clone();
-        let (vw, vh, vfps, vbr) = self.viewer_quality.params();
+        let (vw, vh, vfps, vbr) = self.viewer_params();
         self.rt.spawn(async move {
             let mut dec: Option<MemVideoDecoder> = None;
             let mut opus = OpusAudioPlayer::new(48000, 2);
@@ -743,6 +764,9 @@ impl LanternDesktopApp {
                         let codec = bin[2] as i32;
                         let payload = &bin[12..];
                         if kind == 1 {
+                            if f_clone.room_state.lock().unwrap().as_ref().and_then(|room| room["active_presenter_id"].as_str()).is_none() {
+                                continue;
+                            }
                             let is_key = (flags & 1) != 0;
                             if awaiting_key && !is_key {
                                 continue;
@@ -753,12 +777,10 @@ impl LanternDesktopApp {
                             if let Some(ref mut d) = dec {
                                 if let Some((w, h, rgba)) = d.decode_rgba(payload) {
                                     awaiting_key = false;
-                                    *f_clone.latest_frame.lock().unwrap() = Some(DecodedRgbaFrame {
-                                        width: w,
-                                        height: h,
-                                        rgba,
-                                        seq,
-                                    });
+                                    *f_clone.screen.lock().unwrap() = ScreenFeed {
+                                        pending: Some(DecodedRgbaFrame { width: w, height: h, rgba, seq }),
+                                        last_decoded_at: Some(Instant::now()),
+                                    };
                                     seq += 1;
                                     frames_sec += 1;
                                     ctx.request_repaint();
@@ -795,9 +817,27 @@ impl LanternDesktopApp {
                                         .and_then(|x| x.as_str())
                                         .map(str::to_string);
                                     let my_id = f_clone.member_id.lock().unwrap().clone();
+                                    let previous_presenter = f_clone.room_state.lock().unwrap()
+                                        .as_ref()
+                                        .and_then(|room| room["active_presenter_id"].as_str())
+                                        .map(str::to_owned);
+                                    if presenter != previous_presenter {
+                                        log_screen_event(if presenter.is_some() {
+                                            "room presenter changed; resetting video"
+                                        } else {
+                                            "room presenter stopped; clearing video"
+                                        });
+                                        if presenter.is_none() {
+                                            *f_clone.toast.lock().unwrap() =
+                                                Some("Người trình bày đã dừng chia sẻ.".into());
+                                        }
+                                        *f_clone.screen.lock().unwrap() = ScreenFeed::default();
+                                        dec = None;
+                                        awaiting_key = true;
+                                    }
+                                    *f_clone.room_state.lock().unwrap() = Some(room_obj);
                                     if presenter != started_for_presenter {
                                         started_for_presenter = presenter.clone();
-                                        awaiting_key = true;
                                         if presenter.is_some() && presenter != my_id {
                                             let start_cmd = serde_json::json!({
                                                 "t": "start",
@@ -811,7 +851,6 @@ impl LanternDesktopApp {
                                             let _ = to_tx.send(start_cmd).await;
                                         }
                                     }
-                                    *f_clone.room_state.lock().unwrap() = Some(room_obj);
                                     ctx.request_repaint();
                                 }
                                 "room_waiting" => {
@@ -850,6 +889,7 @@ impl LanternDesktopApp {
                                         .and_then(|x| x.as_str())
                                         .unwrap_or("Chủ phòng đã kết thúc phòng họp")
                                         .to_string();
+                                    log_screen_event("coordinator reported room closed");
                                     let _ = evt_tx.send(UiEvent::StageClosed { is_room: true, reason });
                                     ctx.request_repaint();
                                     break;
@@ -893,6 +933,7 @@ impl LanternDesktopApp {
                     }
                     Ok(Err(_)) => {
                         if !f_clone.stop_flag.load(Ordering::Acquire) {
+                            log_screen_event("room feed closed");
                             let _ = evt_tx.send(UiEvent::StageClosed {
                                 is_room: true,
                                 reason: "Phòng họp đã kết thúc".into(),
@@ -920,9 +961,120 @@ impl LanternDesktopApp {
         }
         self.video_tex = None;
         self.last_tex_seq = 0;
+        self.last_mouse_abs = None;
         self.local_cam_tex = None;
         self.peer_cam_textures.clear();
         self.room_peer_audio.clear();
+    }
+
+    fn cancel_wan_session(&self, session_id: &str) {
+        if let Some(sess) = self.state.remote_sessions.lock().unwrap().remove(session_id) {
+            sess.cancel.store(true, Ordering::Release);
+        }
+    }
+
+    fn send_stage_json(&self, is_room: bool, session_id: &str, obj: Value) {
+        if is_room {
+            self.send_room_json(session_id, obj);
+        } else {
+            self.send_wan_json(session_id, obj);
+        }
+    }
+
+    fn forward_stage_input(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &egui::Ui,
+        resp: &egui::Response,
+        is_room: bool,
+        session_id: &str,
+    ) {
+        let pointer_pos = resp.hover_pos().or_else(|| {
+            if resp.dragged() {
+                ui.input(|i| i.pointer.interact_pos())
+            } else {
+                None
+            }
+        });
+        if let Some(pos) = pointer_pos {
+            let rect = resp.rect;
+            let x = (((pos.x - rect.left()) / rect.width().max(1.0)) * 65535.0)
+                .clamp(0.0, 65535.0) as i32;
+            let y = (((pos.y - rect.top()) / rect.height().max(1.0)) * 65535.0)
+                .clamp(0.0, 65535.0) as i32;
+            if self.last_mouse_abs != Some((x, y)) {
+                self.last_mouse_abs = Some((x, y));
+                self.send_stage_json(is_room, session_id, serde_json::json!({"t": "abs", "x": x, "y": y}));
+            }
+        }
+
+        let active_pointer = resp.hovered() || resp.dragged();
+        if active_pointer {
+            let (buttons, scroll_y) = ui.input(|i| {
+                let mut btns = Vec::new();
+                for (btn, code) in [
+                    (egui::PointerButton::Primary, 1),
+                    (egui::PointerButton::Middle, 2),
+                    (egui::PointerButton::Secondary, 3),
+                ] {
+                    if i.pointer.button_pressed(btn) {
+                        btns.push((code, true));
+                    }
+                    if i.pointer.button_released(btn) {
+                        btns.push((code, false));
+                    }
+                }
+                (btns, i.raw_scroll_delta.y)
+            });
+            for (code, down) in buttons {
+                self.send_stage_json(is_room, session_id, serde_json::json!({"t": "btn", "b": code, "d": down}));
+            }
+            if scroll_y.abs() >= 1.0 {
+                let dy = (scroll_y * 2.0).round().clamp(-2400.0, 2400.0) as i32;
+                if dy != 0 {
+                    self.send_stage_json(is_room, session_id, serde_json::json!({"t": "wheel", "dy": dy}));
+                }
+            }
+        }
+
+        if !ctx.wants_keyboard_input() && !self.show_clip_modal {
+            let key_cmds: Vec<Value> = ui.input(|i| {
+                let mut out = Vec::new();
+                for ev in &i.events {
+                    match ev {
+                        egui::Event::Text(txt) if !txt.is_empty() => {
+                            out.push(serde_json::json!({"t": "text", "text": txt}));
+                        }
+                        egui::Event::Key { key, pressed, .. } => {
+                            let vk = match key {
+                                egui::Key::Enter => Some(0x0D),
+                                egui::Key::Backspace => Some(0x08),
+                                egui::Key::Tab => Some(0x09),
+                                egui::Key::Escape => Some(0x1B),
+                                egui::Key::Delete => Some(0x2E),
+                                egui::Key::ArrowLeft => Some(0x25),
+                                egui::Key::ArrowUp => Some(0x26),
+                                egui::Key::ArrowRight => Some(0x27),
+                                egui::Key::ArrowDown => Some(0x28),
+                                egui::Key::Home => Some(0x24),
+                                egui::Key::End => Some(0x23),
+                                egui::Key::PageUp => Some(0x21),
+                                egui::Key::PageDown => Some(0x22),
+                                _ => None,
+                            };
+                            if let Some(vk) = vk {
+                                out.push(serde_json::json!({"t": "key", "vk": vk, "d": *pressed}));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                out
+            });
+            for cmd in key_cmds {
+                self.send_stage_json(is_room, session_id, cmd);
+            }
+        }
     }
 
     fn refresh_room_devices(&self) {
@@ -1478,6 +1630,10 @@ impl LanternDesktopApp {
                     "accounts" => self.accounts_status = msg,
                     "policy" => self.policy_status = msg,
                     "update" => self.update_status = msg,
+                    "turn_test" => {
+                        self.turn_test_running = false;
+                        self.turn_status = msg;
+                    }
                     "auth" => self.auth_status = msg,
                     _ => {}
                 },
@@ -1548,6 +1704,10 @@ impl LanternDesktopApp {
                     }
                 }
                 UiEvent::StageClosed { is_room, reason } => {
+                    if let ActiveStage::WanRemote { ref session_id, .. } = self.stage {
+                        let sid = session_id.clone();
+                        self.cancel_wan_session(&sid);
+                    }
                     self.stop_feed();
                     self.stage = ActiveStage::Console;
                     if is_room {
@@ -1759,11 +1919,21 @@ impl Clone for ActiveStage {
 }
 
 impl LanternDesktopApp {
-    fn update_video_texture(&mut self, ctx: &egui::Context) -> Option<egui::TextureId> {
-        let frame_opt = self
-            .feed
-            .as_ref()
-            .and_then(|f| f.latest_frame.lock().unwrap().take());
+    fn update_video_texture(&mut self, ctx: &egui::Context) -> Option<(egui::TextureId, egui::Vec2)> {
+        let (frame_opt, last_decoded_at) = self.feed.as_ref().map_or((None, None), |feed| {
+            let mut screen = feed.screen.lock().unwrap();
+            (screen.pending.take(), screen.last_decoded_at)
+        });
+        let stalled = last_decoded_at.is_some_and(|last| last.elapsed() >= SCREEN_FRAME_TIMEOUT);
+        if stalled || last_decoded_at.is_none() {
+            if self.video_tex.take().is_some() && stalled {
+                log_screen_event("no decoded screen frames for 5s; hiding stale frame");
+            }
+            return None;
+        }
+        if let Some(last) = last_decoded_at {
+            ctx.request_repaint_after(SCREEN_FRAME_TIMEOUT.saturating_sub(last.elapsed()));
+        }
         if let Some(fr) = frame_opt {
             self.last_tex_seq = fr.seq;
             let img = egui::ColorImage::from_rgba_unmultiplied(
@@ -1781,7 +1951,7 @@ impl LanternDesktopApp {
                 }
             }
         }
-        self.video_tex.as_ref().map(|t| t.id())
+        self.video_tex.as_ref().map(|t| (t.id(), t.size_vec2()))
     }
 
     fn render_console(&mut self, ctx: &egui::Context) {
@@ -2140,21 +2310,31 @@ impl LanternDesktopApp {
                 let pressed_enter = (target_resp.lost_focus() || pin_resp.lost_focus())
                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.horizontal(|ui| {
-                    ui.label("Chất lượng nhận:");
-                    egui::ComboBox::from_id_salt("viewer_quality_cb")
-                        .selected_text(self.viewer_quality.label_vi())
+                    ui.label("Độ phân giải nhận:");
+                    egui::ComboBox::from_id_salt("viewer_resolution_cb")
+                        .selected_text(self.viewer_resolution.as_preset_str())
                         .show_ui(ui, |ui| {
-                            for q in [
+                            for resolution in [
                                 QuickQualityChoice::Mobile480,
                                 QuickQualityChoice::Balanced720,
                                 QuickQualityChoice::Sharp1080,
-                                QuickQualityChoice::Ultra1080,
                                 QuickQualityChoice::QuadHd1440,
-                                QuickQualityChoice::Auto,
                             ] {
-                                ui.selectable_value(&mut self.viewer_quality, q, q.label_vi());
+                                ui.selectable_value(
+                                    &mut self.viewer_resolution, resolution, resolution.as_preset_str(),
+                                );
                             }
                         });
+                    ui.label("FPS:");
+                    egui::ComboBox::from_id_salt("viewer_fps_cb")
+                        .selected_text(self.viewer_fps.to_string())
+                        .show_ui(ui, |ui| {
+                            for fps in [30, 60] {
+                                ui.selectable_value(&mut self.viewer_fps, fps, fps.to_string());
+                            }
+                        });
+                    let (_, _, _, kbps) = self.viewer_params();
+                    ui.label(format!("Video mục tiêu {:.1} Mbps", kbps as f32 / 1000.0));
                 });
                 ui.add_space(6.0);
                 let mut trigger_now = pasted_auto_join || pressed_enter;
@@ -2624,6 +2804,55 @@ impl LanternDesktopApp {
         });
     }
 
+    fn turn_config_draft(&self) -> lantern_net::turn::TurnConfig {
+        lantern_net::turn::TurnConfig {
+            enabled: Some(self.turn_enabled),
+            endpoint: self.turn_endpoint.trim().to_string(),
+            username: self.turn_username.trim().to_string(),
+            secret: self.turn_secret.trim().to_string(),
+            turn_max_bitrate_kbps: self.turn_max_bitrate_kbps,
+            smart_probe_enabled: self.turn_smart_probe,
+        }
+    }
+
+    fn test_turn(&mut self, ctx: egui::Context) {
+        let cfg = self.turn_config_draft();
+        self.turn_test_running = true;
+        self.turn_status = "Đang kiểm tra TURN qua UDP…".into();
+        let tx = self.evt_tx.clone();
+        self.rt.spawn(async move {
+            let check = async {
+                let creds = crate::wan_tunnel::fetch_turn_credentials_detailed(&cfg).await?;
+                let started = Instant::now();
+                let allocation = lantern_net::turn::TurnAllocation::allocate_detailed(
+                    &creds.udp_urls,
+                    &creds.username,
+                    &creds.credential,
+                    Duration::from_secs(3),
+                )
+                .await?;
+                let elapsed = started.elapsed().as_millis();
+                let release = allocation.build_refresh_req(0);
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    allocation.sock.send_to(&release, allocation.server_addr),
+                )
+                .await;
+                Ok::<String, String>(format!(
+                    "TURN UDP hoạt động ({}). Cấp địa chỉ relay trong {elapsed} ms.",
+                    allocation.server_addr
+                ))
+            };
+            let message = match tokio::time::timeout(Duration::from_secs(15), check).await {
+                Ok(Ok(message)) => message,
+                Ok(Err(message)) => message,
+                Err(_) => "Hết thời gian kiểm tra TURN UDP (15s).".into(),
+            };
+            let _ = tx.send(UiEvent::StatusMsg("turn_test".into(), message));
+            ctx.request_repaint();
+        });
+    }
+
     fn ui_tab_settings(&mut self, ui: &mut egui::Ui, snap: &Value) {
         ui.group(|ui| {
             ui.heading("Cài đặt tự động thông minh (Auto-Settings)");
@@ -2719,7 +2948,16 @@ impl LanternDesktopApp {
                 });
                 ui.horizontal(|ui| {
                     ui.label("Password / API Token (tùy chọn)");
-                    ui.add(egui::TextEdit::singleline(&mut self.turn_secret).password(true));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.turn_secret)
+                            .password(!self.turn_secret_visible),
+                    );
+                    if ui
+                        .button(if self.turn_secret_visible { "Ẩn" } else { "Hiện" })
+                        .clicked()
+                    {
+                        self.turn_secret_visible = !self.turn_secret_visible;
+                    }
                 });
                 ui.checkbox(
                     &mut self.turn_smart_probe,
@@ -2756,15 +2994,11 @@ impl LanternDesktopApp {
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if ui.button("Lưu cấu hình TURN").clicked() {
-                    let cfg = lantern_net::turn::TurnConfig {
-                        enabled: Some(self.turn_enabled),
-                        endpoint: self.turn_endpoint.trim().to_string(),
-                        username: self.turn_username.trim().to_string(),
-                        secret: self.turn_secret.trim().to_string(),
-                        turn_max_bitrate_kbps: self.turn_max_bitrate_kbps,
-                        smart_probe_enabled: self.turn_smart_probe,
-                    };
+                if ui
+                    .add_enabled(!self.turn_test_running, egui::Button::new("Lưu cấu hình TURN"))
+                    .clicked()
+                {
+                    let cfg = self.turn_config_draft();
                     if cfg.is_valid() {
                         crate::save_turn_config(&cfg);
                         *self.state.turn_config.lock().unwrap() = cfg;
@@ -2775,10 +3009,19 @@ impl LanternDesktopApp {
                                 .into();
                     }
                 }
-                if !self.turn_status.is_empty() {
-                    ui.label(&self.turn_status);
+                if ui
+                    .add_enabled(
+                        !self.turn_test_running && self.turn_enabled && self.turn_config_draft().is_valid(),
+                        egui::Button::new("Kiểm tra TURN"),
+                    )
+                    .clicked()
+                {
+                    self.test_turn(ui.ctx().clone());
                 }
             });
+            if !self.turn_status.is_empty() {
+                ui.label(&self.turn_status);
+            }
         });
 
         ui.add_space(6.0);
@@ -2856,7 +3099,7 @@ impl LanternDesktopApp {
     }
 
     fn render_wan_stage(&mut self, ctx: &egui::Context, session_id: &str, hostname: &str, transport: &str, rtt_ms: u32) {
-        let tex_id = self.update_video_texture(ctx);
+        let video_texture = self.update_video_texture(ctx);
         let (fps, kbps) = self
             .feed
             .as_ref()
@@ -2866,6 +3109,7 @@ impl LanternDesktopApp {
         egui::TopBottomPanel::top("wan_hud").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("← Trang chính").clicked() {
+                    self.cancel_wan_session(session_id);
                     self.stop_feed();
                     self.stage = ActiveStage::Console;
                     return;
@@ -2887,22 +3131,12 @@ impl LanternDesktopApp {
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(tid) = tex_id {
-                let avail = ui.available_size();
-                let resp = ui.add(egui::Image::new((tid, avail)).sense(egui::Sense::click_and_drag()));
-                if let Some(pos) = resp.hover_pos() {
-                    let rect = resp.rect;
-                    let x = (((pos.x - rect.left()) / rect.width().max(1.0)) * 65535.0).clamp(0.0, 65535.0) as i32;
-                    let y = (((pos.y - rect.top()) / rect.height().max(1.0)) * 65535.0).clamp(0.0, 65535.0) as i32;
-                    self.send_wan_json(session_id, serde_json::json!({"t":"abs","x":x,"y":y}));
-                }
-                if resp.clicked() {
-                    self.send_wan_json(session_id, serde_json::json!({"t":"btn","b":1,"d":true}));
-                    self.send_wan_json(session_id, serde_json::json!({"t":"btn","b":1,"d":false}));
-                }
+            if let Some(texture) = video_texture {
+                let resp = draw_shared_screen(ui, texture);
+                self.forward_stage_input(ctx, ui, &resp, false, session_id);
             } else {
                 ui.centered_and_justified(|ui| {
-                    ui.label("Đang chờ khung hình đầu tiên từ máy phát...");
+                    ui.label("Đang chờ hình từ máy phát. Luồng chia sẻ có thể đã bị gián đoạn.");
                 });
             }
         });
@@ -2921,7 +3155,7 @@ impl LanternDesktopApp {
             self.sync_room_cam_textures(ctx, &sess.mesh);
         }
 
-        let tex_id = self.update_video_texture(ctx);
+        let video_texture = self.update_video_texture(ctx);
         let (room_obj, my_id, my_role, waiting, chat, toast, fps, kbps) = {
             if let Some(ref f) = self.feed {
                 (
@@ -3451,7 +3685,7 @@ impl LanternDesktopApp {
                 return;
             }
 
-            let has_stage = is_presenting || tex_id.is_some() || spotlight_id.is_some();
+            let has_stage = presenter_id.is_some() || spotlight_id.is_some();
             if !self.room_layout_grid && has_stage {
                 let total_h = ui.available_height();
                 let strip_h = 112.0f32.min((total_h * 0.26).max(88.0));
@@ -3462,23 +3696,15 @@ impl LanternDesktopApp {
                         ui.centered_and_justified(|ui| {
                             ui.heading("🖥 Bạn đang chia sẻ màn hình cho cả phòng");
                         });
-                    } else if let Some(tid) = tex_id {
-                        let avail = ui.available_size();
-                        let resp = ui.add(egui::Image::new((tid, avail)).sense(egui::Sense::click_and_drag()));
+                    } else if let Some(texture) = video_texture.filter(|_| presenter_id.is_some()) {
+                        let resp = draw_shared_screen(ui, texture);
                         if can_control {
-                            if let Some(pos) = resp.hover_pos() {
-                                let rect = resp.rect;
-                                let x = (((pos.x - rect.left()) / rect.width().max(1.0)) * 65535.0)
-                                    .clamp(0.0, 65535.0) as i32;
-                                let y = (((pos.y - rect.top()) / rect.height().max(1.0)) * 65535.0)
-                                    .clamp(0.0, 65535.0) as i32;
-                                self.send_room_json(session_id, serde_json::json!({"t": "abs", "x": x, "y": y}));
-                            }
-                            if resp.clicked() {
-                                self.send_room_json(session_id, serde_json::json!({"t": "btn", "b": 1, "d": true}));
-                                self.send_room_json(session_id, serde_json::json!({"t": "btn", "b": 1, "d": false}));
-                            }
+                            self.forward_stage_input(ctx, ui, &resp, true, session_id);
                         }
+                    } else if presenter_id.is_some() {
+                        ui.centered_and_justified(|ui| {
+                            ui.label("Đang chờ hình từ người trình bày. Luồng chia sẻ có thể đã bị gián đoạn.");
+                        });
                     } else if let Some(spot) = tiles.iter().find(|t| t.is_spotlight) {
                         let avail = ui.available_rect_before_wrap();
                         draw_participant_tile(
@@ -3859,6 +4085,45 @@ impl LanternDesktopApp {
             self.show_clip_modal = open;
         }
     }
+}
+
+fn log_screen_event(message: &str) {
+    use std::io::Write as _;
+
+    tracing::info!(target: "lantern_screen", "{message}");
+    let dir = lantern_protocol::identity::lantern_state_dir();
+    let result = std::fs::create_dir_all(&dir).and_then(|()| {
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("screen-share.log"))?;
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        writeln!(log, "{timestamp} {message}")
+    });
+    if let Err(error) = result {
+        tracing::warn!(target: "lantern_screen", %error, "could not write screen-share.log");
+    }
+}
+
+fn draw_shared_screen(
+    ui: &mut egui::Ui,
+    (texture_id, frame_size): (egui::TextureId, egui::Vec2),
+) -> egui::Response {
+    let available = ui.available_rect_before_wrap();
+    let scale = (available.width() / frame_size.x)
+        .min(available.height() / frame_size.y)
+        .max(0.0);
+    let size = frame_size * scale;
+    let rect = egui::Rect::from_center_size(available.center(), size);
+    ui.put(
+        rect,
+        egui::Image::new((texture_id, size))
+            .fit_to_exact_size(size)
+            .sense(egui::Sense::click_and_drag()),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

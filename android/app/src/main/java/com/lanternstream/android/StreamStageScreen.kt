@@ -2,6 +2,7 @@ package com.lanternstream.android
 
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.util.Log
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -24,6 +25,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.delay
 import org.json.JSONObject
 import kotlin.math.abs
 
@@ -38,8 +40,24 @@ internal fun MainActivity.StreamStageScreen() {
     val context = LocalContext.current
     val isCurrentlyLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
+    val presenter = activePresenterIdState.value
+    val watchingVideo = roomCodeState.value == null ||
+        (presenter != null && presenter != myMemberIdState.value) || remoteCamActiveState.value
+    val videoFresh = remember(presenter, watchingVideo) { mutableStateOf(false) }
+    LaunchedEffect(presenter, watchingVideo) {
+        while (watchingVideo) {
+            val recent = videoDecoder.hasRecentFrame()
+            if (videoFresh.value && !recent) {
+                Log.i("LanternScreen", "No decoded frames for 5 seconds; hiding last frame")
+            }
+            videoFresh.value = recent
+            delay(250)
+        }
+    }
+
     BoxWithConstraints(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-        val aspect = (videoWidthState.intValue.coerceAtLeast(1).toFloat() / videoHeightState.intValue.coerceAtLeast(1).toFloat()).coerceIn(0.4f, 3.5f)
+        val aspect = videoWidthState.intValue.coerceAtLeast(1).toFloat() /
+            videoHeightState.intValue.coerceAtLeast(1).toFloat()
         val boxAspect = if (maxHeight > 0.dp) maxWidth / maxHeight else 1f
         val videoModifier = if (boxAspect > aspect) {
             Modifier.align(Alignment.Center).fillMaxHeight().aspectRatio(aspect, matchHeightConstraintsFirst = true)
@@ -129,6 +147,11 @@ internal fun MainActivity.StreamStageScreen() {
             },
         )
 
+        if (watchingVideo && !videoFresh.value && !waitingRoomState.value) {
+            Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+                Text("Đang chờ hình. Luồng chia sẻ có thể đã bị gián đoạn.")
+            }
+        }
         if (waitingRoomState.value) {
             Box(Modifier.fillMaxSize().background(Color(0xAA000000)), contentAlignment = Alignment.Center) {
                 Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22), contentColor = Color(0xFFF0F6FC))) {
@@ -141,11 +164,46 @@ internal fun MainActivity.StreamStageScreen() {
                     }
                 }
             }
+        } else if (roomCodeState.value != null && screenShareOnState.value) {
+            val rc = roomCodeState.value ?: ""
+            Box(Modifier.fillMaxSize().background(Color(0xFF0D1117)), contentAlignment = Alignment.Center) {
+                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22), contentColor = Color(0xFFF0F6FC))) {
+                    Column(
+                        Modifier.padding(22.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text("🖥 Bạn đang chia sẻ màn hình điện thoại", fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                        Text("Mã phòng: $rc · ${roomMembers.size.coerceAtLeast(1)} thành viên", color = Color(0xFF8B949E), fontSize = 13.sp)
+                        Button(
+                            onClick = { toggleScreenShare(false) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDA3633), contentColor = Color.White),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("⏹ Dừng chia sẻ màn hình") }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { toggleMic(!micOnState.value) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (micOnState.value) Color(0xFF238636) else Color(0xFF30363D),
+                                    contentColor = Color.White,
+                                ),
+                            ) { Text(if (micOnState.value) "🎤 Đang bật Mic" else "🎤 Bật Mic") }
+                            Button(
+                                onClick = { toggleCamera(!camOnState.value) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (camOnState.value) Color(0xFF238636) else Color(0xFF30363D),
+                                    contentColor = Color.White,
+                                ),
+                            ) { Text(if (camOnState.value) "📷 Đang bật Cam" else "📷 Bật Cam") }
+                        }
+                    }
+                }
+            }
         } else if (roomCodeState.value != null && activePresenterIdState.value.isNullOrEmpty() && !remoteCamActiveState.value && !screenShareOnState.value) {
             val rc = roomCodeState.value ?: ""
             val isOwner = myRoomRoleState.value == "owner"
             val canShareNow = isOwner || myRoomRoleState.value == "presenter" || allowAnyoneShareState.value
-            Box(Modifier.fillMaxSize().background(Color(0xCC0D1117)), contentAlignment = Alignment.Center) {
+            Box(Modifier.fillMaxSize().background(Color(0xFF0D1117)), contentAlignment = Alignment.Center) {
                 Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22), contentColor = Color(0xFFF0F6FC))) {
                     Column(
                         Modifier.padding(22.dp),

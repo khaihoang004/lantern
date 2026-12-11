@@ -325,7 +325,7 @@ fn spawn_mobile_room_mesh_peer(
 
         if connected.is_none()
             && !local_only
-            && public_stun
+            && turn_cfg.relay_enabled()
             && !peer_cancel_bg.load(Ordering::Acquire)
             && !session_cancel.load(Ordering::Acquire)
         {
@@ -437,7 +437,7 @@ fn spawn_mobile_room_mesh_peer(
 
         if !used_turn
             && !local_only
-            && public_stun
+            && turn_cfg.relay_enabled()
             && !peer_cancel_bg.load(Ordering::Acquire)
             && !session_cancel.load(Ordering::Acquire)
         {

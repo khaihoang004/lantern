@@ -303,6 +303,18 @@ fn spawn_host_p2p_udp_pump(
             }
         }
         session_cancel.store(true, Ordering::Release);
+        drop(rx);
+        if state.web_tx.receiver_count() == 0 {
+            let st_stop = state.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if st_stop.web_tx.receiver_count() == 0 {
+                    if let Some(host) = st_stop.host.lock().unwrap().as_ref() {
+                        host.stop_session();
+                    }
+                }
+            })
+            .await;
+        }
     });
 }
 
@@ -314,6 +326,7 @@ struct PendingZkAuth {
 
 enum HostPeerSignal {
     ProbeStart,
+    ProbeAbort,
     TurnAddr(SocketAddr),
     WanReady(String),
 }
@@ -380,6 +393,8 @@ async fn handle_host_zk_verified(
 
     let turn_cfg = state.turn_config.lock().unwrap().clone();
     if let Some(punch) = punch_res {
+        // Direct P2P UDP already succeeded; prevent Coordinator WS close from aborting this session.
+        p2p_established.store(true, Ordering::Release);
         let mut final_sock = punch.socket;
         let mut final_addr = punch.peer_addr;
         let mut final_transport = "p2p-udp".to_string();
@@ -387,7 +402,7 @@ async fn handle_host_zk_verified(
         let mut winning_turn_cancel: Option<Arc<AtomicBool>> = None;
 
         // Wait briefly for client signal: WanReady (domestic <60ms) or ProbeStart (cross-region).
-        if !local_only && consent.public_stun {
+        if !local_only && turn_cfg.relay_enabled() {
             if let Ok(Some(HostPeerSignal::ProbeStart)) =
                 tokio::time::timeout(Duration::from_millis(450), peer_sig_rx.recv()).await
             {
@@ -422,7 +437,9 @@ async fn handle_host_zk_verified(
                                         client_relayed = Some(addr);
                                         break;
                                     }
-                                    Ok(Some(HostPeerSignal::WanReady(_))) | Ok(None) => break,
+                                    Ok(Some(HostPeerSignal::ProbeAbort))
+                                    | Ok(Some(HostPeerSignal::WanReady(_)))
+                                    | Ok(None) => break,
                                     _ => break,
                                 }
                             }
@@ -519,7 +536,7 @@ async fn handle_host_zk_verified(
     }
 
     // Direct P2P UDP blocked by Symmetric/Multi-IP NAT — fallback automatically to TURN Relay if configured.
-    if !local_only && consent.public_stun && !session_cancel.load(Ordering::Acquire) {
+    if !local_only && turn_cfg.relay_enabled() && !session_cancel.load(Ordering::Acquire) {
         if let Some(creds) = fetch_turn_credentials(&turn_cfg).await {
             if let Ok(alloc) = TurnAllocation::allocate(
                 &creds.udp_urls,
@@ -827,6 +844,11 @@ pub fn spawn_host_wan_agent(
                                     } else if kind == "zk_probe_start" {
                                         if let Some((_, ref tx)) = pending_sig_peer {
                                             let _ = tx.try_send(HostPeerSignal::ProbeStart);
+                                        }
+                                        continue;
+                                    } else if kind == "zk_probe_abort" {
+                                        if let Some((_, ref tx)) = pending_sig_peer {
+                                            let _ = tx.try_send(HostPeerSignal::ProbeAbort);
                                         }
                                         continue;
                                     } else if kind == "zk_turn_offer" {

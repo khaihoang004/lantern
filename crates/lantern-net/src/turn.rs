@@ -239,7 +239,7 @@ impl TurnConfig {
         // 3. Shared-secret HMAC-SHA1 TTL URI: turn-secret:SECRET@host:3478
         if ep.get(..12).is_some_and(|s| s.eq_ignore_ascii_case("turn-secret:")) {
             let rest = ep[12..].trim_start_matches("//").trim();
-            let (shared_secret, hosts_str) = match rest.split_once('@') {
+            let (shared_secret, hosts_str) = match rest.rsplit_once('@') {
                 Some((s, h)) => (s.trim(), h.trim()),
                 None => (self.secret.trim(), rest),
             };
@@ -287,7 +287,7 @@ impl TurnConfig {
                 part
             };
             let without_slashes = without_scheme.trim_start_matches("//");
-            let host_part = if let Some((creds_part, host_rest)) = without_slashes.split_once('@') {
+            let host_part = if let Some((creds_part, host_rest)) = without_slashes.rsplit_once('@') {
                 if embedded_user.is_none() {
                     if let Some((u, p)) = creds_part.split_once(':') {
                         if !u.trim().is_empty() && !p.trim().is_empty() {
@@ -752,6 +752,17 @@ impl TurnAllocation {
         credential: &str,
         per_server_timeout: Duration,
     ) -> Result<Self> {
+        Self::allocate_detailed(udp_urls, username, credential, per_server_timeout)
+            .await
+            .map_err(|_| NetError::NoReachableRoute)
+    }
+
+    pub async fn allocate_detailed(
+        udp_urls: &[String],
+        username: &str,
+        credential: &str,
+        per_server_timeout: Duration,
+    ) -> std::result::Result<Self, String> {
         let mut candidates: Vec<SocketAddr> = Vec::new();
         for url in udp_urls {
             let Some(hp) = normalize_turn_host_port(url) else {
@@ -768,12 +779,12 @@ impl TurnAllocation {
             }
         }
         if candidates.is_empty() {
-            return Err(NetError::NoReachableRoute);
+            return Err("Không phân giải được DNS IPv4 cho máy chủ TURN UDP.".to_string());
         }
 
-        let mut last_err = NetError::NoReachableRoute;
+        let mut last_err = "Không kết nối được máy chủ TURN qua UDP.".to_string();
         for server_addr in candidates {
-            match Self::allocate_on_addr(server_addr, username, credential, per_server_timeout).await {
+            match Self::allocate_on_addr_detailed(server_addr, username, credential, per_server_timeout).await {
                 Ok(alloc) => return Ok(alloc),
                 Err(e) => last_err = e,
             }
@@ -781,13 +792,17 @@ impl TurnAllocation {
         Err(last_err)
     }
 
-    async fn allocate_on_addr(
+    async fn allocate_on_addr_detailed(
         server_addr: SocketAddr,
         username: &str,
         credential: &str,
         req_timeout: Duration,
-    ) -> Result<Self> {
-        let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+    ) -> std::result::Result<Self, String> {
+        let sock = Arc::new(
+            UdpSocket::bind("0.0.0.0:0")
+                .await
+                .map_err(|e| format!("Không mở được UDP socket: {e}"))?,
+        );
         let mut tx1 = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut tx1);
         let probe_req = build_stun_message(
@@ -796,7 +811,9 @@ impl TurnAllocation {
             &[(ATTR_REQUESTED_TRANSPORT, TRANSPORT_UDP.to_vec())],
             None,
         );
-        let resp1 = stun_udp_rpc(&sock, server_addr, &probe_req, &tx1, req_timeout).await?;
+        let resp1 = stun_udp_rpc(&sock, server_addr, &probe_req, &tx1, req_timeout)
+            .await
+            .map_err(|_| format!("Hết thời gian chờ phản hồi UDP từ TURN {server_addr} (tường lửa/NAT có thể chặn UDP)."))?;
 
         if resp1.msg_type == MSG_ALLOCATE_RESP {
             if let Some(relayed_addr) = resp1.relayed_addr {
@@ -814,57 +831,80 @@ impl TurnAllocation {
         }
 
         if resp1.msg_type != MSG_ALLOCATE_ERR {
-            return Err(NetError::NoReachableRoute);
+            return Err(format!("Phản hồi TURN không hợp lệ từ {server_addr} (0x{:04x}).", resp1.msg_type));
         }
         let realm = resp1.realm.unwrap_or_default();
-        let nonce = resp1.nonce.unwrap_or_default();
+        let mut nonce = resp1.nonce.unwrap_or_default();
         if realm.is_empty() || nonce.is_empty() {
-            return Err(NetError::NoReachableRoute);
+            return Err(format!(
+                "TURN {server_addr} từ chối bước 1 (mã {:?}) và không cấp realm/nonce.",
+                resp1.error_code
+            ));
         }
 
         let key_material = format!("{username}:{realm}:{credential}");
         let key = md5_digest(key_material.as_bytes());
 
-        let mut tx2 = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut tx2);
-        let auth_req = build_stun_message(
-            MSG_ALLOCATE_REQ,
-            &tx2,
-            &[
-                (ATTR_REQUESTED_TRANSPORT, TRANSPORT_UDP.to_vec()),
-                (ATTR_USERNAME, username.as_bytes().to_vec()),
-                (ATTR_REALM, realm.as_bytes().to_vec()),
-                (ATTR_NONCE, nonce.as_bytes().to_vec()),
-            ],
-            Some(&key),
-        );
-        let resp2 = stun_udp_rpc(&sock, server_addr, &auth_req, &tx2, req_timeout).await?;
-        if resp2.msg_type != MSG_ALLOCATE_RESP {
-            return Err(NetError::NoReachableRoute);
+        for attempt in 0..2 {
+            let mut tx2 = [0u8; 12];
+            rand::thread_rng().fill_bytes(&mut tx2);
+            let auth_req = build_stun_message(
+                MSG_ALLOCATE_REQ,
+                &tx2,
+                &[
+                    (ATTR_REQUESTED_TRANSPORT, TRANSPORT_UDP.to_vec()),
+                    (ATTR_USERNAME, username.as_bytes().to_vec()),
+                    (ATTR_REALM, realm.as_bytes().to_vec()),
+                    (ATTR_NONCE, nonce.as_bytes().to_vec()),
+                ],
+                Some(&key),
+            );
+            let resp2 = stun_udp_rpc(&sock, server_addr, &auth_req, &tx2, req_timeout)
+                .await
+                .map_err(|_| format!("Hết thời gian chờ xác thực TURN {server_addr}."))?;
+            if resp2.msg_type == MSG_ALLOCATE_RESP {
+                let relayed_addr = resp2
+                    .relayed_addr
+                    .ok_or_else(|| format!("TURN {server_addr} không trả về địa chỉ relay."))?;
+                return Ok(Self {
+                    sock,
+                    server_addr,
+                    relayed_addr,
+                    username: username.to_string(),
+                    realm,
+                    nonce,
+                    key,
+                    lifetime_secs: resp2.lifetime.unwrap_or(600),
+                });
+            }
+            if resp2.error_code == Some(438) && attempt == 0 {
+                if let Some(fresh_nonce) = resp2.nonce {
+                    nonce = fresh_nonce;
+                    continue;
+                }
+            }
+            return Err(match resp2.error_code {
+                Some(code) => format!("TURN {server_addr} từ chối xác thực (STUN lỗi {code})."),
+                None => format!("TURN {server_addr} từ chối cấp địa chỉ relay."),
+            });
         }
-        let relayed_addr = resp2.relayed_addr.ok_or(NetError::NoReachableRoute)?;
-        Ok(Self {
-            sock,
-            server_addr,
-            relayed_addr,
-            username: username.to_string(),
-            realm,
-            nonce,
-            key,
-            lifetime_secs: resp2.lifetime.unwrap_or(600),
-        })
+        Err(format!("TURN {server_addr} từ chối cấp địa chỉ relay."))
     }
 
     async fn authed_rpc(
         &mut self,
         msg_type: u16,
-        mut extra_attrs: Vec<(u16, Vec<u8>)>,
+        extra_attrs: &[(u16, Vec<u8>)],
+        xor_peer_addr: Option<SocketAddr>,
         req_timeout: Duration,
     ) -> Result<ParsedStunMsg> {
         for attempt in 0..2 {
             let mut tx = [0u8; 12];
             rand::thread_rng().fill_bytes(&mut tx);
-            let mut attrs = extra_attrs.clone();
+            let mut attrs = extra_attrs.to_vec();
+            if let Some(peer_addr) = xor_peer_addr {
+                attrs.push((ATTR_XOR_PEER_ADDRESS, encode_xor_addr(peer_addr, &tx)));
+            }
             attrs.push((ATTR_USERNAME, self.username.as_bytes().to_vec()));
             if !self.realm.is_empty() {
                 attrs.push((ATTR_REALM, self.realm.as_bytes().to_vec()));
@@ -881,9 +921,6 @@ impl TurnAllocation {
                     continue;
                 }
             }
-            if let Some(new_addr) = extra_attrs.iter_mut().find(|(t, _)| *t == ATTR_XOR_PEER_ADDRESS) {
-                let _ = new_addr;
-            }
             return Ok(resp);
         }
         Err(NetError::NoReachableRoute)
@@ -895,13 +932,8 @@ impl TurnAllocation {
         channel: u16,
         req_timeout: Duration,
     ) -> Result<()> {
-        let mut dummy_tx = [0u8; 12];
         let resp_perm = self
-            .authed_rpc(
-                MSG_CREATE_PERMISSION_REQ,
-                vec![(ATTR_XOR_PEER_ADDRESS, encode_xor_addr(peer_addr, &dummy_tx))],
-                req_timeout,
-            )
+            .authed_rpc(MSG_CREATE_PERMISSION_REQ, &[], Some(peer_addr), req_timeout)
             .await?;
         if resp_perm.msg_type != MSG_CREATE_PERMISSION_RESP {
             return Err(NetError::NoReachableRoute);
@@ -909,14 +941,11 @@ impl TurnAllocation {
 
         let mut ch_val = [0u8; 4];
         ch_val[0..2].copy_from_slice(&channel.to_be_bytes());
-        rand::thread_rng().fill_bytes(&mut dummy_tx);
         let resp_bind = self
             .authed_rpc(
                 MSG_CHANNEL_BIND_REQ,
-                vec![
-                    (ATTR_CHANNEL_NUMBER, ch_val.to_vec()),
-                    (ATTR_XOR_PEER_ADDRESS, encode_xor_addr(peer_addr, &dummy_tx)),
-                ],
+                &[(ATTR_CHANNEL_NUMBER, ch_val.to_vec())],
+                Some(peer_addr),
                 req_timeout,
             )
             .await?;

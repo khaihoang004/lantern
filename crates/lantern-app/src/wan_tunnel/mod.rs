@@ -52,10 +52,14 @@ pub struct WanConnectResult {
     pub rtt_ms: u32,
 }
 
-pub(crate) async fn fetch_turn_credentials(cfg: &TurnConfig) -> Option<TurnCredentials> {
+pub(crate) async fn fetch_turn_credentials_detailed(
+    cfg: &TurnConfig,
+) -> Result<TurnCredentials, String> {
     match cfg.resolve_mode() {
-        TurnResolveMode::Disabled => None,
-        TurnResolveMode::Direct(creds) => Some(creds),
+        TurnResolveMode::Disabled => {
+            Err("Cấu hình TURN chưa bật hoặc thiếu địa chỉ/thông tin xác thực hợp lệ.".to_string())
+        }
+        TurnResolveMode::Direct(creds) => Ok(creds),
         TurnResolveMode::HttpGet { url } => {
             let (status, raw) = crate::updater::http_fetch_with_headers(
                 "GET",
@@ -65,11 +69,15 @@ pub(crate) async fn fetch_turn_credentials(cfg: &TurnConfig) -> Option<TurnCrede
                 Duration::from_secs(5),
             )
             .await
-            .ok()?;
+            .map_err(|e| format!("Không gọi được TURN API: {e}"))?;
             if !(200..300).contains(&status) {
-                return None;
+                return Err(format!(
+                    "TURN API trả về HTTP {status}. Kiểm tra lại URL / Key ID / API Token."
+                ));
             }
-            TurnCredentials::from_ice_servers_json(&raw)
+            TurnCredentials::from_ice_servers_json(&raw).ok_or_else(|| {
+                "TURN API phản hồi không có máy chủ TURN UDP (turn:...?transport=udp) hoặc thiếu username/credential.".to_string()
+            })
         }
         TurnResolveMode::HttpPostBearer {
             url,
@@ -85,11 +93,27 @@ pub(crate) async fn fetch_turn_credentials(cfg: &TurnConfig) -> Option<TurnCrede
                 Duration::from_secs(5),
             )
             .await
-            .ok()?;
+            .map_err(|e| format!("Không gọi được TURN API: {e}"))?;
             if !(200..300).contains(&status) {
-                return None;
+                return Err(format!(
+                    "TURN API trả về HTTP {status}. Kiểm tra lại URL / Key ID / API Token."
+                ));
             }
-            TurnCredentials::from_ice_servers_json(&raw)
+            TurnCredentials::from_ice_servers_json(&raw).ok_or_else(|| {
+                "TURN API phản hồi không có máy chủ TURN UDP (turn:...?transport=udp) hoặc thiếu username/credential.".to_string()
+            })
+        }
+    }
+}
+
+pub(crate) async fn fetch_turn_credentials(cfg: &TurnConfig) -> Option<TurnCredentials> {
+    match fetch_turn_credentials_detailed(cfg).await {
+        Ok(creds) => Some(creds),
+        Err(err) => {
+            if cfg.relay_enabled() {
+                tracing::warn!("TURN credential fetch failed: {err}");
+            }
+            None
         }
     }
 }
