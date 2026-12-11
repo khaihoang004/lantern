@@ -1076,7 +1076,7 @@ fn spawn_room_mesh_peer(
 
         if connected.is_none()
             && !local_only
-            && consent.public_stun
+            && turn_cfg.relay_enabled()
             && !peer_cancel_bg.load(Ordering::Acquire)
             && !session_cancel.load(Ordering::Acquire)
         {
@@ -1201,7 +1201,7 @@ fn spawn_room_mesh_peer(
         // Cross-region Smart Path Probing (only when Direct P2P RTT >= 60 ms).
         if !used_turn
             && !local_only
-            && consent.public_stun
+            && turn_cfg.relay_enabled()
             && !peer_cancel_bg.load(Ordering::Acquire)
             && !session_cancel.load(Ordering::Acquire)
         {
@@ -1710,8 +1710,9 @@ pub(crate) fn stop_room_only_host(state: &AppState) {
 
 fn ensure_host_started_for_room(state: &AppState, synthetic: bool) {
     let cap_src = match state.host_capture_source.lock().unwrap().as_str() {
-        "window" => 1,
-        "pick" => 2,
+        "monitor_pick" => 1,
+        "window" => 2,
+        "pick" => 3,
         _ => 0,
     };
     let cap = state.host_quality.lock().unwrap().clone();

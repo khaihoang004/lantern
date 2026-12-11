@@ -6,12 +6,17 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -38,6 +43,7 @@ internal fun SettingsTabContent(
     onSaveTurnConfig: () -> Boolean,
 ) {
     val context = LocalContext.current
+    var showTurnSecret by remember { mutableStateOf(false) }
     Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22), contentColor = Color(0xFFF0F6FC))) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("Cấu hình Chất lượng & Kết nối", fontWeight = FontWeight.SemiBold)
@@ -48,16 +54,7 @@ internal fun SettingsTabContent(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
-            Text("Chất lượng luồng video:", fontSize = 13.sp, color = Color(0xFF8B949E))
-            QualityPreset.entries.forEach { p ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    RadioButton(selected = preset == p, onClick = { onPresetChange(p) })
-                    Text(p.label, fontSize = 14.sp)
-                }
-            }
+            VideoQualitySelector(preset, onPresetChange)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -111,7 +108,12 @@ internal fun SettingsTabContent(
                     onValueChange = onTurnSecretChange,
                     label = { Text("Password / API Token (tùy chọn)") },
                     singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
+                    visualTransformation = if (showTurnSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        TextButton(onClick = { showTurnSecret = !showTurnSecret }) {
+                            Text(if (showTurnSecret) "Ẩn" else "Hiện", fontSize = 12.sp)
+                        }
+                    },
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Row(
@@ -186,6 +188,39 @@ internal fun SettingsTabContent(
                 fontSize = 12.sp,
                 color = Color(0xFF8B949E),
             )
+        }
+    }
+}
+
+@Composable
+internal fun VideoQualitySelector(quality: QualityPreset, onChange: (QualityPreset) -> Unit) {
+    Column {
+        Text("Độ phân giải video", fontSize = 13.sp)
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            VideoResolution.entries.forEach { resolution ->
+                FilterChip(
+                    selected = quality.resolution == resolution,
+                    onClick = { onChange(quality.copy(resolution = resolution)) },
+                    label = { Text("${resolution.h}p") },
+                )
+            }
+        }
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("FPS", fontSize = 13.sp)
+            for (fps in listOf(30, 60)) {
+                FilterChip(
+                    selected = quality.fps == fps,
+                    onClick = { onChange(quality.copy(fps = fps)) },
+                    label = { Text(fps.toString()) },
+                )
+            }
+            Text("Video mục tiêu ${quality.bitrate / 1000.0} Mbps", fontSize = 12.sp)
         }
     }
 }

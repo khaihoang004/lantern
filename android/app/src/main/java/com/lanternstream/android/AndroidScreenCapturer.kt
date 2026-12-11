@@ -7,6 +7,9 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.projection.MediaProjection
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.Surface
 import java.util.concurrent.atomic.AtomicBoolean
@@ -20,6 +23,7 @@ class AndroidScreenCapturer {
 
     @Volatile
     private var projection: MediaProjection? = null
+    private var projectionCallback: MediaProjection.Callback? = null
 
     @Volatile
     private var virtualDisplay: VirtualDisplay? = null
@@ -34,27 +38,51 @@ class AndroidScreenCapturer {
 
     fun isRunning(): Boolean = running.get()
 
-    fun start(context: Context, mp: MediaProjection, bitrateKbps: Int = 3_000): Boolean {
+    internal fun start(
+        context: Context,
+        mp: MediaProjection,
+        quality: QualityPreset,
+        bitrateKbps: Int,
+        onProjectionStopped: () -> Unit,
+    ): Boolean {
         stop()
         return try {
             val dm = context.resources.displayMetrics
-            val rawW = dm.widthPixels.coerceAtLeast(360)
-            val rawH = dm.heightPixels.coerceAtLeast(360)
-            val maxEdge = 1280
-            val scale = minOf(1f, maxEdge.toFloat() / maxOf(rawW, rawH).toFloat())
+            val rawW = dm.widthPixels.coerceAtLeast(2)
+            val rawH = dm.heightPixels.coerceAtLeast(2)
+            val scale = minOf(
+                1f,
+                quality.w.toFloat() / maxOf(rawW, rawH),
+                quality.h.toFloat() / minOf(rawW, rawH),
+            )
             val w = (((rawW * scale).toInt()) / 2) * 2
             val h = (((rawH * scale).toInt()) / 2) * 2
             val density = dm.densityDpi.coerceAtLeast(160)
 
             val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, bitrateKbps.coerceIn(500, 15_000) * 1_000)
-                setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrateKbps.coerceIn(500, 30_000) * 1_000)
+                setInteger(MediaFormat.KEY_FRAME_RATE, quality.fps)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, quality.fps.toFloat())
+                }
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 1_000_000L)
             }
+            val callback = object : MediaProjection.Callback() {
+                override fun onStop() {
+                    if (projectionCallback === this) onProjectionStopped()
+                }
+            }
+            projection = mp
+            projectionCallback = callback
+            mp.registerCallback(callback, Handler(Looper.getMainLooper()))
+
             val mc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            encoder = mc
             mc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             val surf = mc.createInputSurface()
+            inputSurface = surf
             mc.start()
 
             val vd = mp.createVirtualDisplay(
@@ -68,9 +96,6 @@ class AndroidScreenCapturer {
                 null,
             )
 
-            projection = mp
-            encoder = mc
-            inputSurface = surf
             virtualDisplay = vd
             running.set(true)
 
@@ -80,7 +105,7 @@ class AndroidScreenCapturer {
                 isDaemon = true
                 start()
             }
-            Log.i("LanternScreen", "Screen share started (${w}x$h @ 30fps)")
+            Log.i("LanternScreen", "Screen share started (${w}x$h @ ${quality.fps}fps, target $bitrateKbps kbps)")
             true
         } catch (t: Throwable) {
             Log.w("LanternScreen", "Screen share failed: ${t.message}")
@@ -143,7 +168,11 @@ class AndroidScreenCapturer {
         encoder = null
         try { inputSurface?.release() } catch (_: Throwable) {}
         inputSurface = null
-        try { projection?.stop() } catch (_: Throwable) {}
+        val activeProjection = projection
+        val callback = projectionCallback
         projection = null
+        projectionCallback = null
+        if (callback != null) activeProjection?.unregisterCallback(callback)
+        try { activeProjection?.stop() } catch (_: Throwable) {}
     }
 }
