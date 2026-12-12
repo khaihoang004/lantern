@@ -8,6 +8,7 @@ struct GfTables {
     exp: [u8; 512],
     log: [u8; 256],
     inv: [u8; 256],
+    mul: Box<[[u8; 256]; 256]>,
 }
 
 static GF: OnceLock<GfTables> = OnceLock::new();
@@ -32,7 +33,14 @@ fn gf_tables() -> &'static GfTables {
         for a in 1..=255usize {
             inv[a] = exp[255 - log[a] as usize];
         }
-        GfTables { exp, log, inv }
+        let mut mul = Box::new([[0u8; 256]; 256]);
+        for c in 1..=255usize {
+            let log_c = log[c] as usize;
+            for v in 1..=255usize {
+                mul[c][v] = exp[log_c + log[v] as usize];
+            }
+        }
+        GfTables { exp, log, inv, mul }
     })
 }
 
@@ -62,11 +70,7 @@ fn mul_slice_xor(t: &GfTables, dst: &mut [u8], src: &[u8], coeff: u8) {
         }
         return;
     }
-    let log_c = t.log[coeff as usize] as usize;
-    let mut row = [0u8; 256];
-    for v in 1..=255usize {
-        row[v] = t.exp[log_c + t.log[v] as usize];
-    }
+    let row = &t.mul[coeff as usize];
     for i in 0..len {
         dst[i] ^= row[src[i] as usize];
     }
@@ -84,7 +88,11 @@ pub fn parity_count_for_frame(
         return 0;
     }
     if is_audio && k == 1 {
-        return 1;
+        // Opus already uses in-band FEC / fast PLC; duplicating every 5ms audio packet doubles audio bandwidth.
+        return 0;
+    }
+    if !is_keyframe && k <= 2 && fec_pct <= 15 {
+        return 0;
     }
     let mut raw = (k * fec_pct as usize).div_ceil(100);
     if is_keyframe {

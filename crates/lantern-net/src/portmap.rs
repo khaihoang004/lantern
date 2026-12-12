@@ -308,24 +308,46 @@ async fn discover_upnp_location_ssdp(timeout: Duration) -> Option<String> {
     None
 }
 
-/// Try NAT-PMP first, then UPnP IGD SSDP discovery to map a host UDP port on the router.
+/// Race NAT-PMP and UPnP IGD SSDP concurrently under a strict outer `total_timeout`
+/// so slow/silent home routers can never overrun connection setup.
 pub async fn try_map_udp_port(
     internal_port: u16,
     lifetime_secs: u32,
     total_timeout: Duration,
 ) -> Option<PortMapping> {
-    let pmp_budget = total_timeout.min(Duration::from_millis(350));
-    if let Some(gw) = detect_default_gateway_v4() {
+    let pmp_fut = async {
+        let gw = detect_default_gateway_v4()?;
         let gw_sock = SocketAddr::new(IpAddr::V4(gw), NAT_PMP_PORT);
-        if let Some(mapped) = map_udp_nat_pmp_at(gw_sock, internal_port, lifetime_secs, pmp_budget).await {
-            return Some(mapped);
+        map_udp_nat_pmp_at(gw_sock, internal_port, lifetime_secs, total_timeout).await
+    };
+    let upnp_fut = async {
+        let location = discover_upnp_location_ssdp(total_timeout / 2).await?;
+        let local_ip = first_lan_ipv4()?;
+        map_udp_upnp_via_desc_url(&location, local_ip, internal_port, lifetime_secs, total_timeout / 2).await
+    };
+    tokio::time::timeout(total_timeout, async move {
+        tokio::pin!(pmp_fut);
+        tokio::pin!(upnp_fut);
+        tokio::select! {
+            pmp = &mut pmp_fut => {
+                if pmp.is_some() {
+                    pmp
+                } else {
+                    upnp_fut.await
+                }
+            }
+            upnp = &mut upnp_fut => {
+                if upnp.is_some() {
+                    upnp
+                } else {
+                    pmp_fut.await
+                }
+            }
         }
-    }
-
-    let ssdp_budget = total_timeout.saturating_sub(pmp_budget).max(Duration::from_millis(250));
-    let location = discover_upnp_location_ssdp(ssdp_budget / 2).await?;
-    let local_ip = first_lan_ipv4()?;
-    map_udp_upnp_via_desc_url(&location, local_ip, internal_port, lifetime_secs, ssdp_budget / 2).await
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[cfg(test)]

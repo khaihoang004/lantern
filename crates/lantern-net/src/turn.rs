@@ -763,19 +763,31 @@ impl TurnAllocation {
         credential: &str,
         per_server_timeout: Duration,
     ) -> std::result::Result<Self, String> {
-        let mut candidates: Vec<SocketAddr> = Vec::new();
-        for url in udp_urls {
+        let mut resolve_set = tokio::task::JoinSet::new();
+        for (idx, url) in udp_urls.iter().enumerate() {
             let Some(hp) = normalize_turn_host_port(url) else {
                 continue;
             };
-            let res = timeout(Duration::from_millis(900), lookup_host(hp.as_str())).await;
-            if let Ok(Ok(addrs)) = res {
-                for a in addrs {
-                    if matches!(a.ip(), IpAddr::V4(_)) && !candidates.contains(&a) {
-                        candidates.push(a);
-                        break;
-                    }
-                }
+            resolve_set.spawn(async move {
+                let res = timeout(Duration::from_millis(900), lookup_host(hp.as_str())).await;
+                let addr = res
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .and_then(|addrs| addrs.into_iter().find(|a| matches!(a.ip(), IpAddr::V4(_))));
+                (idx, addr)
+            });
+        }
+        let mut resolved: Vec<(usize, SocketAddr)> = Vec::new();
+        while let Some(res) = resolve_set.join_next().await {
+            if let Ok((idx, Some(a))) = res {
+                resolved.push((idx, a));
+            }
+        }
+        resolved.sort_by_key(|(idx, _)| *idx);
+        let mut candidates: Vec<SocketAddr> = Vec::new();
+        for (_, a) in resolved {
+            if !candidates.contains(&a) {
+                candidates.push(a);
             }
         }
         if candidates.is_empty() {
@@ -803,6 +815,7 @@ impl TurnAllocation {
                 .await
                 .map_err(|e| format!("Không mở được UDP socket: {e}"))?,
         );
+        crate::tune_udp_socket(&sock, 2 * 1024 * 1024, 2 * 1024 * 1024);
         let mut tx1 = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut tx1);
         let probe_req = build_stun_message(
@@ -932,15 +945,9 @@ impl TurnAllocation {
         channel: u16,
         req_timeout: Duration,
     ) -> Result<()> {
-        let resp_perm = self
-            .authed_rpc(MSG_CREATE_PERMISSION_REQ, &[], Some(peer_addr), req_timeout)
-            .await?;
-        if resp_perm.msg_type != MSG_CREATE_PERMISSION_RESP {
-            return Err(NetError::NoReachableRoute);
-        }
-
         let mut ch_val = [0u8; 4];
         ch_val[0..2].copy_from_slice(&channel.to_be_bytes());
+        // RFC 5766 §11.1 / RFC 8656 §12: ChannelBind implicitly installs peer permission, saving 1 full TURN RTT.
         let resp_bind = self
             .authed_rpc(
                 MSG_CHANNEL_BIND_REQ,
@@ -949,7 +956,25 @@ impl TurnAllocation {
                 req_timeout,
             )
             .await?;
-        if resp_bind.msg_type != MSG_CHANNEL_BIND_RESP {
+        if resp_bind.msg_type == MSG_CHANNEL_BIND_RESP {
+            return Ok(());
+        }
+        // Fallback for strict servers requiring explicit CreatePermission first.
+        let resp_perm = self
+            .authed_rpc(MSG_CREATE_PERMISSION_REQ, &[], Some(peer_addr), req_timeout)
+            .await?;
+        if resp_perm.msg_type != MSG_CREATE_PERMISSION_RESP {
+            return Err(NetError::NoReachableRoute);
+        }
+        let resp_bind2 = self
+            .authed_rpc(
+                MSG_CHANNEL_BIND_REQ,
+                &[(ATTR_CHANNEL_NUMBER, ch_val.to_vec())],
+                Some(peer_addr),
+                req_timeout,
+            )
+            .await?;
+        if resp_bind2.msg_type != MSG_CHANNEL_BIND_RESP {
             return Err(NetError::NoReachableRoute);
         }
         Ok(())
@@ -1004,6 +1029,9 @@ pub async fn spawn_turn_udp_bridge(
 ) -> Result<TurnBridgeHandle> {
     let app_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
     let bridge_sock = UdpSocket::bind("127.0.0.1:0").await?;
+    crate::tune_udp_socket(&app_sock, 2 * 1024 * 1024, 2 * 1024 * 1024);
+    crate::tune_udp_socket(&bridge_sock, 2 * 1024 * 1024, 2 * 1024 * 1024);
+    crate::tune_udp_socket(&alloc.sock, 2 * 1024 * 1024, 2 * 1024 * 1024);
     let app_addr = app_sock.local_addr()?;
     let bridge_addr = bridge_sock.local_addr()?;
 
@@ -1055,6 +1083,14 @@ pub async fn spawn_turn_udp_bridge(
                         } else if msg.error_code == Some(438) {
                             if let Some(new_nonce) = msg.nonce {
                                 alloc.nonce = new_nonce;
+                                // Immediately retransmit refresh/bind with fresh nonce so TURN never silently expires.
+                                if msg.msg_type == MSG_REFRESH_ERR {
+                                    let rf = alloc.build_refresh_req(600);
+                                    let _ = alloc.sock.send_to(&rf, alloc.server_addr).await;
+                                } else if msg.msg_type == MSG_CHANNEL_BIND_ERR {
+                                    let cb = alloc.build_channel_bind_req(peer_relayed_addr, channel);
+                                    let _ = alloc.sock.send_to(&cb, alloc.server_addr).await;
+                                }
                             }
                         } else if matches!(msg.msg_type, MSG_REFRESH_RESP | MSG_CHANNEL_BIND_RESP) {
                             if let Some(lt) = msg.lifetime {
@@ -1113,7 +1149,11 @@ pub async fn probe_udp_path(
     let mut finish_at = Instant::now() + tail_wait;
     let mut buf = [0u8; 256];
 
+    let mut recv_count = 0u8;
     loop {
+        if next_seq >= count && recv_count >= count {
+            break;
+        }
         let now = Instant::now();
         if next_seq < count && now >= next_send {
             let pkt = build_probe_pkt(PROBE_REQ, next_seq, token, echo_id);
@@ -1154,6 +1194,7 @@ pub async fn probe_udp_path(
                             if rtts[seq as usize].is_none() {
                                 let rtt = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
                                 rtts[seq as usize] = Some(rtt);
+                                recv_count = recv_count.saturating_add(1);
                             }
                         }
                     }

@@ -20,9 +20,9 @@ use super::{
 };
 use crate::net_io::{connect_ws, WsMsg};
 use crate::p2p_proto::{
-    bind_and_verify_turn_relay, build_lp_packet, decrypt_udp_packet, derive_room_p2p_key,
-    encrypt_udp_packet, gather_udp_candidates, is_local_coord, UdpFrameReassembler,
-    DIR_CLIENT_TO_HOST, DIR_HOST_TO_CLIENT, LP_HEADER_LEN, LP_MAGIC, MAX_UDP_CHUNK_PAYLOAD,
+    bind_and_verify_turn_relay, build_lp_packet, derive_room_p2p_key, gather_udp_candidates,
+    is_local_coord, UdpCipher, UdpFrameReassembler, DIR_CLIENT_TO_HOST, DIR_HOST_TO_CLIENT,
+    LP_HEADER_LEN, LP_MAGIC, MAX_UDP_CHUNK_PAYLOAD,
     PKT_CTRL, PKT_FEC, PKT_KEEPALIVE, PKT_MEDIA,
 };
 
@@ -653,16 +653,22 @@ fn spawn_mobile_room_mesh_peer(
         } else {
             (DIR_HOST_TO_CLIENT, DIR_CLIENT_TO_HOST)
         };
+        let Some(cipher) = UdpCipher::new(&key) else {
+            cleanup_peer(Some(&token_hex), active_turn_cancel);
+            return;
+        };
         let mut reasm = UdpFrameReassembler::new();
         let mut abr = lantern_net::abr::AbrController::new(eff_bitrate);
         let mut was_pres = is_active_pres;
         let ping_base = Instant::now();
         let mut pending_ping: Option<(u64, Instant)> = None;
+        let mut peer_fec_pct = 0u8;
         let mut out_rx = local_media_tx.subscribe();
-        let mut out_frame_id = 1u32;
+        let mut out_frame_ids = [1u32; 8];
         let mut seq = 1u64;
+        let mut last_rx = Instant::now();
         let mut buf = [0u8; 4096];
-        let mut keepalive = tokio::time::interval(Duration::from_secs(2));
+        let mut keepalive = tokio::time::interval(Duration::from_secs(3));
         let mut abr_tick = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_millis(500),
             Duration::from_millis(500),
@@ -680,7 +686,8 @@ fn spawn_mobile_room_mesh_peer(
                         }
                         continue;
                     }
-                    if let Some(pt) = decrypt_udp_packet(&key, recv_dir, pkt) {
+                    if let Some(pt) = cipher.decrypt(recv_dir, pkt) {
+                        last_rx = Instant::now();
                         if pt.len() >= LP_HEADER_LEN && &pt[..2] == LP_MAGIC && pt[2] == PKT_CTRL {
                             if let Ok(txt) = std::str::from_utf8(&pt[LP_HEADER_LEN..]) {
                                 if let Ok(v) = serde_json::from_str::<Value>(txt) {
@@ -691,7 +698,7 @@ fn spawn_mobile_room_mesh_peer(
                                             }) {
                                                 let pong = format!(r#"{{"t":"pong","ts":{ts}}}"#);
                                                 let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, pong.as_bytes());
-                                                if let Some(enc) = encrypt_udp_packet(&key, send_dir, seq, &lp) {
+                                                if let Some(enc) = cipher.encrypt(send_dir, seq, &lp) {
                                                     seq += 1;
                                                     let _ = sock.send_to(&enc, peer_addr).await;
                                                 }
@@ -710,6 +717,15 @@ fn spawn_mobile_room_mesh_peer(
                                                     }
                                                 }
                                             }
+                                        }
+                                        Some("fec") => {
+                                            if let Some(pct) = v.get("pct").and_then(|x| x.as_u64()) {
+                                                peer_fec_pct = pct.min(35) as u8;
+                                            }
+                                        }
+                                        Some("abr") | Some("idr") => {
+                                            // Forward P2P ABR/IDR directly to Kotlin capturers for immediate reaction.
+                                            cb.on_event_json(txt);
                                         }
                                         _ => {}
                                     }
@@ -751,11 +767,13 @@ fn spawn_mobile_room_mesh_peer(
                 }
                 out_res = out_rx.recv() => match out_res {
                     Ok(frame) => {
-                        let fid = out_frame_id;
-                        out_frame_id = out_frame_id.wrapping_add(1);
+                        let slot = (frame.kind as usize).min(out_frame_ids.len() - 1);
+                        let fid = out_frame_ids[slot];
+                        out_frame_ids[slot] = out_frame_ids[slot].wrapping_add(1).max(1);
                         let chunks: Vec<&[u8]> = frame.data.chunks(MAX_UDP_CHUNK_PAYLOAD).collect();
                         let total = chunks.len().max(1) as u16;
-                        for (idx, chunk) in chunks.into_iter().enumerate() {
+                        let pace_burst = frame.kind == 1 && chunks.len() > 8;
+                        for (idx, chunk) in chunks.iter().enumerate() {
                             let lp = build_lp_packet(
                                 PKT_MEDIA,
                                 frame.flags,
@@ -767,9 +785,49 @@ fn spawn_mobile_room_mesh_peer(
                                 frame.ts_us,
                                 chunk,
                             );
-                            if let Some(enc) = encrypt_udp_packet(&key, send_dir, seq, &lp) {
+                            if let Some(enc) = cipher.encrypt(send_dir, seq, &lp) {
                                 seq += 1;
                                 let _ = sock.send_to(&enc, peer_addr).await;
+                            }
+                            if pace_burst && (idx & 7) == 7 && idx + 1 < chunks.len() {
+                                tokio::task::yield_now().await;
+                            }
+                        }
+                        if peer_fec_pct > 0 && frame.kind == 1 {
+                            let m = lantern_net::fec::parity_count_for_frame(
+                                chunks.len(),
+                                peer_fec_pct,
+                                (frame.flags & 1) != 0,
+                                false,
+                            );
+                            if m > 0 {
+                                let shard_len = chunks.iter().map(|c| c.len()).max().unwrap_or(0);
+                                let parities = lantern_net::fec::rs_encode_parity(&chunks, shard_len, m);
+                                let orig_len_le = (frame.data.len() as u32).to_le_bytes();
+                                for (p_idx, parity) in parities.into_iter().enumerate() {
+                                    let mut fec_pl = Vec::with_capacity(
+                                        lantern_net::fec::FEC_SUBHDR_LEN + parity.len(),
+                                    );
+                                    fec_pl.push(m as u8);
+                                    fec_pl.push(0);
+                                    fec_pl.extend_from_slice(&orig_len_le);
+                                    fec_pl.extend_from_slice(&parity);
+                                    let lp = build_lp_packet(
+                                        PKT_FEC,
+                                        frame.flags,
+                                        fid,
+                                        p_idx as u16,
+                                        total,
+                                        frame.kind,
+                                        frame.codec,
+                                        frame.ts_us,
+                                        &fec_pl,
+                                    );
+                                    if let Some(enc) = cipher.encrypt(send_dir, seq, &lp) {
+                                        seq += 1;
+                                        let _ = sock.send_to(&enc, peer_addr).await;
+                                    }
+                                }
                             }
                         }
                     }
@@ -781,13 +839,18 @@ fn spawn_mobile_room_mesh_peer(
                     let is_pres_now = active_presenter.lock().unwrap().as_deref() == Some(peer_id.as_str());
                     if is_pres_now {
                         if !was_pres && used_turn {
-                            let _ = to_peer_tx.send(format!(r#"{{"t":"abr","kbps":{eff_bitrate}}}"#)).await;
+                            let abr_txt = format!(r#"{{"t":"abr","kbps":{eff_bitrate}}}"#);
+                            let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, abr_txt.as_bytes());
+                            if let Some(enc) = cipher.encrypt(send_dir, seq, &lp) {
+                                seq += 1;
+                                let _ = sock.send_to(&enc, peer_addr).await;
+                            }
                         }
                         let now = Instant::now();
                         let ts = ping_base.elapsed().as_millis() as u64;
                         let ping_txt = format!(r#"{{"t":"ping","ts":{ts}}}"#);
                         let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, ping_txt.as_bytes());
-                        if let Some(enc) = encrypt_udp_packet(&key, send_dir, seq, &lp) {
+                        if let Some(enc) = cipher.encrypt(send_dir, seq, &lp) {
                             seq += 1;
                             if sock.send_to(&enc, peer_addr).await.is_ok() {
                                 pending_ping = Some((ts, now));
@@ -796,17 +859,38 @@ fn spawn_mobile_room_mesh_peer(
                         let dec = abr.on_interval(snap, now);
                         if let Some(kbps) = dec.new_bitrate_kbps {
                             let capped = if used_turn { kbps.min(eff_bitrate) } else { kbps };
-                            let _ = to_peer_tx.send(format!(r#"{{"t":"abr","kbps":{capped}}}"#)).await;
+                            let eff = lantern_net::abr::AbrController::video_kbps_for_fec(capped, dec.fec_pct);
+                            let abr_txt = format!(r#"{{"t":"abr","kbps":{eff}}}"#);
+                            let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, abr_txt.as_bytes());
+                            if let Some(enc) = cipher.encrypt(send_dir, seq, &lp) {
+                                seq += 1;
+                                let _ = sock.send_to(&enc, peer_addr).await;
+                            }
                         }
                         if dec.request_idr {
-                            let _ = to_peer_tx.send(r#"{"t":"idr"}"#.to_string()).await;
+                            let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, br#"{"t":"idr"}"#);
+                            if let Some(enc) = cipher.encrypt(send_dir, seq, &lp) {
+                                seq += 1;
+                                let _ = sock.send_to(&enc, peer_addr).await;
+                            }
+                        }
+                        if let Some(fec_pct) = dec.new_fec_pct {
+                            let fec_txt = format!(r#"{{"t":"fec","pct":{fec_pct}}}"#);
+                            let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, fec_txt.as_bytes());
+                            if let Some(enc) = cipher.encrypt(send_dir, seq, &lp) {
+                                seq += 1;
+                                let _ = sock.send_to(&enc, peer_addr).await;
+                            }
                         }
                     }
                     was_pres = is_pres_now;
                 }
                 _ = keepalive.tick() => {
+                    if last_rx.elapsed() >= Duration::from_secs(25) {
+                        break;
+                    }
                     let lp = build_lp_packet(PKT_KEEPALIVE, 0, 0, 0, 1, 0, 0, 0, &[]);
-                    if let Some(enc) = encrypt_udp_packet(&key, send_dir, seq, &lp) {
+                    if let Some(enc) = cipher.encrypt(send_dir, seq, &lp) {
                         seq += 1;
                         let _ = sock.send_to(&enc, peer_addr).await;
                     }

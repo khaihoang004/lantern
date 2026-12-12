@@ -24,7 +24,8 @@ use tokio::sync::{mpsc, RwLock};
 const TTL_MS: u64 = 15 * 60 * 1000;
 const MAX_FAILS_PER_CODE: u32 = 3;
 const LOCKOUT_MS: u64 = 5 * 60 * 1000;
-const RELAY_WINDOW_MAX_PKTS: u32 = 32; // Tailscale DERP burst / reflection guard per 10ms window
+const RELAY_WINDOW_MAX_PKTS: u32 = 192; // Burst allowance for 1080p/1440p IDR + FEC
+const RELAY_REFILL_PKTS_PER_WINDOW: u32 = 32; // Sustained ~3,200 pkt/s per session
 const RELAY_WINDOW_MS: u64 = 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -582,6 +583,7 @@ pub async fn run_udp_relay_with_auth(
     grants: Option<RelayGrantBook>,
     static_secret: Option<Arc<Vec<u8>>>,
 ) {
+    lantern_net::tune_udp_socket(&sock, 4 * 1024 * 1024, 4 * 1024 * 1024);
     let require_auth = grants.is_some() || static_secret.is_some();
     let mut pairs: HashMap<[u8; 16], RelayPair> = HashMap::new();
     let mut buf = [0u8; 4096];
@@ -645,14 +647,21 @@ pub async fn run_udp_relay_with_auth(
 
         if let Some(entry) = pairs.get_mut(&token) {
             entry.last_seen_ms = now;
-            if now.saturating_sub(entry.win_start_ms) >= RELAY_WINDOW_MS {
+            if entry.win_start_ms == 0 {
                 entry.win_start_ms = now;
-                entry.win_pkts = 0;
+                entry.win_pkts = RELAY_WINDOW_MAX_PKTS;
+            } else {
+                let elapsed_wins = now.saturating_sub(entry.win_start_ms) / RELAY_WINDOW_MS;
+                if elapsed_wins > 0 {
+                    entry.win_start_ms = entry.win_start_ms.saturating_add(elapsed_wins * RELAY_WINDOW_MS);
+                    let refill = (elapsed_wins.min(16) as u32).saturating_mul(RELAY_REFILL_PKTS_PER_WINDOW);
+                    entry.win_pkts = entry.win_pkts.saturating_add(refill).min(RELAY_WINDOW_MAX_PKTS);
+                }
             }
-            if entry.win_pkts >= RELAY_WINDOW_MAX_PKTS {
-                continue; // Tailscale DERP head-drop guard against amplification flood
+            if entry.win_pkts == 0 {
+                continue; // Token-bucket guard against sustained reflection/amplification flood
             }
-            entry.win_pkts += 1;
+            entry.win_pkts -= 1;
 
             let dst = if entry.host == Some(from) {
                 entry.client

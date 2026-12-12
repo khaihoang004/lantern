@@ -636,13 +636,43 @@ impl LanternDesktopApp {
             })
             .to_string();
             let _ = to_tx.send(start_cmd).await;
-            let mut dec: Option<MemVideoDecoder> = None;
+            let (vid_tx, vid_rx) = std::sync::mpsc::sync_channel::<(i32, bool, Vec<u8>)>(4);
+            let f_dec = Arc::clone(&f_clone);
+            let ctx_dec = ctx.clone();
+            let vid_frames = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let vid_frames_dec = Arc::clone(&vid_frames);
+            std::thread::spawn(move || {
+                let mut dec: Option<MemVideoDecoder> = None;
+                let mut awaiting_key = true;
+                let mut seq = 1u64;
+                while let Ok((codec, is_key, payload)) = vid_rx.recv() {
+                    if f_dec.stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if awaiting_key && !is_key {
+                        continue;
+                    }
+                    if dec.as_ref().map(|d| d.codec_id() != codec).unwrap_or(true) {
+                        dec = MemVideoDecoder::new(codec);
+                    }
+                    if let Some(ref mut d) = dec {
+                        if let Some((w, h, rgba)) = d.decode_rgba(&payload) {
+                            awaiting_key = false;
+                            *f_dec.screen.lock().unwrap() = ScreenFeed {
+                                pending: Some(DecodedRgbaFrame { width: w, height: h, rgba, seq }),
+                                last_decoded_at: Some(Instant::now()),
+                            };
+                            seq += 1;
+                            vid_frames_dec.fetch_add(1, Ordering::Relaxed);
+                            ctx_dec.request_repaint();
+                        }
+                    }
+                }
+            });
             let mut opus = OpusAudioPlayer::new(48000, 2);
-            let mut awaiting_key = true;
-            let mut seq = 1u64;
-            let mut frames_sec = 0u32;
             let mut bytes_sec = 0u64;
             let mut last_tick = Instant::now();
+            let mut last_idr_at = Instant::now() - Duration::from_secs(5);
 
             while !f_clone.stop_flag.load(Ordering::Acquire) {
                 match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
@@ -657,23 +687,11 @@ impl LanternDesktopApp {
                         let payload = &bin[12..];
                         if kind == 1 {
                             let is_key = (flags & 1) != 0;
-                            if awaiting_key && !is_key {
-                                continue;
-                            }
-                            if dec.as_ref().map(|d| d.codec_id() != codec).unwrap_or(true) {
-                                dec = MemVideoDecoder::new(codec);
-                            }
-                            if let Some(ref mut d) = dec {
-                                if let Some((w, h, rgba)) = d.decode_rgba(payload) {
-                                    awaiting_key = false;
-                                    *f_clone.screen.lock().unwrap() = ScreenFeed {
-                                        pending: Some(DecodedRgbaFrame { width: w, height: h, rgba, seq }),
-                                        last_decoded_at: Some(Instant::now()),
-                                    };
-                                    seq += 1;
-                                    frames_sec += 1;
-                                    ctx.request_repaint();
-                                }
+                            if vid_tx.try_send((codec, is_key, payload.to_vec())).is_err()
+                                && last_idr_at.elapsed() >= Duration::from_millis(650)
+                            {
+                                last_idr_at = Instant::now();
+                                let _ = to_tx.try_send(r#"{"t":"idr"}"#.into());
                             }
                         } else if kind == 2 && !f_clone.audio_muted.load(Ordering::Acquire) {
                             if let Some(ref mut ap) = opus {
@@ -692,8 +710,10 @@ impl LanternDesktopApp {
                         }
                     }
                     Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
-                        awaiting_key = true;
-                        let _ = to_tx.send(r#"{"t":"idr"}"#.into()).await;
+                        if last_idr_at.elapsed() >= Duration::from_millis(650) {
+                            last_idr_at = Instant::now();
+                            let _ = to_tx.try_send(r#"{"t":"idr"}"#.into());
+                        }
                     }
                     Ok(Err(_)) => {
                         if !f_clone.stop_flag.load(Ordering::Acquire) {
@@ -709,9 +729,9 @@ impl LanternDesktopApp {
                     Err(_) => {}
                 }
                 if last_tick.elapsed() >= Duration::from_secs(1) {
-                    f_clone.fps.store(frames_sec, Ordering::Release);
+                    let fsec = vid_frames.swap(0, Ordering::Relaxed);
+                    f_clone.fps.store(fsec, Ordering::Release);
                     f_clone.kbps.store(((bytes_sec * 8) / 1000) as u32, Ordering::Release);
-                    frames_sec = 0;
                     bytes_sec = 0;
                     last_tick = Instant::now();
                 }
@@ -743,13 +763,55 @@ impl LanternDesktopApp {
         let evt_tx = self.evt_tx.clone();
         let (vw, vh, vfps, vbr) = self.viewer_params();
         self.rt.spawn(async move {
-            let mut dec: Option<MemVideoDecoder> = None;
+            enum RoomVidMsg {
+                Frame(i32, bool, Vec<u8>),
+                Reset,
+            }
+            let (vid_tx, vid_rx) = std::sync::mpsc::sync_channel::<RoomVidMsg>(4);
+            let f_dec = Arc::clone(&f_clone);
+            let ctx_dec = ctx.clone();
+            let vid_frames = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let vid_frames_dec = Arc::clone(&vid_frames);
+            std::thread::spawn(move || {
+                let mut dec: Option<MemVideoDecoder> = None;
+                let mut awaiting_key = true;
+                let mut seq = 1u64;
+                while let Ok(msg) = vid_rx.recv() {
+                    if f_dec.stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match msg {
+                        RoomVidMsg::Reset => {
+                            dec = None;
+                            awaiting_key = true;
+                        }
+                        RoomVidMsg::Frame(codec, is_key, payload) => {
+                            if awaiting_key && !is_key {
+                                continue;
+                            }
+                            if dec.as_ref().map(|d| d.codec_id() != codec).unwrap_or(true) {
+                                dec = MemVideoDecoder::new(codec);
+                            }
+                            if let Some(ref mut d) = dec {
+                                if let Some((w, h, rgba)) = d.decode_rgba(&payload) {
+                                    awaiting_key = false;
+                                    *f_dec.screen.lock().unwrap() = ScreenFeed {
+                                        pending: Some(DecodedRgbaFrame { width: w, height: h, rgba, seq }),
+                                        last_decoded_at: Some(Instant::now()),
+                                    };
+                                    seq += 1;
+                                    vid_frames_dec.fetch_add(1, Ordering::Relaxed);
+                                    ctx_dec.request_repaint();
+                                }
+                            }
+                        }
+                    }
+                }
+            });
             let mut opus = OpusAudioPlayer::new(48000, 2);
-            let mut awaiting_key = true;
-            let mut seq = 1u64;
-            let mut frames_sec = 0u32;
             let mut bytes_sec = 0u64;
             let mut last_tick = Instant::now();
+            let mut last_idr_at = Instant::now() - Duration::from_secs(5);
             let mut started_for_presenter: Option<String> = None;
 
             while !f_clone.stop_flag.load(Ordering::Acquire) {
@@ -768,23 +830,11 @@ impl LanternDesktopApp {
                                 continue;
                             }
                             let is_key = (flags & 1) != 0;
-                            if awaiting_key && !is_key {
-                                continue;
-                            }
-                            if dec.as_ref().map(|d| d.codec_id() != codec).unwrap_or(true) {
-                                dec = MemVideoDecoder::new(codec);
-                            }
-                            if let Some(ref mut d) = dec {
-                                if let Some((w, h, rgba)) = d.decode_rgba(payload) {
-                                    awaiting_key = false;
-                                    *f_clone.screen.lock().unwrap() = ScreenFeed {
-                                        pending: Some(DecodedRgbaFrame { width: w, height: h, rgba, seq }),
-                                        last_decoded_at: Some(Instant::now()),
-                                    };
-                                    seq += 1;
-                                    frames_sec += 1;
-                                    ctx.request_repaint();
-                                }
+                            if vid_tx.try_send(RoomVidMsg::Frame(codec, is_key, payload.to_vec())).is_err()
+                                && last_idr_at.elapsed() >= Duration::from_millis(650)
+                            {
+                                last_idr_at = Instant::now();
+                                let _ = to_tx.try_send(r#"{"t":"idr"}"#.into());
                             }
                         } else if kind == 2 && !f_clone.audio_muted.load(Ordering::Acquire) {
                             if let Some(ref mut ap) = opus {
@@ -832,8 +882,7 @@ impl LanternDesktopApp {
                                                 Some("Người trình bày đã dừng chia sẻ.".into());
                                         }
                                         *f_clone.screen.lock().unwrap() = ScreenFeed::default();
-                                        dec = None;
-                                        awaiting_key = true;
+                                        let _ = vid_tx.try_send(RoomVidMsg::Reset);
                                     }
                                     *f_clone.room_state.lock().unwrap() = Some(room_obj);
                                     if presenter != started_for_presenter {
@@ -928,8 +977,11 @@ impl LanternDesktopApp {
                         }
                     }
                     Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
-                        awaiting_key = true;
-                        let _ = to_tx.send(r#"{"t":"idr"}"#.into()).await;
+                        let _ = vid_tx.try_send(RoomVidMsg::Reset);
+                        if last_idr_at.elapsed() >= Duration::from_millis(650) {
+                            last_idr_at = Instant::now();
+                            let _ = to_tx.try_send(r#"{"t":"idr"}"#.into());
+                        }
                     }
                     Ok(Err(_)) => {
                         if !f_clone.stop_flag.load(Ordering::Acquire) {
@@ -945,9 +997,9 @@ impl LanternDesktopApp {
                     Err(_) => {}
                 }
                 if last_tick.elapsed() >= Duration::from_secs(1) {
-                    f_clone.fps.store(frames_sec, Ordering::Release);
+                    let fsec = vid_frames.swap(0, Ordering::Relaxed);
+                    f_clone.fps.store(fsec, Ordering::Release);
                     f_clone.kbps.store(((bytes_sec * 8) / 1000) as u32, Ordering::Release);
-                    frames_sec = 0;
                     bytes_sec = 0;
                     last_tick = Instant::now();
                 }
@@ -1150,10 +1202,22 @@ impl LanternDesktopApp {
     }
 
     fn sync_room_cam_textures(&mut self, ctx: &egui::Context, mesh: &crate::rooms::RoomMeshContext) {
-        let local_shot = mesh.local_cam_rgba.lock().unwrap().clone();
-        if let Some((w, h, seq, rgba)) = local_shot {
-            let need_upload = self.local_cam_tex.as_ref().map(|(s, _)| *s != seq).unwrap_or(true);
-            if need_upload && rgba.len() == (w as usize) * (h as usize) * 4 {
+        let prev_local_seq = self.local_cam_tex.as_ref().map(|(s, _)| *s);
+        let local_update = {
+            let guard = mesh.local_cam_rgba.lock().unwrap();
+            match guard.as_ref() {
+                None => Some(None),
+                Some((w, h, seq, rgba)) => {
+                    if prev_local_seq != Some(*seq) && rgba.len() == (*w as usize) * (*h as usize) * 4 {
+                        Some(Some((*w, *h, *seq, rgba.clone())))
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        if let Some(opt_frame) = local_update {
+            if let Some((w, h, seq, rgba)) = opt_frame {
                 let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
                 match &mut self.local_cam_tex {
                     Some((s, tex)) => {
@@ -1165,47 +1229,44 @@ impl LanternDesktopApp {
                         self.local_cam_tex = Some((seq, tex));
                     }
                 }
+            } else {
+                self.local_cam_tex = None;
             }
-        } else {
-            self.local_cam_tex = None;
         }
 
-        let peer_shots: Vec<(String, (u32, u32, u64, Vec<u8>))> = mesh
-            .peer_cam_frames
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let active_peer_ids: std::collections::HashSet<&str> =
-            peer_shots.iter().map(|(k, _)| k.as_str()).collect();
-        self.peer_cam_textures
-            .retain(|k, _| active_peer_ids.contains(k.as_str()));
-
-        for (pid, (w, h, seq, rgba)) in peer_shots {
-            if rgba.len() != (w as usize) * (h as usize) * 4 {
-                continue;
+        let (active_peer_ids, peer_updates): (
+            std::collections::HashSet<String>,
+            Vec<(String, u32, u32, u64, Vec<u8>)>,
+        ) = {
+            let guard = mesh.peer_cam_frames.lock().unwrap();
+            let mut ids = std::collections::HashSet::with_capacity(guard.len());
+            let mut updates = Vec::new();
+            for (pid, (w, h, seq, rgba)) in guard.iter() {
+                ids.insert(pid.clone());
+                let prev_seq = self.peer_cam_textures.get(pid).map(|(s, _)| *s);
+                if prev_seq != Some(*seq) && rgba.len() == (*w as usize) * (*h as usize) * 4 {
+                    updates.push((pid.clone(), *w, *h, *seq, rgba.clone()));
+                }
             }
-            let need_upload = self
-                .peer_cam_textures
-                .get(&pid)
-                .map(|(s, _)| *s != seq)
-                .unwrap_or(true);
-            if need_upload {
-                let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-                match self.peer_cam_textures.get_mut(&pid) {
-                    Some((s, tex)) => {
-                        tex.set(img, egui::TextureOptions::LINEAR);
-                        *s = seq;
-                    }
-                    None => {
-                        let tex = ctx.load_texture(
-                            format!("room_peer_cam_{pid}"),
-                            img,
-                            egui::TextureOptions::LINEAR,
-                        );
-                        self.peer_cam_textures.insert(pid, (seq, tex));
-                    }
+            (ids, updates)
+        };
+        self.peer_cam_textures
+            .retain(|k, _| active_peer_ids.contains(k));
+
+        for (pid, w, h, seq, rgba) in peer_updates {
+            let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            match self.peer_cam_textures.get_mut(&pid) {
+                Some((s, tex)) => {
+                    tex.set(img, egui::TextureOptions::LINEAR);
+                    *s = seq;
+                }
+                None => {
+                    let tex = ctx.load_texture(
+                        format!("room_peer_cam_{pid}"),
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.peer_cam_textures.insert(pid, (seq, tex));
                 }
             }
         }

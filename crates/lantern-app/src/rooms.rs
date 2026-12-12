@@ -121,14 +121,14 @@ impl Default for RoomLocalMedia {
             mic_device: String::new(),
             noise_filter: false,
             agc: true,
-            vad_gate: false,
+            vad_gate: true,
             cam: None,
             cam_on: false,
             cam_device: String::new(),
             cam_w: 640,
             cam_h: 360,
             cam_fps: 24,
-            cam_bitrate: 900,
+            cam_bitrate: 600,
             hand_raised: false,
         }
     }
@@ -141,6 +141,8 @@ pub struct RoomMeshContext {
     pub reverse_slots: Arc<Mutex<[Option<String>; 16]>>,
     pub peer_cam_frames: Mutex<HashMap<String, (u32, u32, u64, Vec<u8>)>>,
     pub peer_rtts: Mutex<HashMap<String, u32>>,
+    pub peer_ctrl_txs: Mutex<HashMap<String, mpsc::Sender<String>>>,
+    pub peer_abr_targets: Mutex<HashMap<String, (u32, Instant)>>,
     pub peer_audio_cfg: Mutex<HashMap<String, (f32, bool)>>,
     pub local_cam_rgba: Arc<Mutex<Option<(u32, u32, u64, Vec<u8>)>>>,
     pub local_mic_tx: broadcast::Sender<MeshMediaPacket>,
@@ -182,6 +184,8 @@ impl RoomMeshContext {
             reverse_slots,
             peer_cam_frames: Mutex::new(HashMap::new()),
             peer_rtts: Mutex::new(HashMap::new()),
+            peer_ctrl_txs: Mutex::new(HashMap::new()),
+            peer_abr_targets: Mutex::new(HashMap::new()),
             peer_audio_cfg: Mutex::new(HashMap::new()),
             local_cam_rgba: Arc::new(Mutex::new(None)),
             local_mic_tx,
@@ -833,12 +837,14 @@ async fn send_lp_chunks(
     codec: u8,
     ts_us: u64,
     data: &[u8],
+    fec_pct: u8,
 ) {
     let fid = *frame_id;
-    *frame_id = frame_id.wrapping_add(1);
+    *frame_id = frame_id.wrapping_add(1).max(1);
     let chunks: Vec<&[u8]> = data.chunks(MAX_UDP_CHUNK_PAYLOAD).collect();
     let total = chunks.len().max(1) as u16;
-    for (idx, chunk) in chunks.into_iter().enumerate() {
+    let pace_burst = kind == 1 && chunks.len() > 8;
+    for (idx, chunk) in chunks.iter().enumerate() {
         let lp = build_lp_packet(
             PKT_MEDIA,
             flags,
@@ -853,6 +859,46 @@ async fn send_lp_chunks(
         let seq = tx_seq.fetch_add(1, Ordering::Relaxed);
         if let Some(enc) = encrypt_udp_packet(key, send_dir, seq, &lp) {
             let _ = sock.send_to(&enc, peer_addr).await;
+        }
+        if pace_burst && (idx & 7) == 7 && idx + 1 < chunks.len() {
+            tokio::task::yield_now().await;
+        }
+    }
+    if fec_pct > 0 && kind == 1 {
+        let m = lantern_net::fec::parity_count_for_frame(
+            chunks.len(),
+            fec_pct,
+            (flags & 1) != 0,
+            false,
+        );
+        if m > 0 {
+            let shard_len = chunks.iter().map(|c| c.len()).max().unwrap_or(0);
+            let parities = lantern_net::fec::rs_encode_parity(&chunks, shard_len, m);
+            let orig_len_le = (data.len() as u32).to_le_bytes();
+            for (p_idx, parity) in parities.into_iter().enumerate() {
+                let mut fec_pl = Vec::with_capacity(
+                    lantern_net::fec::FEC_SUBHDR_LEN + parity.len(),
+                );
+                fec_pl.push(m as u8);
+                fec_pl.push(0);
+                fec_pl.extend_from_slice(&orig_len_le);
+                fec_pl.extend_from_slice(&parity);
+                let lp = build_lp_packet(
+                    PKT_FEC,
+                    flags,
+                    fid,
+                    p_idx as u16,
+                    total,
+                    kind,
+                    codec,
+                    ts_us,
+                    &fec_pl,
+                );
+                let seq = tx_seq.fetch_add(1, Ordering::Relaxed);
+                if let Some(enc) = encrypt_udp_packet(key, send_dir, seq, &lp) {
+                    let _ = sock.send_to(&enc, peer_addr).await;
+                }
+            }
         }
     }
 }
@@ -878,6 +924,7 @@ async fn send_mesh_packet(
         pkt.codec,
         pkt.ts_us,
         &pkt.data,
+        0,
     )
     .await;
 }
@@ -1423,7 +1470,7 @@ fn spawn_room_mesh_peer(
             (DIR_HOST_TO_CLIENT, DIR_CLIENT_TO_HOST)
         };
         let tx_seq = AtomicU64::new(1);
-        let mut frame_id = 1u32;
+        let mut frame_ids = [1u32; 8];
         let mut mic_rx = mesh.local_mic_tx.subscribe();
         let mut cam_rx = mesh.local_cam_tx.subscribe();
         let mut screen_rx = state.web_tx.subscribe();
@@ -1431,18 +1478,53 @@ fn spawn_room_mesh_peer(
         let mut abr = lantern_net::abr::AbrController::new(turn_cap.unwrap_or(6_000));
         let ping_base = Instant::now();
         let mut pending_ping: Option<(u64, Instant)> = None;
-        let mut cam_dec: Option<MemVideoDecoder> = None;
-        let mut awaiting_cam_idr = true;
+        let mut peer_fec_pct = 0u8;
+        let (peer_ctrl_tx, mut peer_ctrl_rx) = mpsc::channel::<String>(64);
+        mesh.peer_ctrl_txs
+            .lock()
+            .unwrap()
+            .insert(peer_id.clone(), peer_ctrl_tx);
+        let (cam_dec_tx, cam_dec_rx) = std::sync::mpsc::sync_channel::<(bool, i32, Vec<u8>)>(2);
+        {
+            let mesh_cam = Arc::clone(&mesh);
+            let peer_cam_id = peer_id.clone();
+            std::thread::spawn(move || {
+                let mut cam_dec: Option<MemVideoDecoder> = None;
+                let mut awaiting_cam_idr = true;
+                let mut cam_frame_seq = 1u64;
+                while let Ok((is_key, raw_codec, payload)) = cam_dec_rx.recv() {
+                    if awaiting_cam_idr && !is_key {
+                        continue;
+                    }
+                    // Desktop & Android room cameras send H.264 with codec=1; MemVideoDecoder uses 0=H.264, 1=HEVC.
+                    let dec_codec = if raw_codec == 1 { 0 } else { raw_codec };
+                    if cam_dec.as_ref().map(|d| d.codec_id() != dec_codec).unwrap_or(true) {
+                        cam_dec = MemVideoDecoder::new(dec_codec);
+                    }
+                    if let Some(ref mut d) = cam_dec {
+                        if let Some((w, h, rgba)) = d.decode_rgba(&payload) {
+                            awaiting_cam_idr = false;
+                            mesh_cam.peer_cam_frames.lock().unwrap().insert(
+                                peer_cam_id.clone(),
+                                (w, h, cam_frame_seq, rgba),
+                            );
+                            cam_frame_seq = cam_frame_seq.wrapping_add(1);
+                        }
+                    }
+                }
+            });
+        }
         let mut awaiting_screen_idr = true;
         let mut was_presenting = mesh.is_presenting.load(Ordering::Acquire);
         let mut last_screen_idr_req = tokio::time::Instant::now() - Duration::from_secs(5);
-        let mut cam_frame_seq = 1u64;
+        let mut last_rx = Instant::now();
         let mut buf = [0u8; 4096];
-        let mut keepalive = tokio::time::interval(Duration::from_secs(2));
+        let mut keepalive = tokio::time::interval(Duration::from_secs(3));
         let mut abr_tick = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_millis(500),
             Duration::from_millis(500),
         );
+        let (dummy_reply_tx, _dummy_reply_rx) = mpsc::channel::<String>(4);
 
         while !peer_cancel_bg.load(Ordering::Acquire) && !session_cancel.load(Ordering::Acquire) {
             tokio::select! {
@@ -1456,6 +1538,7 @@ fn spawn_room_mesh_peer(
                         continue;
                     }
                     if let Some(pt) = decrypt_udp_packet(&key, recv_dir, pkt) {
+                        last_rx = Instant::now();
                         if pt.len() >= LP_HEADER_LEN && &pt[..2] == LP_MAGIC && pt[2] == PKT_CTRL {
                             if let Ok(txt) = std::str::from_utf8(&pt[LP_HEADER_LEN..]) {
                                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(txt) {
@@ -1486,6 +1569,47 @@ fn spawn_room_mesh_peer(
                                                 }
                                             }
                                         }
+                                        Some("fec") => {
+                                            if let Some(pct) = v.get("pct").and_then(|x| x.as_u64()) {
+                                                peer_fec_pct = pct.min(35) as u8;
+                                            }
+                                        }
+                                        Some("idr") => {
+                                            if mesh.is_presenting.load(Ordering::Acquire)
+                                                && last_screen_idr_req.elapsed() >= Duration::from_millis(400)
+                                            {
+                                                last_screen_idr_req = tokio::time::Instant::now();
+                                                if let Some(host) = state.host.lock().unwrap().as_ref() {
+                                                    host.request_idr();
+                                                }
+                                            }
+                                        }
+                                        Some("abr") => {
+                                            if mesh.is_presenting.load(Ordering::Acquire) {
+                                                if let Some(kbps) = v.get("kbps").and_then(|x| x.as_u64()) {
+                                                    let capped = match turn_cap {
+                                                        Some(c) => (kbps as u32).min(c),
+                                                        None => kbps as u32,
+                                                    };
+                                                    let now = Instant::now();
+                                                    let eff_min = {
+                                                        let mut targets = mesh.peer_abr_targets.lock().unwrap();
+                                                        targets.insert(peer_id.clone(), (capped, now));
+                                                        targets.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(10));
+                                                        targets.values().map(|(k, _)| *k).min().unwrap_or(capped)
+                                                    };
+                                                    if let Some(host) = state.host.lock().unwrap().as_ref() {
+                                                        host.set_web_bitrate(eff_min.max(400));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Some("abs" | "rel" | "btn" | "key" | "wheel" | "text") => {
+                                            if mesh.is_presenting.load(Ordering::Acquire) {
+                                                let view_only = state.policy.lock().unwrap().strict_mode;
+                                                crate::ws::handle_browser_cmd(&state, txt, &dummy_reply_tx, view_only);
+                                            }
+                                        }
                                         _ => {}
                                     }
                                 }
@@ -1514,40 +1638,35 @@ fn spawn_room_mesh_peer(
                                             }
                                         }
                                     } else if kind == 3 {
-                                        let payload = &frame_bytes[12..];
                                         let is_key = (flags & 1) != 0;
-                                        if awaiting_cam_idr && !is_key {
-                                            continue;
-                                        }
-                                        if cam_dec.as_ref().map(|d| d.codec_id() != codec).unwrap_or(true) {
-                                            cam_dec = MemVideoDecoder::new(codec);
-                                        }
-                                        if let Some(ref mut d) = cam_dec {
-                                            if let Some((w, h, rgba)) = d.decode_rgba(payload) {
-                                                awaiting_cam_idr = false;
-                                                mesh.peer_cam_frames.lock().unwrap().insert(
-                                                    peer_id.clone(),
-                                                    (w, h, cam_frame_seq, rgba),
-                                                );
-                                                cam_frame_seq = cam_frame_seq.wrapping_add(1);
-                                            }
-                                        }
+                                        let _ = cam_dec_tx.try_send((is_key, codec, frame_bytes[12..].to_vec()));
                                     }
                                 }
                             }
                         }
                     }
                 }
+                ctrl_opt = peer_ctrl_rx.recv() => {
+                    if let Some(txt) = ctrl_opt {
+                        let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, txt.as_bytes());
+                        let seq = tx_seq.fetch_add(1, Ordering::Relaxed);
+                        if let Some(enc) = encrypt_udp_packet(&key, send_dir, seq, &lp) {
+                            let _ = sock.send_to(&enc, peer_addr).await;
+                        }
+                    }
+                }
                 mic_res = mic_rx.recv() => match mic_res {
                     Ok(pkt) => {
-                        send_mesh_packet(&sock, peer_addr, &key, send_dir, &tx_seq, &mut frame_id, &pkt).await;
+                        let slot = (pkt.kind as usize).min(frame_ids.len() - 1);
+                        send_mesh_packet(&sock, peer_addr, &key, send_dir, &tx_seq, &mut frame_ids[slot], &pkt).await;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
                 cam_res = cam_rx.recv() => match cam_res {
                     Ok(pkt) => {
-                        send_mesh_packet(&sock, peer_addr, &key, send_dir, &tx_seq, &mut frame_id, &pkt).await;
+                        let slot = (pkt.kind as usize).min(frame_ids.len() - 1);
+                        send_mesh_packet(&sock, peer_addr, &key, send_dir, &tx_seq, &mut frame_ids[slot], &pkt).await;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         mesh.request_cam_idr();
@@ -1580,18 +1699,20 @@ fn spawn_room_mesh_peer(
                                 continue;
                             }
                         }
+                        let slot = (frame.kind as usize).min(frame_ids.len() - 1);
                         send_lp_chunks(
                             &sock,
                             peer_addr,
                             &key,
                             send_dir,
                             &tx_seq,
-                            &mut frame_id,
+                            &mut frame_ids[slot],
                             frame.kind,
                             frame.flags,
                             frame.codec,
                             frame.ts_us,
                             &frame.data,
+                            peer_fec_pct,
                         )
                         .await;
                     }
@@ -1624,14 +1745,35 @@ fn spawn_room_mesh_peer(
                         }
                         let dec = abr.on_interval(snap, now);
                         if let Some(kbps) = dec.new_bitrate_kbps {
-                            let _ = ws_text_tx.send(format!(r#"{{"t":"abr","kbps":{kbps}}}"#)).await;
+                            let eff = lantern_net::abr::AbrController::video_kbps_for_fec(kbps, dec.fec_pct);
+                            let abr_txt = format!(r#"{{"t":"abr","kbps":{eff}}}"#);
+                            let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, abr_txt.as_bytes());
+                            let seq = tx_seq.fetch_add(1, Ordering::Relaxed);
+                            if let Some(enc) = encrypt_udp_packet(&key, send_dir, seq, &lp) {
+                                let _ = sock.send_to(&enc, peer_addr).await;
+                            }
                         }
                         if dec.request_idr {
-                            let _ = ws_text_tx.send(r#"{"t":"idr"}"#.to_string()).await;
+                            let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, br#"{"t":"idr"}"#);
+                            let seq = tx_seq.fetch_add(1, Ordering::Relaxed);
+                            if let Some(enc) = encrypt_udp_packet(&key, send_dir, seq, &lp) {
+                                let _ = sock.send_to(&enc, peer_addr).await;
+                            }
+                        }
+                        if let Some(fec_pct) = dec.new_fec_pct {
+                            let fec_txt = format!(r#"{{"t":"fec","pct":{fec_pct}}}"#);
+                            let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, fec_txt.as_bytes());
+                            let seq = tx_seq.fetch_add(1, Ordering::Relaxed);
+                            if let Some(enc) = encrypt_udp_packet(&key, send_dir, seq, &lp) {
+                                let _ = sock.send_to(&enc, peer_addr).await;
+                            }
                         }
                     }
                 }
                 _ = keepalive.tick() => {
+                    if last_rx.elapsed() >= Duration::from_secs(25) {
+                        break;
+                    }
                     let lp = build_lp_packet(PKT_KEEPALIVE, 0, 0, 0, 1, 0, 0, 0, &[]);
                     let seq = tx_seq.fetch_add(1, Ordering::Relaxed);
                     if let Some(enc) = encrypt_udp_packet(&key, send_dir, seq, &lp) {
@@ -1642,6 +1784,8 @@ fn spawn_room_mesh_peer(
         }
 
         mesh.peer_rtts.lock().unwrap().remove(&peer_id);
+        mesh.peer_ctrl_txs.lock().unwrap().remove(&peer_id);
+        mesh.peer_abr_targets.lock().unwrap().remove(&peer_id);
         cleanup_peer(Some(&token_hex), active_turn_cancel);
     });
 }
@@ -2013,7 +2157,23 @@ pub async fn join_room_session(
                 }
                 maybe_out = to_room_rx.recv() => {
                     let Some(txt) = maybe_out else { break; };
-                    if writer.send_text(&txt).await.is_err() {
+                    // Route real-time input / IDR / ABR commands directly over P2P UDP to the active presenter
+                    // instead of bouncing through Coordinator WebSocket TCP (+30-180ms saved!).
+                    let routed_p2p = if txt.contains("\"t\"") && !txt.contains("\"type\"") {
+                        let pres_id = mesh.active_presenter_id.lock().unwrap().clone();
+                        if let Some(pid) = pres_id {
+                            if let Some(ptx) = mesh.peer_ctrl_txs.lock().unwrap().get(&pid).cloned() {
+                                ptx.try_send(txt.clone()).is_ok()
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !routed_p2p && writer.send_text(&txt).await.is_err() {
                         break;
                     }
                 }

@@ -47,10 +47,17 @@ pub struct AbrController {
 }
 
 impl AbrController {
-    /// Creates an ABR controller capped at `initial_max_kbps` with an 800 kbps floor.
+    /// Returns the video encoder bitrate budget after reserving headroom for `fec_pct` parity overhead
+    /// so enabling Adaptive FEC never inflates total wire bitrate during congestion.
+    pub fn video_kbps_for_fec(total_kbps: u32, fec_pct: u8) -> u32 {
+        let denom = 100u64 + fec_pct as u64;
+        ((total_kbps as u64 * 100) / denom).max(400) as u32
+    }
+
+    /// Creates an ABR controller capped at `initial_max_kbps` with a 400 kbps floor.
     pub fn new(initial_max_kbps: u32) -> Self {
-        let max_kbps = initial_max_kbps.clamp(800, 50_000);
-        let min_kbps = 800.min(max_kbps);
+        let max_kbps = initial_max_kbps.clamp(400, 50_000);
+        let min_kbps = 400.min(max_kbps);
         Self {
             min_kbps,
             max_kbps,
@@ -72,8 +79,8 @@ impl AbrController {
 
     /// Updates the user-selected quality ceiling (e.g. when a new `start` preset is sent).
     pub fn set_user_cap(&mut self, max_kbps: u32) {
-        self.max_kbps = max_kbps.clamp(800, 50_000);
-        self.min_kbps = 800.min(self.max_kbps);
+        self.max_kbps = max_kbps.clamp(400, 50_000);
+        self.min_kbps = 400.min(self.max_kbps);
         self.current_kbps = self.max_kbps;
         self.last_sent_kbps = self.current_kbps;
         self.clean_ticks = 0;
@@ -86,6 +93,7 @@ impl AbrController {
         self.last_rtt_ms = sample;
         self.ewma_rtt_ms = Some(match self.ewma_rtt_ms {
             None => sample as f32,
+            Some(prev) if sample as f32 > prev => prev * 0.55 + sample as f32 * 0.45,
             Some(prev) => prev * 0.75 + sample as f32 * 0.25,
         });
 
@@ -194,7 +202,7 @@ impl AbrController {
             self.fec_clean_ticks = 0;
         } else if target_fec < self.fec_pct {
             self.fec_clean_ticks = self.fec_clean_ticks.saturating_add(1);
-            if self.fec_clean_ticks >= 6 {
+            if self.fec_clean_ticks >= 3 {
                 self.fec_pct = target_fec;
                 self.fec_clean_ticks = 0;
             }

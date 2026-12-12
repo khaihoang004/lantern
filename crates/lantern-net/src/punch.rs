@@ -32,10 +32,14 @@ pub struct PunchSockets {
 impl PunchSockets {
     pub async fn bind(local_only: bool) -> std::io::Result<Self> {
         let v4 = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+        crate::tune_udp_socket(&v4, 2 * 1024 * 1024, 2 * 1024 * 1024);
         let v6 = if local_only {
             None
         } else {
-            UdpSocket::bind("[::]:0").await.ok().map(Arc::new)
+            UdpSocket::bind("[::]:0").await.ok().map(|s| {
+                crate::tune_udp_socket(&s, 2 * 1024 * 1024, 2 * 1024 * 1024);
+                Arc::new(s)
+            })
         };
         Ok(Self { v4, v6 })
     }
@@ -166,7 +170,7 @@ pub async fn punch_udp_candidates(
                 _ => break,
             }
         }
-        backoff_ms = (backoff_ms * 2).min(200);
+        backoff_ms = (backoff_ms * 2).min(120);
     }
 
     Err(NetError::NoReachableRoute)
@@ -219,8 +223,9 @@ async fn punch_v4_adaptive(
     let (win_tx, mut win_rx) = mpsc::channel::<DualPunchSuccess>(4);
     let mut workers = JoinSet::new();
 
-    // Birthday Paradox ephemeral sockets (~48) probing peer public STUN endpoints.
-    for _ in 0..48 {
+    // Birthday Paradox ephemeral sockets (16) probing peer public STUN endpoints
+    // without exhausting home-router / mobile NAT conntrack tables.
+    for _ in 0..16 {
         let Ok(bsock) = UdpSocket::bind("0.0.0.0:0").await else {
             break;
         };
@@ -259,6 +264,7 @@ async fn punch_v4_adaptive(
                             } else {
                                 cur_ms
                             };
+                            crate::tune_udp_socket(&bsock, 2 * 1024 * 1024, 2 * 1024 * 1024);
                             let _ = tx.send(DualPunchSuccess { socket: bsock, peer_addr: from, rtt_ms }).await;
                             break;
                         }
@@ -303,7 +309,7 @@ async fn punch_v4_adaptive(
                     } else if !public_ips.is_empty() {
                         let targets: Vec<SocketAddr> = {
                             let mut rng = rand::thread_rng();
-                            (0..24)
+                            (0..12)
                                 .map(|i| {
                                     let ip = public_ips[i % public_ips.len()];
                                     let port: u16 = if rng.gen_bool(0.5) {

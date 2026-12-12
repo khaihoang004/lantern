@@ -113,6 +113,8 @@ async fn run_channel_bridge(
     let Ok(relay_sock) = UdpSocket::bind("0.0.0.0:0").await else {
         return;
     };
+    crate::tune_udp_socket(&relay_sock, 2 * 1024 * 1024, 2 * 1024 * 1024);
+    crate::tune_udp_socket(&channel_sock, 2 * 1024 * 1024, 2 * 1024 * 1024);
     let reg = build_relay_reg_packet(&token, role, &auth_secret, now_unix_ms());
     let _ = relay_sock.send_to(&reg, relay_addr).await;
 
@@ -131,6 +133,7 @@ async fn run_channel_bridge(
         let mut out = [0u8; 2048 + RELAY_WRAP_HDR];
         out[..6].copy_from_slice(RELAY_MAGIC);
         out[6..22].copy_from_slice(&token);
+        let mut last_from: Option<SocketAddr> = local_target;
         let mut ka_tick = tokio::time::interval(Duration::from_secs(15));
         loop {
             tokio::select! {
@@ -140,7 +143,8 @@ async fn run_channel_bridge(
                 }
                 res = l_rx.recv_from(&mut buf) => {
                     let Ok((n, from)) = res else { break; };
-                    if local_target.is_none() {
+                    if local_target.is_none() && last_from != Some(from) {
+                        last_from = Some(from);
                         *peer_write.write().await = Some(from);
                     }
                     if n <= 2048 {

@@ -58,6 +58,7 @@ fn spawn_host_p2p_udp_pump(
         let mut arq_tick = tokio::time::interval(Duration::from_millis(25));
         let mut ctrl_rx = lantern_net::ctrl_arq::CtrlArqReceiver::new();
         let mut ctrl_tx = lantern_net::ctrl_arq::CtrlArqSender::new();
+        let mut rtt_probe_seq: Option<(u32, Instant)> = None;
         let mut last_rx = Instant::now();
         while !cancel_rx.load(Ordering::Acquire) {
             tokio::select! {
@@ -139,6 +140,13 @@ fn spawn_host_p2p_udp_pump(
                                     let sack_mask = u64::from_le_bytes(
                                         pt[14..22].try_into().unwrap_or([0u8; 8]),
                                     );
+                                    if let Some((pseq, sent_at)) = rtt_probe_seq {
+                                        if cum_ack >= pseq {
+                                            let rtt_ms = sent_at.elapsed().as_millis().min(2000) as u32;
+                                            ctrl_tx.update_rtt(rtt_ms);
+                                            rtt_probe_seq = None;
+                                        }
+                                    }
                                     ctrl_tx.on_ack(cum_ack, sack_mask);
                                 }
                                 _ => {}
@@ -150,7 +158,11 @@ fn spawn_host_p2p_udp_pump(
                     let Some(txt) = maybe_rep else { break; };
                     let now = Instant::now();
                     let cseq = if lantern_net::ctrl_arq::is_reliable_ctrl_json(&txt) {
-                        ctrl_tx.enqueue(txt.clone(), now)
+                        let s = ctrl_tx.enqueue(txt.clone(), now);
+                        if rtt_probe_seq.is_none() {
+                            rtt_probe_seq = Some((s, now));
+                        }
+                        s
                     } else {
                         0
                     };
@@ -212,9 +224,11 @@ fn spawn_host_p2p_udp_pump(
     let fec_pct_tx = Arc::clone(&fec_pct_shared);
     tokio::spawn(async move {
         let mut rx = state.web_tx.subscribe();
-        let mut frame_id = 1u32;
+        let mut frame_ids = [1u32; 8];
         let mut awaiting_idr = true;
         let mut last_idr_req = tokio::time::Instant::now() - Duration::from_secs(5);
+        let mut cancel_tick = tokio::time::interval(Duration::from_millis(200));
+        cancel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while !session_cancel.load(Ordering::Acquire) {
             tokio::select! {
                 res = rx.recv() => match res {
@@ -229,11 +243,13 @@ fn spawn_host_p2p_udp_pump(
                                 continue;
                             }
                         }
-                        let fid = frame_id;
-                        frame_id = frame_id.wrapping_add(1);
+                        let kind_slot = (frame.kind as usize).min(frame_ids.len() - 1);
+                        let fid = frame_ids[kind_slot];
+                        frame_ids[kind_slot] = frame_ids[kind_slot].wrapping_add(1).max(1);
                         let chunks: Vec<&[u8]> = frame.data.chunks(MAX_UDP_CHUNK_PAYLOAD).collect();
                         let total = chunks.len().max(1) as u16;
                         let cur_peer = *peer_addr_tx.lock().unwrap();
+                        let pace_burst = frame.kind == 1 && chunks.len() > 8;
                         for (idx, chunk) in chunks.iter().enumerate() {
                             let lp = build_lp_packet(
                                 PKT_MEDIA,
@@ -249,6 +265,9 @@ fn spawn_host_p2p_udp_pump(
                             let seq = tx_seq.fetch_add(1, Ordering::Relaxed);
                             if let Some(enc) = encrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, seq, &lp) {
                                 let _ = sock.send_to(&enc, cur_peer).await;
+                            }
+                            if pace_burst && (idx & 7) == 7 && idx + 1 < chunks.len() {
+                                tokio::task::yield_now().await;
                             }
                         }
                         let fec_pct = fec_pct_tx.load(Ordering::Acquire);
@@ -299,7 +318,7 @@ fn spawn_host_p2p_udp_pump(
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
-                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                _ = cancel_tick.tick() => {}
             }
         }
         session_cancel.store(true, Ordering::Release);

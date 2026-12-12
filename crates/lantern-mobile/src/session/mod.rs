@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use lantern_net::turn::{TurnConfig, TurnCredentials, TurnResolveMode};
 use serde_json::Value;
@@ -59,8 +60,25 @@ pub struct CreateRoomParams {
     pub req_bitrate_kbps: u32,
 }
 
+static MOBILE_TURN_CACHE: OnceLock<Mutex<HashMap<String, (TurnCredentials, Instant)>>> =
+    OnceLock::new();
+const MOBILE_TURN_CACHE_TTL: Duration = Duration::from_secs(600);
+
 pub(super) async fn fetch_turn_credentials(cfg: &TurnConfig) -> Option<TurnCredentials> {
-    match cfg.resolve_mode() {
+    if !cfg.relay_enabled() {
+        return None;
+    }
+    let cache_key = format!("{}|{}|{}", cfg.endpoint.trim(), cfg.username.trim(), cfg.secret.len());
+    if let Some(cache) = MOBILE_TURN_CACHE.get() {
+        if let Ok(guard) = cache.lock() {
+            if let Some((creds, fetched_at)) = guard.get(&cache_key) {
+                if fetched_at.elapsed() < MOBILE_TURN_CACHE_TTL {
+                    return Some(creds.clone());
+                }
+            }
+        }
+    }
+    let fetched = match cfg.resolve_mode() {
         TurnResolveMode::Disabled => None,
         TurnResolveMode::Direct(creds) => Some(creds),
         TurnResolveMode::HttpGet { url } => {
@@ -93,7 +111,19 @@ pub(super) async fn fetch_turn_credentials(cfg: &TurnConfig) -> Option<TurnCrede
             }
             TurnCredentials::from_ice_servers_json(&raw)
         }
+    };
+    if let Some(ref creds) = fetched {
+        if matches!(
+            cfg.resolve_mode(),
+            TurnResolveMode::HttpGet { .. } | TurnResolveMode::HttpPostBearer { .. }
+        ) {
+            let cache = MOBILE_TURN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Ok(mut guard) = cache.lock() {
+                guard.insert(cache_key, (creds.clone(), Instant::now()));
+            }
+        }
     }
+    fetched
 }
 
 #[derive(Clone)]

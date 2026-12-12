@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub(crate) use lantern_net::lp_proto::{
     bind_and_verify_turn_relay, build_coord_ws_url, build_lp_packet, clamp_ctrl_json_bitrate,
@@ -106,13 +106,43 @@ pub(crate) async fn fetch_turn_credentials_detailed(
     }
 }
 
+static TURN_CRED_CACHE: OnceLock<Mutex<HashMap<String, (TurnCredentials, Instant)>>> =
+    OnceLock::new();
+const TURN_CRED_CACHE_TTL: Duration = Duration::from_secs(600);
+
+fn turn_cache_key(cfg: &TurnConfig) -> String {
+    format!("{}|{}|{}", cfg.endpoint.trim(), cfg.username.trim(), cfg.secret.len())
+}
+
 pub(crate) async fn fetch_turn_credentials(cfg: &TurnConfig) -> Option<TurnCredentials> {
-    match fetch_turn_credentials_detailed(cfg).await {
-        Ok(creds) => Some(creds),
-        Err(err) => {
-            if cfg.relay_enabled() {
-                tracing::warn!("TURN credential fetch failed: {err}");
+    if !cfg.relay_enabled() {
+        return None;
+    }
+    let key = turn_cache_key(cfg);
+    if let Some(cache) = TURN_CRED_CACHE.get() {
+        if let Ok(guard) = cache.lock() {
+            if let Some((creds, fetched_at)) = guard.get(&key) {
+                if fetched_at.elapsed() < TURN_CRED_CACHE_TTL {
+                    return Some(creds.clone());
+                }
             }
+        }
+    }
+    match fetch_turn_credentials_detailed(cfg).await {
+        Ok(creds) => {
+            if matches!(
+                cfg.resolve_mode(),
+                TurnResolveMode::HttpGet { .. } | TurnResolveMode::HttpPostBearer { .. }
+            ) {
+                let cache = TURN_CRED_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+                if let Ok(mut guard) = cache.lock() {
+                    guard.insert(key, (creds.clone(), Instant::now()));
+                }
+            }
+            Some(creds)
+        }
+        Err(err) => {
+            tracing::warn!("TURN credential fetch failed: {err}");
             None
         }
     }
@@ -128,7 +158,7 @@ pub(crate) async fn gather_udp_candidates(
         GatherCandidatesOptions {
             local_only,
             public_stun: consent.public_stun,
-            stun_timeout_ms: 800,
+            stun_timeout_ms: 650,
             router_portmap: consent.router_portmap,
         },
         |provider| consent.allows_vpn_provider(provider),

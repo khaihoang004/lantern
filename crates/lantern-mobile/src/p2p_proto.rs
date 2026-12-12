@@ -48,30 +48,49 @@ pub fn decrypt_ice_candidates(key: &[u8; 16], dir: u32, enc_hex: &str) -> Option
     Some(parsed.udp_candidates)
 }
 
+/// Cached per-session AES-128-GCM cipher avoiding key-schedule + GHASH table setup on every UDP packet.
+pub struct UdpCipher {
+    cipher: Aes128Gcm,
+}
+
+impl UdpCipher {
+    pub fn new(key: &[u8; 16]) -> Option<Self> {
+        Some(Self {
+            cipher: Aes128Gcm::new_from_slice(key).ok()?,
+        })
+    }
+
+    pub fn encrypt(&self, dir: u32, seq: u64, plaintext: &[u8]) -> Option<Vec<u8>> {
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes[..4].copy_from_slice(&dir.to_be_bytes());
+        nonce_bytes[4..12].copy_from_slice(&seq.to_be_bytes());
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let ct_tag = self.cipher.encrypt(nonce, plaintext).ok()?;
+        let mut out = Vec::with_capacity(12 + ct_tag.len());
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&ct_tag);
+        Some(out)
+    }
+
+    pub fn decrypt(&self, expected_dir: u32, raw: &[u8]) -> Option<Vec<u8>> {
+        if raw.len() < 28 {
+            return None;
+        }
+        let dir = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        if dir != expected_dir {
+            return None;
+        }
+        let nonce = Nonce::from_slice(&raw[..12]);
+        self.cipher.decrypt(nonce, &raw[12..]).ok()
+    }
+}
+
 pub fn encrypt_udp_packet(key: &[u8; 16], dir: u32, seq: u64, plaintext: &[u8]) -> Option<Vec<u8>> {
-    let cipher = Aes128Gcm::new_from_slice(key).ok()?;
-    let mut nonce_bytes = [0u8; 12];
-    nonce_bytes[..4].copy_from_slice(&dir.to_be_bytes());
-    nonce_bytes[4..12].copy_from_slice(&seq.to_be_bytes());
-    let nonce = Nonce::from_slice(&nonce_bytes);
-    let ct_tag = cipher.encrypt(nonce, plaintext).ok()?;
-    let mut out = Vec::with_capacity(12 + ct_tag.len());
-    out.extend_from_slice(&nonce_bytes);
-    out.extend_from_slice(&ct_tag);
-    Some(out)
+    UdpCipher::new(key)?.encrypt(dir, seq, plaintext)
 }
 
 pub fn decrypt_udp_packet(key: &[u8; 16], expected_dir: u32, raw: &[u8]) -> Option<Vec<u8>> {
-    if raw.len() < 28 {
-        return None;
-    }
-    let dir = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
-    if dir != expected_dir {
-        return None;
-    }
-    let cipher = Aes128Gcm::new_from_slice(key).ok()?;
-    let nonce = Nonce::from_slice(&raw[..12]);
-    cipher.decrypt(nonce, &raw[12..]).ok()
+    UdpCipher::new(key)?.decrypt(expected_dir, raw)
 }
 
 pub async fn gather_udp_candidates(
@@ -84,7 +103,7 @@ pub async fn gather_udp_candidates(
         GatherCandidatesOptions {
             local_only,
             public_stun,
-            stun_timeout_ms: 900,
+            stun_timeout_ms: 650,
             router_portmap: false,
         },
         |_| false,

@@ -1,6 +1,6 @@
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Once, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -15,18 +15,22 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
 static RUSTLS_INIT: Once = Once::new();
+static TLS_CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
 
 fn tls_connector() -> Result<TlsConnector, String> {
-    RUSTLS_INIT.call_once(|| {
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+    let conn = TLS_CONNECTOR.get_or_init(|| {
+        RUSTLS_INIT.call_once(|| {
+            #[allow(deprecated)]
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        });
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let cfg = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        TlsConnector::from(Arc::new(cfg))
     });
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let cfg = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(TlsConnector::from(Arc::new(cfg)))
+    Ok(conn.clone())
 }
 
 #[derive(Debug, Clone)]
@@ -193,17 +197,35 @@ async fn connect_tcp_prefer_ipv4_async(addr: &str) -> Result<TcpStream, String> 
         .map_err(|e| format!("DNS lookup ({addr}): {e}"))?;
     let mut addrs: Vec<std::net::SocketAddr> = resolved.collect();
     addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+    if addrs.is_empty() {
+        return Err(format!("TCP connect ({addr}): no resolved addresses"));
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, candidate) in addrs.into_iter().take(6).enumerate() {
+        set.spawn(async move {
+            if idx > 0 {
+                tokio::time::sleep(Duration::from_millis((idx as u64) * 150)).await;
+            }
+            tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(candidate))
+                .await
+                .map_err(|_| "connect timeout".to_string())?
+                .map_err(|e| e.to_string())
+        });
+    }
     let mut last_err: Option<String> = None;
-    for candidate in addrs {
-        match tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(candidate)).await {
-            Ok(Ok(stream)) => return Ok(stream),
-            Ok(Err(e)) => last_err = Some(e.to_string()),
-            Err(_) => last_err = Some("connect timeout".to_string()),
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(Ok(stream)) => {
+                set.abort_all();
+                return Ok(stream);
+            }
+            Ok(Err(e)) => last_err = Some(e),
+            Err(_) => {}
         }
     }
     Err(format!(
         "TCP connect ({addr}): {}",
-        last_err.unwrap_or_else(|| "no resolved addresses".to_string())
+        last_err.unwrap_or_else(|| "all addresses failed".to_string())
     ))
 }
 
@@ -417,12 +439,14 @@ impl WsWriter {
         hdr[hlen..hlen + 4].copy_from_slice(&mask);
         hlen += 4;
 
-        let mut masked = payload.to_vec();
-        for (i, b) in masked.iter_mut().enumerate() {
-            *b ^= mask[i % 4];
+        let mut frame = Vec::with_capacity(hlen + payload.len());
+        frame.extend_from_slice(&hdr[..hlen]);
+        let base = frame.len();
+        frame.extend_from_slice(payload);
+        for (i, b) in frame[base..].iter_mut().enumerate() {
+            *b ^= mask[i & 3];
         }
-        self.inner.write_all(&hdr[..hlen]).await?;
-        self.inner.write_all(&masked).await?;
+        self.inner.write_all(&frame).await?;
         self.inner.flush().await?;
         Ok(())
     }
