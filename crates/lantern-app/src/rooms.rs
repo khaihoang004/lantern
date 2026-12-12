@@ -150,6 +150,8 @@ pub struct RoomMeshContext {
     pub audio_tap_tx: broadcast::Sender<RoomAudioChunk>,
     pub is_presenting: AtomicBool,
     pub active_presenter_id: Mutex<Option<String>>,
+    pub room_mode: Mutex<String>,
+    pub remote_assist_member_id: Mutex<Option<String>>,
     local_cam_seq: AtomicU64,
 }
 
@@ -193,6 +195,8 @@ impl RoomMeshContext {
             audio_tap_tx,
             is_presenting: AtomicBool::new(false),
             active_presenter_id: Mutex::new(None),
+            room_mode: Mutex::new("meeting".to_string()),
+            remote_assist_member_id: Mutex::new(None),
             local_cam_seq: AtomicU64::new(1),
         })
     }
@@ -1604,10 +1608,19 @@ fn spawn_room_mesh_peer(
                                                 }
                                             }
                                         }
-                                        Some("abs" | "rel" | "btn" | "key" | "wheel" | "text") => {
+                                        Some("abs" | "rel" | "btn" | "key" | "wheel" | "text" | "clip" | "pad") => {
                                             if mesh.is_presenting.load(Ordering::Acquire) {
-                                                let view_only = state.policy.lock().unwrap().strict_mode;
+                                                let room_mode = mesh.room_mode.lock().unwrap().clone();
+                                                let assist_id = mesh.remote_assist_member_id.lock().unwrap().clone();
+                                                let allow_control = room_mode == "remote_control"
+                                                    || assist_id.as_deref() == Some(peer_id.as_str());
+                                                let view_only = !allow_control || state.policy.lock().unwrap().strict_mode;
                                                 crate::ws::handle_browser_cmd(&state, txt, &dummy_reply_tx, view_only);
+                                            }
+                                        }
+                                        Some("start") => {
+                                            if mesh.is_presenting.load(Ordering::Acquire) {
+                                                crate::ws::handle_browser_cmd(&state, txt, &dummy_reply_tx, true);
                                             }
                                         }
                                         _ => {}
@@ -2327,6 +2340,8 @@ pub async fn join_room_session(
                                     .get("remote_assist_member_id")
                                     .and_then(|x| x.as_str())
                                     .map(str::to_string);
+                                *mesh.room_mode.lock().unwrap() = current_room_mode.clone();
+                                *mesh.remote_assist_member_id.lock().unwrap() = current_remote_assist.clone();
                                 let my_id = member_id_cell.lock().unwrap().clone();
                                 let presenter_id = room_obj.get("active_presenter_id").and_then(|x| x.as_str());
                                 *mesh.active_presenter_id.lock().unwrap() = presenter_id.map(str::to_string);
