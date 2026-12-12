@@ -321,7 +321,7 @@ impl UdpFrameReassembler {
         kr.frames.retain(|&fid, pf| {
             let within_window = fid.saturating_add(window) >= newest;
             let within_grace = fid.saturating_add(hard_window) >= newest
-                && now.duration_since(pf.created_at) < Duration::from_millis(80);
+                && now.duration_since(pf.created_at) < Duration::from_millis(120);
             if within_window || within_grace {
                 true
             } else {

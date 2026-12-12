@@ -14,10 +14,10 @@ use super::{
     ct_eq_32, decrypt_ice_candidates, decrypt_udp_packet, derive_wan_key, derive_x25519_shared,
     derive_zk_material, encrypt_ice_candidates, encrypt_udp_packet, fetch_turn_credentials,
     gather_udp_candidates, generate_x25519_ephemeral, is_local_coord, run_ws_writer_task,
-    spawn_ws_reader_chan, WanHelloMsg, WanOfferMsg, WanReadyMsg, WsOut, ZkChallengeMsg,
-    ZkHelloMsg, ZkIceOfferMsg, ZkMaterial, ZkTurnOfferMsg, ZkVerifyIceMsg, DIR_CLIENT_TO_HOST,
-    DIR_HOST_TO_CLIENT, LP_HEADER_LEN, LP_MAGIC, MAX_UDP_CHUNK_PAYLOAD, PKT_CTRL, PKT_CTRL_ACK,
-    PKT_FEC, PKT_KEEPALIVE, PKT_MEDIA,
+    spawn_ws_reader_chan, turn_allowed_for_coord, WanHelloMsg, WanOfferMsg, WanReadyMsg, WsOut,
+    ZkChallengeMsg, ZkHelloMsg, ZkIceOfferMsg, ZkMaterial, ZkTurnOfferMsg, ZkVerifyIceMsg,
+    DIR_CLIENT_TO_HOST, DIR_HOST_TO_CLIENT, LP_HEADER_LEN, LP_MAGIC, MAX_UDP_CHUNK_PAYLOAD,
+    PKT_CTRL, PKT_CTRL_ACK, PKT_FEC, PKT_KEEPALIVE, PKT_MEDIA,
 };
 use crate::ws;
 use crate::ws_client::{connect_ws, WsMsg};
@@ -31,6 +31,7 @@ fn spawn_host_p2p_udp_pump(
     key: [u8; 16],
     session_cancel: Arc<AtomicBool>,
     turn_bitrate_cap_kbps: Option<u32>,
+    initial_rtt_ms: u32,
 ) {
     if let Some(host) = state.host.lock().unwrap().as_ref() {
         if let Some(cap) = turn_bitrate_cap_kbps {
@@ -44,6 +45,7 @@ fn spawn_host_p2p_udp_pump(
     let (reply_tx, mut reply_rx) = mpsc::channel::<String>(32);
     let peer_addr_shared = Arc::new(Mutex::new(peer_addr));
     let fec_pct_shared = Arc::new(AtomicU8::new(0));
+    let is_turn_relay = turn_bitrate_cap_kbps.is_some();
 
     // Control receiver + Selective Mini-ARQ + AEAD-verified roaming + UDP keepalive + reply sender
     let st_rx = state.clone();
@@ -58,6 +60,10 @@ fn spawn_host_p2p_udp_pump(
         let mut arq_tick = tokio::time::interval(Duration::from_millis(25));
         let mut ctrl_rx = lantern_net::ctrl_arq::CtrlArqReceiver::new();
         let mut ctrl_tx = lantern_net::ctrl_arq::CtrlArqSender::new();
+        if initial_rtt_ms > 0 {
+            ctrl_tx.update_rtt(initial_rtt_ms);
+            ctrl_rx.update_rtt(initial_rtt_ms);
+        }
         let mut rtt_probe_seq: Option<(u32, Instant)> = None;
         let mut last_rx = Instant::now();
         while !cancel_rx.load(Ordering::Acquire) {
@@ -144,6 +150,7 @@ fn spawn_host_p2p_udp_pump(
                                         if cum_ack >= pseq {
                                             let rtt_ms = sent_at.elapsed().as_millis().min(2000) as u32;
                                             ctrl_tx.update_rtt(rtt_ms);
+                                            ctrl_rx.update_rtt(rtt_ms);
                                             rtt_probe_seq = None;
                                         }
                                     }
@@ -249,7 +256,8 @@ fn spawn_host_p2p_udp_pump(
                         let chunks: Vec<&[u8]> = frame.data.chunks(MAX_UDP_CHUNK_PAYLOAD).collect();
                         let total = chunks.len().max(1) as u16;
                         let cur_peer = *peer_addr_tx.lock().unwrap();
-                        let pace_burst = frame.kind == 1 && chunks.len() > 8;
+                        let timed_pace = frame.kind == 1 && (is_turn_relay || chunks.len() > 16);
+                        let yield_pace = frame.kind == 1 && !timed_pace && chunks.len() > 8;
                         for (idx, chunk) in chunks.iter().enumerate() {
                             let lp = build_lp_packet(
                                 PKT_MEDIA,
@@ -266,8 +274,12 @@ fn spawn_host_p2p_udp_pump(
                             if let Some(enc) = encrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, seq, &lp) {
                                 let _ = sock.send_to(&enc, cur_peer).await;
                             }
-                            if pace_burst && (idx & 7) == 7 && idx + 1 < chunks.len() {
-                                tokio::task::yield_now().await;
+                            if idx + 1 < chunks.len() {
+                                if timed_pace && (idx % 6) == 5 {
+                                    tokio::time::sleep(Duration::from_micros(450)).await;
+                                } else if yield_pace && (idx & 7) == 7 {
+                                    tokio::task::yield_now().await;
+                                }
                             }
                         }
                         let fec_pct = fec_pct_tx.load(Ordering::Acquire);
@@ -281,6 +293,7 @@ fn spawn_host_p2p_udp_pump(
                             let shard_len = chunks.iter().map(|c| c.len()).max().unwrap_or(0);
                             let parities = lantern_net::fec::rs_encode_parity(&chunks, shard_len, m);
                             let orig_len_le = (frame.data.len() as u32).to_le_bytes();
+                            let parity_len = parities.len();
                             for (p_idx, parity) in parities.into_iter().enumerate() {
                                 let mut fec_pl = Vec::with_capacity(
                                     lantern_net::fec::FEC_SUBHDR_LEN + parity.len(),
@@ -303,6 +316,9 @@ fn spawn_host_p2p_udp_pump(
                                 let seq = tx_seq.fetch_add(1, Ordering::Relaxed);
                                 if let Some(enc) = encrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, seq, &lp) {
                                     let _ = sock.send_to(&enc, cur_peer).await;
+                                }
+                                if is_turn_relay && parity_len > 4 && (p_idx & 3) == 3 && p_idx + 1 < parity_len {
+                                    tokio::time::sleep(Duration::from_micros(450)).await;
                                 }
                             }
                         }
@@ -420,8 +436,10 @@ async fn handle_host_zk_verified(
         let final_rtt = punch.rtt_ms;
         let mut winning_turn_cancel: Option<Arc<AtomicBool>> = None;
 
+        let turn_allowed = turn_allowed_for_coord(local_only, &turn_cfg);
+
         // Wait briefly for client signal: WanReady (domestic <60ms) or ProbeStart (cross-region).
-        if !local_only && turn_cfg.relay_enabled() {
+        if turn_allowed {
             if let Ok(Some(HostPeerSignal::ProbeStart)) =
                 tokio::time::timeout(Duration::from_millis(450), peer_sig_rx.recv()).await
             {
@@ -550,12 +568,13 @@ async fn handle_host_zk_verified(
             zk.session_key,
             session_cancel,
             turn_cap,
+            final_rtt,
         );
         return;
     }
 
     // Direct P2P UDP blocked by Symmetric/Multi-IP NAT — fallback automatically to TURN Relay if configured.
-    if !local_only && turn_cfg.relay_enabled() && !session_cancel.load(Ordering::Acquire) {
+    if turn_allowed_for_coord(local_only, &turn_cfg) && !session_cancel.load(Ordering::Acquire) {
         if let Some(creds) = fetch_turn_credentials(&turn_cfg).await {
             if let Ok(alloc) = TurnAllocation::allocate(
                 &creds.udp_urls,
@@ -616,6 +635,7 @@ async fn handle_host_zk_verified(
                                     zk.session_key,
                                     session_cancel,
                                     Some(turn_cfg.effective_turn_bitrate_cap()),
+                                    rtt_ms,
                                 );
                                 return;
                             }
@@ -701,7 +721,7 @@ async fn handle_host_wan_hello(
         if let Ok(txt) = serde_json::to_string(&ready) {
             let _ = ws_tx.send(WsOut::Text(txt)).await;
         }
-        spawn_host_p2p_udp_pump(state, punch.socket, punch.peer_addr, key, session_cancel, None);
+        spawn_host_p2p_udp_pump(state, punch.socket, punch.peer_addr, key, session_cancel, None, punch.rtt_ms);
     } else {
         let fail = serde_json::json!({
             "type": "wan_p2p_failed",

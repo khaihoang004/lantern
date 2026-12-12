@@ -177,6 +177,7 @@ pub struct CtrlArqReceiver {
     delivered_seq: u32,
     reorder_buf: BTreeMap<u32, String>,
     reorder_since: Option<Instant>,
+    stale_gap_ms: u64,
 }
 
 impl Default for CtrlArqReceiver {
@@ -191,7 +192,12 @@ impl CtrlArqReceiver {
             delivered_seq: 0,
             reorder_buf: BTreeMap::new(),
             reorder_since: None,
+            stale_gap_ms: 280,
         }
+    }
+
+    pub fn update_rtt(&mut self, rtt_ms: u32) {
+        self.stale_gap_ms = ((rtt_ms as u64).saturating_mul(2) + 180).clamp(280, 900);
     }
 
     pub fn ack_state(&self) -> (u32, u64) {
@@ -244,7 +250,9 @@ impl CtrlArqReceiver {
         let Some(since) = self.reorder_since else {
             return Vec::new();
         };
-        if now.duration_since(since) < Duration::from_millis(280) || self.reorder_buf.is_empty() {
+        if now.duration_since(since) < Duration::from_millis(self.stale_gap_ms)
+            || self.reorder_buf.is_empty()
+        {
             return Vec::new();
         }
         let Some((&first_seq, _)) = self.reorder_buf.iter().next() else {
@@ -362,5 +370,18 @@ mod tests {
         let flushed = rx.flush_stale_gap(t0 + Duration::from_millis(500));
         assert_eq!(flushed, vec!["cmd3"]);
         assert_eq!(rx.ack_state(), (3, 0));
+    }
+
+    #[test]
+    fn arq_scales_stale_gap_for_high_rtt_links() {
+        let t0 = Instant::now();
+        let mut rx = CtrlArqReceiver::new();
+        rx.update_rtt(220); // stale_gap = 220*2 + 180 = 620ms
+        let _ = rx.on_packet(1, "cmd1".into(), t0);
+        let _ = rx.on_packet(3, "cmd3".into(), t0 + Duration::from_millis(10));
+
+        assert!(rx.flush_stale_gap(t0 + Duration::from_millis(310)).is_empty());
+        let flushed = rx.flush_stale_gap(t0 + Duration::from_millis(650));
+        assert_eq!(flushed, vec!["cmd3"]);
     }
 }
