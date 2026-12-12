@@ -43,6 +43,7 @@
 #define VOICE_FRAME_SAMPLES 960
 #define MIXER_SLOTS 16
 #define MIXER_RING_CAP (VOICE_RATE / 2)
+#define MIXER_MAX_BACKLOG ((VOICE_RATE * 60) / 1000)
 
 static uint64_t now_us_monotonic(void) {
     uint64_t freq = SDL_GetPerformanceFrequency();
@@ -320,6 +321,7 @@ struct LanternMicCapture {
     void* user_data;
     int16_t accum[VOICE_FRAME_SAMPLES];
     int accum_len;
+    uint64_t last_opus_emit_us;
     pthread_mutex_t lock;
 };
 
@@ -365,8 +367,9 @@ static void mic_sdl_callback(void* userdata, Uint8* stream, int len) {
                     uint8_t pkt[512];
                     int enc_len = opus_encode(
                         c->enc, c->accum, VOICE_FRAME_SAMPLES, pkt, (opus_int32)sizeof(pkt));
-                    if (enc_len > 0) {
+                    if (enc_len > 0 && (enc_len > 2 || (ts - c->last_opus_emit_us >= 1000000ULL))) {
                         c->opus_cb(pkt, enc_len, ts, spk, c->user_data);
+                        c->last_opus_emit_us = ts;
                     }
                 }
             }
@@ -489,6 +492,7 @@ void lantern_mic_destroy(LanternMicCapture* ctx) {
 /* ---------- Multi-Peer Opus Voice Mixer ---------- */
 
 typedef struct VoiceSlot {
+    pthread_mutex_t dec_lock;
     OpusDecoder* dec;
     int16_t ring[MIXER_RING_CAP];
     int r_pos;
@@ -557,6 +561,7 @@ LanternVoiceMixer* lantern_voice_mixer_create(LanternPeerPcmCb pcm_tap_cb, void*
     m->pcm_tap_cb = pcm_tap_cb;
     m->user_data = user_data;
     for (int i = 0; i < MIXER_SLOTS; i++) {
+        pthread_mutex_init(&m->slots[i].dec_lock, NULL);
         m->slots[i].gain = 1.0f;
         m->slots[i].muted = 0;
         atomic_init(&m->slots[i].level, 0);
@@ -592,9 +597,9 @@ int lantern_voice_mixer_push(
 
     int16_t pcm[VOICE_FRAME_SAMPLES * 2];
     int decoded = 0;
-
-    pthread_mutex_lock(&mixer->lock);
     VoiceSlot* vs = &mixer->slots[slot];
+
+    pthread_mutex_lock(&vs->dec_lock);
     if (!vs->dec) {
         int err = 0;
         vs->dec = opus_decoder_create(VOICE_RATE, 1, &err);
@@ -603,7 +608,7 @@ int lantern_voice_mixer_push(
                 opus_decoder_destroy(vs->dec);
                 vs->dec = NULL;
             }
-            pthread_mutex_unlock(&mixer->lock);
+            pthread_mutex_unlock(&vs->dec_lock);
             return -1;
         }
     }
@@ -613,6 +618,17 @@ int lantern_voice_mixer_push(
         for (int i = 0; i < decoded; i++) {
             float x = (float)pcm[i];
             sq += (double)(x * x);
+        }
+        float rms = (float)sqrt(sq / (double)decoded);
+        int vu = (int)(rms / 14.0f);
+        if (vu > 1000) vu = 1000;
+        atomic_store_explicit(&vs->level, vu, memory_order_release);
+    }
+    pthread_mutex_unlock(&vs->dec_lock);
+
+    if (decoded > 0) {
+        pthread_mutex_lock(&mixer->lock);
+        for (int i = 0; i < decoded; i++) {
             if (vs->count >= MIXER_RING_CAP) {
                 vs->r_pos = (vs->r_pos + 1) % MIXER_RING_CAP;
                 vs->count--;
@@ -621,12 +637,13 @@ int lantern_voice_mixer_push(
             vs->w_pos = (vs->w_pos + 1) % MIXER_RING_CAP;
             vs->count++;
         }
-        float rms = (float)sqrt(sq / (double)decoded);
-        int vu = (int)(rms / 14.0f);
-        if (vu > 1000) vu = 1000;
-        atomic_store_explicit(&vs->level, vu, memory_order_release);
+        if (vs->count > MIXER_MAX_BACKLOG) {
+            int drop = vs->count - MIXER_MAX_BACKLOG;
+            vs->r_pos = (vs->r_pos + drop) % MIXER_RING_CAP;
+            vs->count -= drop;
+        }
+        pthread_mutex_unlock(&mixer->lock);
     }
-    pthread_mutex_unlock(&mixer->lock);
 
     if (decoded > 0 && mixer->pcm_tap_cb) {
         int vu = atomic_load_explicit(&mixer->slots[slot].level, memory_order_acquire);
@@ -657,12 +674,15 @@ void lantern_voice_mixer_set_master_mute(LanternVoiceMixer* mixer, int muted) {
 
 void lantern_voice_mixer_clear_slot(LanternVoiceMixer* mixer, int slot) {
     if (!mixer || slot < 0 || slot >= MIXER_SLOTS) return;
-    pthread_mutex_lock(&mixer->lock);
     VoiceSlot* vs = &mixer->slots[slot];
+    pthread_mutex_lock(&vs->dec_lock);
     if (vs->dec) {
         opus_decoder_destroy(vs->dec);
         vs->dec = NULL;
     }
+    pthread_mutex_unlock(&vs->dec_lock);
+
+    pthread_mutex_lock(&mixer->lock);
     vs->r_pos = 0;
     vs->w_pos = 0;
     vs->count = 0;
@@ -679,14 +699,15 @@ void lantern_voice_mixer_destroy(LanternVoiceMixer* mixer) {
         SDL_CloseAudioDevice(mixer->dev);
         mixer->dev = 0;
     }
-    pthread_mutex_lock(&mixer->lock);
     for (int i = 0; i < MIXER_SLOTS; i++) {
+        pthread_mutex_lock(&mixer->slots[i].dec_lock);
         if (mixer->slots[i].dec) {
             opus_decoder_destroy(mixer->slots[i].dec);
             mixer->slots[i].dec = NULL;
         }
+        pthread_mutex_unlock(&mixer->slots[i].dec_lock);
+        pthread_mutex_destroy(&mixer->slots[i].dec_lock);
     }
-    pthread_mutex_unlock(&mixer->lock);
     pthread_mutex_destroy(&mixer->lock);
     free(mixer);
 }
@@ -708,45 +729,81 @@ struct LanternCamCapture {
     int thread_started;
 };
 
-static const AVCodec* find_h264_encoder(const char** out_name) {
-    static const char* names[] = {"libx264", "libopenh264", "h264_nvenc", "h264_mf", "h264_vaapi", NULL};
-    for (int i = 0; names[i]; i++) {
-        const AVCodec* c = avcodec_find_encoder_by_name(names[i]);
-        if (c) {
-            if (out_name) *out_name = names[i];
-            return c;
-        }
+static void apply_cam_h264_opts(AVCodecContext* ctx, const char* name) {
+    if (!ctx || !name) return;
+    if (strcmp(name, "h264_nvenc") == 0) {
+        av_opt_set(ctx->priv_data, "preset", "p1", 0);
+        av_opt_set(ctx->priv_data, "tune", "ull", 0);
+        av_opt_set(ctx->priv_data, "rc", "vbr", 0);
+        av_opt_set(ctx->priv_data, "zerolatency", "1", 0);
+        av_opt_set(ctx->priv_data, "delay", "0", 0);
+        av_opt_set(ctx->priv_data, "rc-lookahead", "0", 0);
+        av_opt_set(ctx->priv_data, "forced-idr", "1", 0);
+    } else if (strcmp(name, "h264_amf") == 0) {
+        av_opt_set(ctx->priv_data, "usage", "ultralowlatency", 0);
+        av_opt_set(ctx->priv_data, "rc", "vbr_latency", 0);
+        av_opt_set(ctx->priv_data, "quality", "speed", 0);
+    } else if (strcmp(name, "h264_qsv") == 0) {
+        av_opt_set(ctx->priv_data, "async_depth", "1", 0);
+        av_opt_set(ctx->priv_data, "low_delay_brc", "1", 0);
+        av_opt_set(ctx->priv_data, "preset", "veryfast", 0);
+    } else if (strcmp(name, "h264_mf") == 0) {
+        av_opt_set(ctx->priv_data, "scenario", "live_streaming", 0);
+    } else if (strcmp(name, "libx264") == 0) {
+        av_opt_set(ctx->priv_data, "preset", "ultrafast", 0);
+        av_opt_set(ctx->priv_data, "tune", "zerolatency", 0);
+        av_opt_set(ctx->priv_data, "profile", "main", 0);
+        av_opt_set(ctx->priv_data, "repeat-headers", "1", 0);
     }
-    const AVCodec* c = avcodec_find_encoder(AV_CODEC_ID_H264);
-    if (c && out_name) *out_name = c->name ? c->name : "h264";
-    return c;
 }
 
 static AVCodecContext* open_cam_h264_encoder(int w, int h, int fps, int bitrate_kbps) {
-    const char* name = NULL;
-    const AVCodec* codec = find_h264_encoder(&name);
-    if (!codec) return NULL;
-    AVCodecContext* ctx = avcodec_alloc_context3(codec);
+    static const char* names[] = {
+        "h264_nvenc", "h264_amf", "h264_qsv", "h264_vaapi", "h264_mf", "libx264", "libopenh264", NULL
+    };
+    int safe_fps = fps > 0 ? fps : 24;
+    for (int i = 0; names[i]; i++) {
+        const AVCodec* codec = avcodec_find_encoder_by_name(names[i]);
+        if (!codec) continue;
+        AVCodecContext* ctx = avcodec_alloc_context3(codec);
+        if (!ctx) continue;
+        ctx->width = w;
+        ctx->height = h;
+        ctx->time_base = (AVRational){1, safe_fps};
+        ctx->framerate = (AVRational){safe_fps, 1};
+        ctx->pix_fmt = AV_PIX_FMT_YUV420P;
+        ctx->bit_rate = (int64_t)bitrate_kbps * 1000LL;
+        ctx->rc_max_rate = ctx->bit_rate;
+        int vbv = (int)(ctx->bit_rate / safe_fps) * 2;
+        ctx->rc_buffer_size = vbv > 32768 ? vbv : 32768;
+        ctx->gop_size = safe_fps * 2;
+        ctx->max_b_frames = 0;
+        ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+        apply_cam_h264_opts(ctx, names[i]);
+        if (avcodec_open2(ctx, codec, NULL) == 0) {
+            return ctx;
+        }
+        avcodec_free_context(&ctx);
+    }
+
+    const AVCodec* fallback = avcodec_find_encoder(AV_CODEC_ID_H264);
+    if (!fallback) return NULL;
+    AVCodecContext* ctx = avcodec_alloc_context3(fallback);
     if (!ctx) return NULL;
     ctx->width = w;
     ctx->height = h;
-    ctx->time_base = (AVRational){1, fps};
-    ctx->framerate = (AVRational){fps, 1};
+    ctx->time_base = (AVRational){1, safe_fps};
+    ctx->framerate = (AVRational){safe_fps, 1};
     ctx->pix_fmt = AV_PIX_FMT_YUV420P;
     ctx->bit_rate = (int64_t)bitrate_kbps * 1000LL;
     ctx->rc_max_rate = ctx->bit_rate;
-    ctx->rc_buffer_size = ctx->bit_rate / 2;
-    ctx->gop_size = fps * 2;
+    int vbv = (int)(ctx->bit_rate / safe_fps) * 2;
+    ctx->rc_buffer_size = vbv > 32768 ? vbv : 32768;
+    ctx->gop_size = safe_fps * 2;
     ctx->max_b_frames = 0;
     ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
-
-    if (name && strcmp(name, "libx264") == 0) {
-        av_opt_set(ctx->priv_data, "preset", "ultrafast", 0);
-        av_opt_set(ctx->priv_data, "tune", "zerolatency", 0);
-        av_opt_set(ctx->priv_data, "profile", "baseline", 0);
-        av_opt_set(ctx->priv_data, "repeat-headers", "1", 0);
-    }
-    if (avcodec_open2(ctx, codec, NULL) < 0) {
+    if (fallback->name) apply_cam_h264_opts(ctx, fallback->name);
+    if (avcodec_open2(ctx, fallback, NULL) < 0) {
         avcodec_free_context(&ctx);
         return NULL;
     }
@@ -1046,7 +1103,15 @@ static void* cam_thread_main(void* arg) {
                 IMFAttributes_Release(attr);
             }
 
-            if (source && SUCCEEDED(MFCreateSourceReaderFromMediaSource(source, NULL, &reader)) && reader) {
+            IMFAttributes* r_attr = NULL;
+#ifdef MF_LOW_LATENCY
+            if (SUCCEEDED(MFCreateAttributes(&r_attr, 1)) && r_attr) {
+                (void)IMFAttributes_SetUINT32(r_attr, &MF_LOW_LATENCY, TRUE);
+            }
+#endif
+            HRESULT sr_hr = source ? MFCreateSourceReaderFromMediaSource(source, r_attr, &reader) : E_FAIL;
+            if (r_attr) IMFAttributes_Release(r_attr);
+            if (source && SUCCEEDED(sr_hr) && reader) {
                 IMFMediaType* req_mt = NULL;
                 enum AVPixelFormat src_fmt = AV_PIX_FMT_YUYV422;
                 int ok_mt = 0;
@@ -1142,7 +1207,6 @@ static void* cam_thread_main(void* arg) {
                         IMFMediaBuffer_Release(buf);
                     }
                     IMFSample_Release(sample);
-                    sleep_ms_portable(frame_interval_ms / 2);
                 }
                 if (sws_rgba) sws_freeContext(sws_rgba);
                 if (sws_yuv) sws_freeContext(sws_yuv);
