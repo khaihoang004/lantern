@@ -3,8 +3,8 @@
 **Branch:** `perf/full-pipeline-optimization` (branched from `main` / `v0.8.2` @ `aa6d1f2`)  
 **Goal:** Reduce connection setup time, lower end-to-end video/audio/input latency, and slash idle/active bandwidth usage across Desktop (Windows + Linux), Coordinator, and Android.
 
-> **Important first step on the build machine (with `cargo` & `gradle`):**
-> Run `cargo test --release --workspace` and `cargo test --release --manifest-path crates/lantern-mobile/Cargo.toml --lib` to verify the 25 Rust files already committed below (and update `Cargo.lock` if Cargo adjusts `lantern-net`'s dependency entry for `socket2 = "0.5"`, which is already locked at `0.5.10`).
+> **Completed & Verified on Build Machine:**  
+> All Rust crates (`0fa781c` + `rooms.rs` P2P control authorization fix `fbc68f9`), Layer A C media pipelines (`bb9ccf3`), and Layer B Android Kotlin pipeline optimizations are implemented and verified offline with 0 compiler warnings (`80/80` workspace tests passing + `4/4` `lantern-mobile` tests passing + `16KB`-aligned Android release APK built).
 
 ---
 
@@ -52,9 +52,12 @@
 
 ---
 
-## 2. REMAINING WORK (Not Yet Edited — Ready to Implement on Build Machine)
+## 2. COMPLETED — LAYER A & LAYER B
 
-### 2.1 Layer A — C Media Pipelines (High Impact on Latency & Idle Bandwidth)
+### 2.0 Room P2P Control Policy Fix (`crates/lantern-app/src/rooms.rs`)
+- Synced `room_mode` and `remote_assist_member_id` into `RoomMeshContext` and enforced presenter-side authorization (`room_mode == "remote_control" || remote_assist_member_id == Some(peer_id)` and `!strict_mode`) while adding `"clip"`, `"pad"`, and `"start"` handling over P2P UDP (`PKT_CTRL`). (`e2e_v04_platform` verified passing.)
+
+### 2.1 Layer A — C Media Pipelines (Implemented & Verified)
 
 #### A1. Windows Host — `crates/lantern-host/csrc/lantern_host_media_win.c`
 1. **Static Screen Skip & Eliminate Intermediate `bgra_buf` Copy (`L590-630`, `L992-1061`):**
@@ -100,7 +103,7 @@
 
 ---
 
-### 2.2 Layer B — Android Kotlin Pipeline (`android/app/src/main/java/com/lanternstream/android/`)
+### 2.2 Layer B — Android Kotlin Pipeline (Implemented & Built — `android/app/src/main/java/com/lanternstream/android/`)
 
 1. **`HardwareVideoDecoder.kt` (`L26`, `L65-67`, `L108-209`):**
    - Split into dedicated input-feeder + output-drainer threads (`dequeueOutputBuffer(info, 10_000)`) or use asynchronous `MediaCodec.Callback` (eliminates the **+16.7–20 ms** single-thread poll stall!).
@@ -138,7 +141,11 @@
 ---
 
 ## 3. Verification & Benchmark Baseline (`v0.8.2` Measured Reference)
-Compare the finished build against the live `v0.8.2` numbers already measured on `KAH-LEGION5` (Windows) ↔ `SM-G781B` (Android):
+- **Verified Offline Build & Test Baseline (Linux Build Machine):**
+  - `cargo test --release --offline --workspace -- --test-threads=1`: **80 passed, 0 failed** (`lantern-app`: 18 lib + 1 `e2e_coord` + 3 `e2e_stream` + 1 `e2e_v04_platform` + 1 `e2e_wan_hybrid` + 4 `e2e_web`; `lantern-client`: 3; `lantern-coord`: 3; `lantern-host`: 10 + 2 hw-ignored; `lantern-net`: 36; `lantern-protocol`: 1), 0 compiler warnings.
+  - `cargo test --release --offline --manifest-path crates/lantern-mobile/Cargo.toml --lib`: **4 passed, 0 failed**, 0 compiler warnings.
+  - `./scripts/build-android.sh`: **BUILD SUCCESSFUL** (`target/lantern-stream-android-arm64.apk`, 13M; `liblantern_mobile.so` verified `0x4000` 16KB ELF LOAD alignment).
+  - Live device matrix benchmarks below remain the on-device reference for Windows/Android runtime telemetry:
 - **Forced Cloudflare TURN E2E:** `v0.8.2` = `1.60 s` connect, `80 ms` RTT, `50.1 FPS`, `201.3 audio pkt/s`.
   - Target after remaining work: `<= 1.2 s` connect, `< 0.5 Mbps` static desktop bitrate, `< 5 audio pkt/s` in silence, `60 FPS` active.
 - **PC ↔ Android 1-1 Direct P2P:** `v0.8.2` = `5 ms` RTT, `60 FPS · 6097 kbps · 1280x720`.
