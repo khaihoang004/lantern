@@ -8,6 +8,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -38,6 +39,29 @@ class AndroidScreenCapturer {
 
     fun isRunning(): Boolean = running.get()
 
+    fun setBitrate(kbps: Int) {
+        val mc = encoder ?: return
+        val clamped = kbps.coerceIn(400, 30_000)
+        try {
+            val b = Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, clamped * 1_000)
+            }
+            mc.setParameters(b)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun requestIdr() {
+        val mc = encoder ?: return
+        try {
+            val b = Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+            }
+            mc.setParameters(b)
+        } catch (_: Throwable) {
+        }
+    }
+
     internal fun start(
         context: Context,
         mp: MediaProjection,
@@ -59,7 +83,7 @@ class AndroidScreenCapturer {
             val h = (((rawH * scale).toInt()) / 2) * 2
             val density = dm.densityDpi.coerceAtLeast(160)
 
-            val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+            fun createCoreFormat() = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, bitrateKbps.coerceIn(500, 30_000) * 1_000)
                 setInteger(MediaFormat.KEY_FRAME_RATE, quality.fps)
@@ -68,6 +92,20 @@ class AndroidScreenCapturer {
                 }
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
                 setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 1_000_000L)
+            }
+            val fmt = createCoreFormat().apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    setInteger(MediaFormat.KEY_PRIORITY, 0)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    setInteger(MediaFormat.KEY_LATENCY, 0)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
             }
             val callback = object : MediaProjection.Callback() {
                 override fun onStop() {
@@ -80,7 +118,12 @@ class AndroidScreenCapturer {
 
             val mc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             encoder = mc
-            mc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            try {
+                mc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (_: Throwable) {
+                mc.reset()
+                mc.configure(createCoreFormat(), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
             val surf = mc.createInputSurface()
             inputSurface = surf
             mc.start()

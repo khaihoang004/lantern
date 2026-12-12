@@ -23,7 +23,7 @@ class OpusAudioPlayer(private val channels: Int = 2) {
 
     private val running = AtomicBoolean(false)
     private val muted = AtomicBoolean(false)
-    private val queue = ArrayBlockingQueue<Pair<Long, ByteArray>>(64)
+    private val queue = ArrayBlockingQueue<Pair<Long, ByteArray>>(6)
     private val info = MediaCodec.BufferInfo()
     private val lock = Any()
     private var workerThread: Thread? = null
@@ -59,7 +59,7 @@ class OpusAudioPlayer(private val channels: Int = 2) {
                             .setChannelMask(chMask)
                             .build(),
                     )
-                    .setBufferSizeInBytes(minBuf * 4)
+                    .setBufferSizeInBytes(minBuf)
                     .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                     .build()
                 at.play()
@@ -166,17 +166,16 @@ class OpusAudioPlayer(private val channels: Int = 2) {
 
                     val outBuf = mc.getOutputBuffer(outIdx)
                     if (outBuf != null && info.size > 0) {
-                        val pcm = ByteArray(info.size)
                         outBuf.position(info.offset)
                         outBuf.limit(info.offset + info.size)
-                        outBuf.get(pcm)
                         if (!loggedFirstPcm) {
                             loggedFirstPcm = true
-                            val peak = computePeakPcm16(pcm)
-                            Log.i("LanternAudio", "First decoded PCM frame (bytes=${pcm.size}, peak=$peak)")
+                            val peak = computePeakPcm16(outBuf, info.offset, info.size)
+                            Log.i("LanternAudio", "First decoded PCM frame (bytes=${info.size}, peak=$peak)")
+                            outBuf.position(info.offset)
                         }
                         if (!muted.get()) {
-                            at.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
+                            at.write(outBuf, info.size, AudioTrack.WRITE_BLOCKING)
                         }
                     }
                     mc.releaseOutputBuffer(outIdx, false)
@@ -189,12 +188,12 @@ class OpusAudioPlayer(private val channels: Int = 2) {
         }
     }
 
-    private fun computePeakPcm16(pcm: ByteArray): Int {
+    private fun computePeakPcm16(buf: ByteBuffer, offset: Int, size: Int): Int {
         var peak = 0
         var i = 0
-        while (i + 1 < pcm.size) {
-            val lo = pcm[i].toInt() and 0xFF
-            val hi = pcm[i + 1].toInt()
+        while (i + 1 < size) {
+            val lo = buf.get(offset + i).toInt() and 0xFF
+            val hi = buf.get(offset + i + 1).toInt()
             val sample = (hi shl 8) or lo
             val a = abs(sample)
             if (a > peak) peak = a

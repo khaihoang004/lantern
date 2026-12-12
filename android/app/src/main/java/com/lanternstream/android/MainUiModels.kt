@@ -1,5 +1,7 @@
 package com.lanternstream.android
 
+import kotlin.math.pow
+
 internal data class RoomMemberUi(
     val id: String,
     val name: String,
@@ -34,5 +36,5 @@ internal data class QualityPreset(
 ) {
     val w get() = resolution.w
     val h get() = resolution.h
-    val bitrate get() = resolution.baseKbps * fps / resolution.baseFps
+    val bitrate get() = (resolution.baseKbps * (fps.toDouble() / resolution.baseFps.toDouble()).pow(0.65)).toInt()
 }

@@ -9,11 +9,11 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.abs
 
 /**
  * Captures 48kHz mono PCM16 from the Android microphone with hardware AEC & NoiseSuppressor,
@@ -44,7 +44,7 @@ class AndroidMicCapturer {
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
-        ).coerceAtLeast(frameBytes * 4)
+        ).coerceAtLeast(frameBytes)
 
         return try {
             val ar = AudioRecord(
@@ -104,7 +104,9 @@ class AndroidMicCapturer {
         val pcm = ByteArray(frameBytes)
         val info = MediaCodec.BufferInfo()
         val startNs = System.nanoTime()
-        var speaking = false
+        var speaking: Boolean
+        var lastVoiceMs = 0L
+        var lastSentMs = 0L
 
         while (running.get()) {
             var readTotal = 0
@@ -115,7 +117,7 @@ class AndroidMicCapturer {
             }
             if (!running.get() || readTotal < frameBytes) break
 
-            // Simple energy gate for speaking indicator flag
+            // Software VAD gate with 350 ms hangover and 1 keepalive/sec during silence
             val bb = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
             var sumSq = 0.0
             for (i in 0 until frameBytes / 2) {
@@ -123,7 +125,16 @@ class AndroidMicCapturer {
                 sumSq += s * s
             }
             val rms = kotlin.math.sqrt(sumSq / (frameBytes / 2))
-            speaking = rms > 350.0
+            val nowMs = SystemClock.elapsedRealtime()
+            if (rms > 350.0) {
+                lastVoiceMs = nowMs
+            }
+            val activeVoice = lastVoiceMs > 0L && (nowMs - lastVoiceMs) <= 350L
+            val keepaliveDue = (nowMs - lastSentMs) >= 1_000L
+            speaking = activeVoice
+            if (!activeVoice && !keepaliveDue) {
+                continue
+            }
 
             val tsUs = (System.nanoTime() - startNs) / 1000L
             try {
@@ -151,6 +162,7 @@ class AndroidMicCapturer {
                                     info.presentationTimeUs,
                                     encoded,
                                 )
+                                lastSentMs = nowMs
                             }
                             mc.releaseOutputBuffer(outIdx, false)
                         }

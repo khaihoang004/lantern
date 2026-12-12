@@ -2,6 +2,7 @@ package com.lanternstream.android
 
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.os.SystemClock
 import android.util.Log
 import android.view.MotionEvent
 import android.view.SurfaceHolder
@@ -73,6 +74,9 @@ internal fun MainActivity.StreamStageScreen() {
                 var maxPointers = 0
                 var prevTwoY = 0f
                 var sentScroll = false
+                var lastMoveMs = 0L
+                var lastMoveNx = -1
+                var lastMoveNy = -1
 
                 SurfaceView(ctx).apply {
                     holder.addCallback(object : SurfaceHolder.Callback {
@@ -105,7 +109,12 @@ internal fun MainActivity.StreamStageScreen() {
                                 downMs = System.currentTimeMillis()
                                 maxPointers = 1
                                 sentScroll = false
-                                LanternNative.sendJson("{\"t\":\"abs\",\"x\":${normX(ev.x)},\"y\":${normY(ev.y)}}")
+                                val nx = normX(ev.x)
+                                val ny = normY(ev.y)
+                                lastMoveMs = SystemClock.elapsedRealtime()
+                                lastMoveNx = nx
+                                lastMoveNy = ny
+                                LanternNative.sendJson("{\"t\":\"abs\",\"x\":$nx,\"y\":$ny}")
                             }
                             MotionEvent.ACTION_POINTER_DOWN -> {
                                 maxPointers = maxOf(maxPointers, ev.pointerCount)
@@ -124,7 +133,15 @@ internal fun MainActivity.StreamStageScreen() {
                                         sentScroll = true
                                     }
                                 } else {
-                                    LanternNative.sendJson("{\"t\":\"abs\",\"x\":${normX(ev.x)},\"y\":${normY(ev.y)}}")
+                                    val nx = normX(ev.x)
+                                    val ny = normY(ev.y)
+                                    val nowMs = SystemClock.elapsedRealtime()
+                                    if (nowMs - lastMoveMs >= 16L || abs(nx - lastMoveNx) >= 400 || abs(ny - lastMoveNy) >= 400) {
+                                        lastMoveMs = nowMs
+                                        lastMoveNx = nx
+                                        lastMoveNy = ny
+                                        LanternNative.sendJson("{\"t\":\"abs\",\"x\":$nx,\"y\":$ny}")
+                                    }
                                 }
                             }
                             MotionEvent.ACTION_UP -> {
@@ -287,12 +304,7 @@ internal fun MainActivity.StreamStageScreen() {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text(
-                            "${transportState.value} · ${fpsState.intValue} FPS · ${kbpsState.intValue} kbps · ${videoResState.value}",
-                            color = Color(0xFF58A6FF),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
+                        HudTelemetryText()
                         roomCodeState.value?.let { rc ->
                             Text("Phòng: $rc (${roomTitleState.value})", color = Color(0xFF8B949E), fontSize = 11.sp)
                         }
@@ -636,6 +648,16 @@ internal fun MainActivity.StreamStageScreen() {
             },
         )
     }
+}
+
+@Composable
+private fun MainActivity.HudTelemetryText() {
+    Text(
+        "${transportState.value} · ${fpsState.intValue} FPS · ${kbpsState.intValue} kbps · ${videoResState.value}",
+        color = Color(0xFF58A6FF),
+        fontSize = 12.sp,
+        fontWeight = FontWeight.SemiBold,
+    )
 }
 
 private fun hypotDist(dx: Float, dy: Float): Float = kotlin.math.sqrt(dx * dx + dy * dy)
