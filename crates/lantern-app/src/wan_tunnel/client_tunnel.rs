@@ -16,10 +16,11 @@ use super::{
     bind_and_verify_turn_relay, build_coord_ws_url, build_lp_packet, clamp_ctrl_json_bitrate,
     ct_eq_32, decrypt_ice_candidates, decrypt_udp_packet, derive_x25519_shared, derive_zk_material,
     encrypt_ice_candidates, encrypt_udp_packet, fetch_turn_credentials, gather_udp_candidates,
-    generate_x25519_ephemeral, is_local_coord, spawn_ws_reader_chan, RemoteWanSession, RemoteWsMsg,
-    UdpFrameReassembler, WanConnectResult, WanReadyMsg, ZkChallengeMsg, ZkHelloMsg, ZkIceOfferMsg,
-    ZkTurnOfferMsg, ZkVerifyIceMsg, DIR_CLIENT_TO_HOST, DIR_HOST_TO_CLIENT, LP_HEADER_LEN,
-    LP_MAGIC, PKT_CTRL, PKT_CTRL_ACK, PKT_FEC, PKT_KEEPALIVE, PKT_MEDIA,
+    generate_x25519_ephemeral, is_local_coord, spawn_ws_reader_chan, turn_allowed_for_coord,
+    RemoteWanSession, RemoteWsMsg, UdpFrameReassembler, WanConnectResult, WanReadyMsg,
+    ZkChallengeMsg, ZkHelloMsg, ZkIceOfferMsg, ZkTurnOfferMsg, ZkVerifyIceMsg,
+    DIR_CLIENT_TO_HOST, DIR_HOST_TO_CLIENT, LP_HEADER_LEN, LP_MAGIC, PKT_CTRL, PKT_CTRL_ACK,
+    PKT_FEC, PKT_KEEPALIVE, PKT_MEDIA,
 };
 use crate::ws_client::{connect_ws, WsMsg};
 use crate::AppState;
@@ -271,6 +272,7 @@ pub async fn connect_wan_hybrid(
     };
 
     let turn_cfg = state.turn_config.lock().unwrap().clone();
+    let turn_allowed = turn_allowed_for_coord(local_only, &turn_cfg);
     let cancel = Arc::new(AtomicBool::new(false));
     let mut active_transport = "p2p-udp".to_string();
     let mut active_turn_cancel: Option<Arc<AtomicBool>> = None;
@@ -279,10 +281,9 @@ pub async fn connect_wan_hybrid(
         let mut chosen_addr = punch.peer_addr;
         let mut chosen_rtt = punch.rtt_ms;
 
-        if turn_cfg.relay_enabled()
+        if turn_allowed
             && turn_cfg.smart_probe_enabled
             && punch.rtt_ms >= SMART_PROBE_RTT_THRESHOLD_MS
-            && !local_only
         {
             let _ = writer.send_text(r#"{"type":"zk_probe_start"}"#).await;
             let mut turn_opt: Option<(Arc<UdpSocket>, SocketAddr, Arc<AtomicBool>)> = None;
@@ -391,7 +392,7 @@ pub async fn connect_wan_hybrid(
         (chosen_sock, chosen_addr, chosen_rtt)
     } else {
         let mut turn_connected: Option<(Arc<UdpSocket>, SocketAddr, u32)> = None;
-        if !local_only && turn_cfg.relay_enabled() {
+        if turn_allowed {
             if let Some(creds) = fetch_turn_credentials(&turn_cfg).await {
                 if let Ok(alloc) = TurnAllocation::allocate(
                     &creds.udp_urls,
@@ -518,6 +519,10 @@ pub async fn connect_wan_hybrid(
         let mut abr = lantern_net::abr::AbrController::new(turn_bitrate_cap.unwrap_or(6_000));
         let mut ctrl_tx = lantern_net::ctrl_arq::CtrlArqSender::new();
         let mut ctrl_rx = lantern_net::ctrl_arq::CtrlArqReceiver::new();
+        if rtt_ms > 0 {
+            ctrl_tx.update_rtt(rtt_ms);
+            ctrl_rx.update_rtt(rtt_ms);
+        }
         let ping_base = Instant::now();
         let mut pending_ping: Option<(u64, Instant)> = None;
         let mut seq = 1u64;
@@ -603,6 +608,7 @@ pub async fn connect_wan_hybrid(
                                                                     let rtt_ms = sent_at.elapsed().as_millis() as u32;
                                                                     abr.on_rtt_sample(rtt_ms, now);
                                                                     ctrl_tx.update_rtt(rtt_ms);
+                                                                    ctrl_rx.update_rtt(rtt_ms);
                                                                     pending_ping = None;
                                                                 }
                                                             }
@@ -670,7 +676,7 @@ pub async fn connect_wan_hybrid(
                     }
                 }
                 _ = ping_tick.tick() => {
-                    if pending_ping.as_ref().map(|(_, t)| t.elapsed() >= Duration::from_millis(400)).unwrap_or(true) {
+                    if pending_ping.as_ref().map(|(_, t)| t.elapsed() >= Duration::from_millis(800)).unwrap_or(true) {
                         let now = Instant::now();
                         let ts = ping_base.elapsed().as_millis() as u64;
                         let ping_txt = format!(r#"{{"t":"ping","ts":{ts}}}"#);

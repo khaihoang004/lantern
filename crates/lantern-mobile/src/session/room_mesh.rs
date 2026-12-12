@@ -772,7 +772,8 @@ fn spawn_mobile_room_mesh_peer(
                         out_frame_ids[slot] = out_frame_ids[slot].wrapping_add(1).max(1);
                         let chunks: Vec<&[u8]> = frame.data.chunks(MAX_UDP_CHUNK_PAYLOAD).collect();
                         let total = chunks.len().max(1) as u16;
-                        let pace_burst = frame.kind == 1 && chunks.len() > 8;
+                        let timed_pace = frame.kind == 1 && (used_turn || chunks.len() > 16);
+                        let yield_pace = frame.kind == 1 && !timed_pace && chunks.len() > 8;
                         for (idx, chunk) in chunks.iter().enumerate() {
                             let lp = build_lp_packet(
                                 PKT_MEDIA,
@@ -789,8 +790,12 @@ fn spawn_mobile_room_mesh_peer(
                                 seq += 1;
                                 let _ = sock.send_to(&enc, peer_addr).await;
                             }
-                            if pace_burst && (idx & 7) == 7 && idx + 1 < chunks.len() {
-                                tokio::task::yield_now().await;
+                            if idx + 1 < chunks.len() {
+                                if timed_pace && (idx % 6) == 5 {
+                                    tokio::time::sleep(Duration::from_micros(450)).await;
+                                } else if yield_pace && (idx & 7) == 7 {
+                                    tokio::task::yield_now().await;
+                                }
                             }
                         }
                         if peer_fec_pct > 0 && frame.kind == 1 {
@@ -804,6 +809,7 @@ fn spawn_mobile_room_mesh_peer(
                                 let shard_len = chunks.iter().map(|c| c.len()).max().unwrap_or(0);
                                 let parities = lantern_net::fec::rs_encode_parity(&chunks, shard_len, m);
                                 let orig_len_le = (frame.data.len() as u32).to_le_bytes();
+                                let parity_len = parities.len();
                                 for (p_idx, parity) in parities.into_iter().enumerate() {
                                     let mut fec_pl = Vec::with_capacity(
                                         lantern_net::fec::FEC_SUBHDR_LEN + parity.len(),
@@ -826,6 +832,9 @@ fn spawn_mobile_room_mesh_peer(
                                     if let Some(enc) = cipher.encrypt(send_dir, seq, &lp) {
                                         seq += 1;
                                         let _ = sock.send_to(&enc, peer_addr).await;
+                                    }
+                                    if used_turn && parity_len > 4 && (p_idx & 3) == 3 && p_idx + 1 < parity_len {
+                                        tokio::time::sleep(Duration::from_micros(450)).await;
                                     }
                                 }
                             }

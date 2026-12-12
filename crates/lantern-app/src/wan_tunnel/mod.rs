@@ -148,6 +148,17 @@ pub(crate) async fn fetch_turn_credentials(cfg: &TurnConfig) -> Option<TurnCrede
     }
 }
 
+pub(crate) fn turn_allowed_for_coord(local_only: bool, cfg: &TurnConfig) -> bool {
+    if !cfg.relay_enabled() {
+        return false;
+    }
+    if !local_only {
+        return true;
+    }
+    let ep = cfg.endpoint.to_ascii_lowercase();
+    ep.contains("127.0.0.1") || ep.contains("localhost")
+}
+
 pub(crate) async fn gather_udp_candidates(
     sockets: &PunchSockets,
     local_only: bool,

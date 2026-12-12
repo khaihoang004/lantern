@@ -520,6 +520,10 @@ pub(super) async fn run_wan_1on1_client(
     let mut seq = 1u64;
     let mut ctrl_tx = lantern_net::ctrl_arq::CtrlArqSender::new();
     let mut ctrl_rx = lantern_net::ctrl_arq::CtrlArqReceiver::new();
+    if rtt_ms > 0 {
+        ctrl_tx.update_rtt(rtt_ms);
+        ctrl_rx.update_rtt(rtt_ms);
+    }
     let start_cmd = serde_json::json!({
         "t": "start",
         "w": params.req_width.clamp(320, 3840),
@@ -641,6 +645,7 @@ pub(super) async fn run_wan_1on1_client(
                                                                 let rtt_ms = sent_at.elapsed().as_millis() as u32;
                                                                 abr.on_rtt_sample(rtt_ms, now);
                                                                 ctrl_tx.update_rtt(rtt_ms);
+                                                                ctrl_rx.update_rtt(rtt_ms);
                                                                 pending_ping = None;
                                                             }
                                                         }
@@ -714,7 +719,7 @@ pub(super) async fn run_wan_1on1_client(
                 }
             }
             _ = ping_tick.tick() => {
-                if pending_ping.as_ref().map(|(_, t)| t.elapsed() >= Duration::from_millis(400)).unwrap_or(true) {
+                if pending_ping.as_ref().map(|(_, t)| t.elapsed() >= Duration::from_millis(800)).unwrap_or(true) {
                     let now = Instant::now();
                     let ts = ping_base.elapsed().as_millis() as u64;
                     let ping_txt = format!(r#"{{"t":"ping","ts":{ts}}}"#);
