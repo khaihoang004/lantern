@@ -72,17 +72,37 @@ pub async fn connect_wan_hybrid(
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, format!("ZK hello send failed: {e}")))?;
 
+    let local_only = is_local_coord(coord_url);
+    let consent = state.consent.lock().unwrap().clone();
+    // Bind UDP sockets and gather local/STUN candidates in parallel while waiting for Host zk_challenge.
+    // Client candidates are NEVER transmitted until Host proof verifies (preserving Zero-Knowledge privacy).
+    let pre_gather = tokio::spawn(async move {
+        let sockets = PunchSockets::bind(local_only)
+            .await
+            .map_err(|e| format!("UDP bind failed: {e}"))?;
+        let cands = if allow_udp_punch {
+            gather_udp_candidates(&sockets, local_only, &consent).await
+        } else {
+            Vec::new()
+        };
+        Ok::<(PunchSockets, Vec<SocketAddr>), String>((sockets, cands))
+    });
+
     let mut challenge_opt: Option<ZkChallengeMsg> = None;
     let deadline = Instant::now() + Duration::from_secs(8);
-    let retry_at = Instant::now() + Duration::from_millis(3500);
-    let mut resent_hello = false;
+    let retry_schedule = [
+        Instant::now() + Duration::from_millis(700),
+        Instant::now() + Duration::from_millis(1800),
+        Instant::now() + Duration::from_millis(3400),
+    ];
+    let mut retry_idx = 0usize;
     while Instant::now() < deadline {
-        if !resent_hello && Instant::now() >= retry_at {
-            resent_hello = true;
+        while retry_idx < retry_schedule.len() && Instant::now() >= retry_schedule[retry_idx] {
+            retry_idx += 1;
             let _ = writer.send_text(&hello_json).await;
         }
-        let next_tick = if !resent_hello && retry_at < deadline {
-            retry_at
+        let next_tick = if retry_idx < retry_schedule.len() && retry_schedule[retry_idx] < deadline {
+            retry_schedule[retry_idx]
         } else {
             deadline
         };
@@ -94,6 +114,7 @@ pub async fn connect_wan_hybrid(
             Ok(Some(WsMsg::Text(txt))) => {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
                     if val.get("type").and_then(|v| v.as_str()) == Some("zk_auth_failed") {
+                        pre_gather.abort();
                         return Err((
                             StatusCode::UNAUTHORIZED,
                             if auth_mode == "ticket" {
@@ -113,11 +134,12 @@ pub async fn connect_wan_hybrid(
             }
             Ok(Some(_)) => {}
             Ok(None) => {
+                pre_gather.abort();
                 return Err((StatusCode::BAD_GATEWAY, "Coordinator WS đóng kết nối trước zk_challenge".to_string()));
             }
             Err(_) => {
-                if !resent_hello && Instant::now() >= retry_at {
-                    resent_hello = true;
+                if retry_idx < retry_schedule.len() && Instant::now() >= retry_schedule[retry_idx] {
+                    retry_idx += 1;
                     let _ = writer.send_text(&hello_json).await;
                 } else {
                     break;
@@ -127,6 +149,7 @@ pub async fn connect_wan_hybrid(
     }
 
     let Some(ch) = challenge_opt else {
+        pre_gather.abort();
         return Err((
             StatusCode::GATEWAY_TIMEOUT,
             "Máy phát chưa bật sẵn sàng nhận kết nối từ xa (hết thời gian chờ zk_challenge).".to_string(),
@@ -150,8 +173,9 @@ pub async fn connect_wan_hybrid(
         .ok_or_else(|| (StatusCode::BAD_GATEWAY, "Trao đổi khóa X25519 thất bại".to_string()))?;
     let zk = derive_zk_material(&shared, code, pin, &c_nonce, &h_nonce);
 
-    // Step 3b: Verify Host key-confirmation BEFORE gathering or revealing any Client IP!
+    // Step 3b: Verify Host key-confirmation BEFORE revealing any Client IP!
     if !ct_eq_32(&zk.host_proof, &rx_host_proof) {
+        pre_gather.abort();
         let _ = writer.send_text(r#"{"type":"zk_auth_abort"}"#).await;
         let _ = writer.close().await;
         return Err((
@@ -164,16 +188,10 @@ pub async fn connect_wan_hybrid(
         ));
     }
 
-    let local_only = is_local_coord(coord_url);
-    let sockets = PunchSockets::bind(local_only)
+    let (sockets, udp_candidates) = pre_gather
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("UDP bind failed: {e}")))?;
-    let consent = state.consent.lock().unwrap().clone();
-    let udp_candidates = if allow_udp_punch {
-        gather_udp_candidates(&sockets, local_only, &consent).await
-    } else {
-        Vec::new()
-    };
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("UDP gather join failed: {e}")))?
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     let enc_ice_hex = encrypt_ice_candidates(&zk.session_key, DIR_CLIENT_TO_HOST, &udp_candidates)
         .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "Không mã hóa được ICE".to_string()))?;
@@ -505,7 +523,11 @@ pub async fn connect_wan_hybrid(
         let mut seq = 1u64;
         let mut buf = [0u8; 4096];
         let mut keepalive = tokio::time::interval(Duration::from_secs(2));
-        let mut arq_tick = tokio::time::interval(Duration::from_millis(25));
+        let mut arq_tick = tokio::time::interval(Duration::from_millis(20));
+        let mut ping_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_millis(200),
+            Duration::from_millis(200),
+        );
         let mut abr_tick = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_millis(500),
             Duration::from_millis(500),
@@ -614,10 +636,12 @@ pub async fn connect_wan_hybrid(
                         Some(cap) => clamp_ctrl_json_bitrate(&raw_txt, cap),
                         None => raw_txt,
                     };
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
-                        if v.get("t").and_then(|x| x.as_str()) == Some("start") {
-                            if let Some(br) = v.get("bitrate").and_then(|x| x.as_u64()) {
-                                abr.set_user_cap(br as u32);
+                    if txt.contains("\"start\"") {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                            if v.get("t").and_then(|x| x.as_str()) == Some("start") {
+                                if let Some(br) = v.get("bitrate").and_then(|x| x.as_u64()) {
+                                    abr.set_user_cap(br as u32);
+                                }
                             }
                         }
                     }
@@ -645,20 +669,26 @@ pub async fn connect_wan_hybrid(
                         let _ = from_tx.send(RemoteWsMsg::Text(item));
                     }
                 }
-                _ = abr_tick.tick() => {
-                    let now = Instant::now();
-                    let ts = ping_base.elapsed().as_millis() as u64;
-                    let ping_txt = format!(r#"{{"t":"ping","ts":{ts}}}"#);
-                    let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, ping_txt.as_bytes());
-                    if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
-                        seq += 1;
-                        if sock.send_to(&enc, peer_addr).await.is_ok() {
-                            pending_ping = Some((ts, now));
+                _ = ping_tick.tick() => {
+                    if pending_ping.as_ref().map(|(_, t)| t.elapsed() >= Duration::from_millis(400)).unwrap_or(true) {
+                        let now = Instant::now();
+                        let ts = ping_base.elapsed().as_millis() as u64;
+                        let ping_txt = format!(r#"{{"t":"ping","ts":{ts}}}"#);
+                        let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, ping_txt.as_bytes());
+                        if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
+                            seq += 1;
+                            if sock.send_to(&enc, peer_addr).await.is_ok() {
+                                pending_ping = Some((ts, now));
+                            }
                         }
                     }
+                }
+                _ = abr_tick.tick() => {
+                    let now = Instant::now();
                     let dec = abr.on_interval(reasm.take_loss_snapshot(), now);
                     if let Some(kbps) = dec.new_bitrate_kbps {
-                        let abr_txt = format!(r#"{{"t":"abr","kbps":{kbps}}}"#);
+                        let eff_kbps = lantern_net::abr::AbrController::video_kbps_for_fec(kbps, dec.fec_pct);
+                        let abr_txt = format!(r#"{{"t":"abr","kbps":{eff_kbps}}}"#);
                         let cseq = ctrl_tx.enqueue(abr_txt.clone(), now);
                         let lp = build_lp_packet(PKT_CTRL, 0, cseq, 0, 1, 0, 0, 0, abr_txt.as_bytes());
                         if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {

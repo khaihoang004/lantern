@@ -359,12 +359,22 @@ pub(crate) async fn auth_register(
             trimmed.chars().take(48).collect()
         }
     };
+    {
+        let guard = state.read().await;
+        if guard.accounts.contains_key(&username) {
+            return Err(json_err(StatusCode::CONFLICT, "Account already exists"));
+        }
+    }
+    let salt_hex = random_hex(16);
+    let pw_owned = req.password.clone();
+    let salt_owned = salt_hex.clone();
+    let pass_hash_hex = tokio::task::spawn_blocking(move || pbkdf2_sha256_hex(&pw_owned, &salt_owned))
+        .await
+        .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Auth hashing failed"))?;
     let mut guard = state.write().await;
     if guard.accounts.contains_key(&username) {
         return Err(json_err(StatusCode::CONFLICT, "Account already exists"));
     }
-    let salt_hex = random_hex(16);
-    let pass_hash_hex = pbkdf2_sha256_hex(&req.password, &salt_hex);
     let mut token_secret = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut token_secret);
     let acct = AccountRecord {
@@ -391,18 +401,26 @@ pub(crate) async fn auth_login(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let username = normalize_username(&req.username);
     let now = now_ms();
-    let mut guard = state.write().await;
-    if let Some(f) = guard.auth_failures.get(&username) {
-        if f.locked_until_ms > now {
-            return Err(json_err(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Too many failed login attempts; temporarily locked",
-            ));
+    let acct_opt = {
+        let guard = state.read().await;
+        if let Some(f) = guard.auth_failures.get(&username) {
+            if f.locked_until_ms > now {
+                return Err(json_err(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many failed login attempts; temporarily locked",
+                ));
+            }
         }
-    }
-    if let Some(acct) = guard.accounts.get(&username).cloned() {
-        let attempt = pbkdf2_sha256_hex(&req.password, &acct.salt_hex);
+        guard.accounts.get(&username).cloned()
+    };
+    if let Some(acct) = acct_opt {
+        let pw_owned = req.password.clone();
+        let salt_owned = acct.salt_hex.clone();
+        let attempt = tokio::task::spawn_blocking(move || pbkdf2_sha256_hex(&pw_owned, &salt_owned))
+            .await
+            .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "Auth hashing failed"))?;
         if ct_eq(&attempt, &acct.pass_hash_hex) {
+            let mut guard = state.write().await;
             guard.auth_failures.remove(&username);
             let (token, expires_at_ms) = issue_token(&acct);
             let mut out = public_account_json(&acct);
@@ -411,6 +429,7 @@ pub(crate) async fn auth_login(
             return Ok(Json(out));
         }
     }
+    let mut guard = state.write().await;
     let fail = guard.auth_failures.entry(username).or_default();
     fail.count += 1;
     if fail.count >= MAX_FAILS_PER_CODE {
@@ -747,8 +766,10 @@ pub(crate) async fn write_ws_frame<W: AsyncWrite + Unpin>(
         hdr[2..10].copy_from_slice(&(payload.len() as u64).to_be_bytes());
         10
     };
-    w.write_all(&hdr[..hdr_len]).await?;
-    w.write_all(payload).await?;
+    let mut frame = Vec::with_capacity(hdr_len + payload.len());
+    frame.extend_from_slice(&hdr[..hdr_len]);
+    frame.extend_from_slice(payload);
+    w.write_all(&frame).await?;
     Ok(())
 }
 

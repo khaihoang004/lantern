@@ -16,11 +16,11 @@ use super::{build_ws_base, emit_err, fetch_turn_credentials, map_ws_err, spawn_w
 use crate::net_io::{connect_ws, WsMsg};
 use crate::p2p_proto::{
     agree_x25519_ephemeral, bind_and_verify_turn_relay, build_lp_packet, clamp_ctrl_json_bitrate,
-    ct_eq_32, decrypt_ice_candidates, decrypt_udp_packet, derive_zk_material,
-    encrypt_ice_candidates, encrypt_udp_packet, gather_udp_candidates, generate_x25519_ephemeral,
-    is_local_coord, UdpFrameReassembler, WanReadyMsg, ZkChallengeMsg, ZkHelloMsg, ZkIceOfferMsg,
-    ZkTurnOfferMsg, ZkVerifyIceMsg, DIR_CLIENT_TO_HOST, DIR_HOST_TO_CLIENT, LP_HEADER_LEN,
-    LP_MAGIC, PKT_CTRL, PKT_CTRL_ACK, PKT_FEC, PKT_KEEPALIVE, PKT_MEDIA,
+    ct_eq_32, decrypt_ice_candidates, derive_zk_material, encrypt_ice_candidates,
+    gather_udp_candidates, generate_x25519_ephemeral, is_local_coord, UdpCipher,
+    UdpFrameReassembler, WanReadyMsg, ZkChallengeMsg, ZkHelloMsg, ZkIceOfferMsg, ZkTurnOfferMsg,
+    ZkVerifyIceMsg, DIR_CLIENT_TO_HOST, DIR_HOST_TO_CLIENT, LP_HEADER_LEN, LP_MAGIC, PKT_CTRL,
+    PKT_CTRL_ACK, PKT_FEC, PKT_KEEPALIVE, PKT_MEDIA,
 };
 
 pub(super) async fn run_wan_1on1_client(
@@ -65,17 +65,31 @@ pub(super) async fn run_wan_1on1_client(
         return;
     }
 
+    let local_only = is_local_coord(&params.coord_url);
+    let pub_stun = params.public_stun;
+    let pre_gather = tokio::spawn(async move {
+        let sockets = PunchSockets::bind(local_only)
+            .await
+            .map_err(|e| format!("Không mở được UDP socket: {e}"))?;
+        let cands = gather_udp_candidates(&sockets, local_only, pub_stun).await;
+        Ok::<(PunchSockets, Vec<SocketAddr>), String>((sockets, cands))
+    });
+
     let mut challenge_opt: Option<ZkChallengeMsg> = None;
     let deadline = Instant::now() + Duration::from_secs(8);
-    let retry_at = Instant::now() + Duration::from_millis(3500);
-    let mut resent_hello = false;
+    let retry_schedule = [
+        Instant::now() + Duration::from_millis(700),
+        Instant::now() + Duration::from_millis(1800),
+        Instant::now() + Duration::from_millis(3400),
+    ];
+    let mut retry_idx = 0usize;
     while Instant::now() < deadline && !cancel.load(Ordering::Acquire) {
-        if !resent_hello && Instant::now() >= retry_at {
-            resent_hello = true;
+        while retry_idx < retry_schedule.len() && Instant::now() >= retry_schedule[retry_idx] {
+            retry_idx += 1;
             let _ = writer.send_text(&hello_json).await;
         }
-        let next_tick = if !resent_hello && retry_at < deadline {
-            retry_at
+        let next_tick = if retry_idx < retry_schedule.len() && retry_schedule[retry_idx] < deadline {
+            retry_schedule[retry_idx]
         } else {
             deadline
         };
@@ -87,6 +101,7 @@ pub(super) async fn run_wan_1on1_client(
             Ok(Some(WsMsg::Text(txt))) => {
                 if let Ok(val) = serde_json::from_str::<Value>(&txt) {
                     if val.get("type").and_then(|v| v.as_str()) == Some("zk_auth_failed") {
+                        pre_gather.abort();
                         emit_err(
                             &*cb,
                             if auth_mode == "ticket" {
@@ -107,12 +122,13 @@ pub(super) async fn run_wan_1on1_client(
             }
             Ok(Some(_)) => {}
             Ok(None) => {
+                pre_gather.abort();
                 emit_err(&*cb, "Máy phát ngắt kết nối trước khi bắt tay.");
                 return;
             }
             Err(_) => {
-                if !resent_hello && Instant::now() >= retry_at {
-                    resent_hello = true;
+                if retry_idx < retry_schedule.len() && Instant::now() >= retry_schedule[retry_idx] {
+                    retry_idx += 1;
                     let _ = writer.send_text(&hello_json).await;
                 } else {
                     break;
@@ -122,6 +138,7 @@ pub(super) async fn run_wan_1on1_client(
     }
 
     let Some(ch) = challenge_opt else {
+        pre_gather.abort();
         emit_err(&*cb, "Máy phát chưa sẵn sàng hoặc hết thời gian chờ P2P.");
         return;
     };
@@ -131,6 +148,7 @@ pub(super) async fn run_wan_1on1_client(
         hex::decode(&ch.h_nonce),
         hex::decode(&ch.host_proof),
     ) else {
+        pre_gather.abort();
         emit_err(&*cb, "Phản hồi mật mã từ Host không hợp lệ.");
         return;
     };
@@ -139,18 +157,21 @@ pub(super) async fn run_wan_1on1_client(
         <[u8; 16]>::try_from(hn_vec),
         <[u8; 32]>::try_from(pr_vec),
     ) else {
+        pre_gather.abort();
         emit_err(&*cb, "Kích thước khóa Host X25519 không hợp lệ.");
         return;
     };
 
     let Some(shared) = agree_x25519_ephemeral(c_priv, &h_pub) else {
+        pre_gather.abort();
         emit_err(&*cb, "Trao đổi khóa X25519 thất bại.");
         return;
     };
     let zk = derive_zk_material(&shared, &params.code, &params.pin, &c_nonce, &h_nonce);
 
-    // Step 3b: Verify Host key-confirmation BEFORE gathering/sending any Client IP
+    // Step 3b: Verify Host key-confirmation BEFORE sending any Client IP
     if !ct_eq_32(&zk.host_proof, &rx_host_proof) {
+        pre_gather.abort();
         let _ = writer.send_text(r#"{"type":"zk_auth_abort"}"#).await;
         let _ = writer.close().await;
         emit_err(
@@ -164,15 +185,17 @@ pub(super) async fn run_wan_1on1_client(
         return;
     }
 
-    let local_only = is_local_coord(&params.coord_url);
-    let sockets = match PunchSockets::bind(local_only).await {
-        Ok(s) => s,
+    let (sockets, udp_candidates) = match pre_gather.await {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
+            emit_err(&*cb, &e);
+            return;
+        }
         Err(e) => {
-            emit_err(&*cb, &format!("Không mở được UDP socket: {e}"));
+            emit_err(&*cb, &format!("Lỗi thu thập ICE: {e}"));
             return;
         }
     };
-    let udp_candidates = gather_udp_candidates(&sockets, local_only, params.public_stun).await;
 
     let Some(enc_ice_hex) = encrypt_ice_candidates(&zk.session_key, DIR_CLIENT_TO_HOST, &udp_candidates) else {
         emit_err(&*cb, "Không mã hóa được danh sách ICE.");
@@ -507,19 +530,27 @@ pub(super) async fn run_wan_1on1_client(
     })
     .to_string();
     let start_cseq = ctrl_tx.enqueue(start_cmd.clone(), Instant::now());
+    let Some(cipher) = UdpCipher::new(&key) else {
+        emit_err(&*cb, "Không khởi tạo được bộ mã hóa phiên AES-GCM.");
+        return;
+    };
     let lp_start = build_lp_packet(PKT_CTRL, 0, start_cseq, 0, 1, 0, 0, 0, start_cmd.as_bytes());
-    if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp_start) {
+    if let Some(enc) = cipher.encrypt(DIR_CLIENT_TO_HOST, seq, &lp_start) {
         seq += 1;
         let _ = sock.send_to(&enc, peer_addr).await;
     }
 
     let mut reasm = UdpFrameReassembler::new();
-    let mut abr = lantern_net::abr::AbrController::new(eff_req_bitrate.clamp(500, 50_000));
+    let mut abr = lantern_net::abr::AbrController::new(eff_req_bitrate.clamp(400, 50_000));
     let ping_base = Instant::now();
     let mut pending_ping: Option<(u64, Instant)> = None;
     let mut buf = [0u8; 4096];
     let mut keepalive = tokio::time::interval(Duration::from_secs(2));
-    let mut arq_tick = tokio::time::interval(Duration::from_millis(25));
+    let mut arq_tick = tokio::time::interval(Duration::from_millis(20));
+    let mut ping_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(200),
+        Duration::from_millis(200),
+    );
     let mut abr_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_millis(500),
         Duration::from_millis(500),
@@ -539,7 +570,7 @@ pub(super) async fn run_wan_1on1_client(
                     }
                     continue;
                 }
-                if let Some(pt) = decrypt_udp_packet(&key, DIR_HOST_TO_CLIENT, pkt) {
+                if let Some(pt) = cipher.decrypt(DIR_HOST_TO_CLIENT, pkt) {
                     last_rx = Instant::now();
                     if peer_addr != from {
                         peer_addr = from;
@@ -587,7 +618,7 @@ pub(super) async fn run_wan_1on1_client(
                                             sack_mask,
                                             &[],
                                         );
-                                        if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp_ack) {
+                                        if let Some(enc) = cipher.encrypt(DIR_CLIENT_TO_HOST, seq, &lp_ack) {
                                             seq += 1;
                                             let _ = sock.send_to(&enc, peer_addr).await;
                                         }
@@ -644,15 +675,17 @@ pub(super) async fn run_wan_1on1_client(
                 } else {
                     raw_txt
                 };
-                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                    if v.get("t").and_then(|x| x.as_str()) == Some("start") {
-                        if let Some(br) = v.get("bitrate").and_then(|x| x.as_u64()) {
-                            let capped = if active_transport == "turn-relay" {
-                                (br as u32).min(turn_cap)
-                            } else {
-                                br as u32
-                            };
-                            abr.set_user_cap(capped);
+                if txt.contains("\"start\"") {
+                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                        if v.get("t").and_then(|x| x.as_str()) == Some("start") {
+                            if let Some(br) = v.get("bitrate").and_then(|x| x.as_u64()) {
+                                let capped = if active_transport == "turn-relay" {
+                                    (br as u32).min(turn_cap)
+                                } else {
+                                    br as u32
+                                };
+                                abr.set_user_cap(capped);
+                            }
                         }
                     }
                 }
@@ -662,7 +695,7 @@ pub(super) async fn run_wan_1on1_client(
                     0
                 };
                 let lp = build_lp_packet(PKT_CTRL, 0, cseq, 0, 1, 0, 0, 0, txt.as_bytes());
-                if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
+                if let Some(enc) = cipher.encrypt(DIR_CLIENT_TO_HOST, seq, &lp) {
                     seq += 1;
                     let _ = sock.send_to(&enc, peer_addr).await;
                 }
@@ -671,7 +704,7 @@ pub(super) async fn run_wan_1on1_client(
                 let now = Instant::now();
                 for (cseq, payload) in ctrl_tx.poll_retransmits(now) {
                     let lp = build_lp_packet(PKT_CTRL, 0, cseq, 0, 1, 0, 0, 0, payload.as_bytes());
-                    if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
+                    if let Some(enc) = cipher.encrypt(DIR_CLIENT_TO_HOST, seq, &lp) {
                         seq += 1;
                         let _ = sock.send_to(&enc, peer_addr).await;
                     }
@@ -680,23 +713,29 @@ pub(super) async fn run_wan_1on1_client(
                     cb.on_event_json(&item);
                 }
             }
-            _ = abr_tick.tick() => {
-                let now = Instant::now();
-                let ts = ping_base.elapsed().as_millis() as u64;
-                let ping_txt = format!(r#"{{"t":"ping","ts":{ts}}}"#);
-                let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, ping_txt.as_bytes());
-                if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
-                    seq += 1;
-                    if sock.send_to(&enc, peer_addr).await.is_ok() {
-                        pending_ping = Some((ts, now));
+            _ = ping_tick.tick() => {
+                if pending_ping.as_ref().map(|(_, t)| t.elapsed() >= Duration::from_millis(400)).unwrap_or(true) {
+                    let now = Instant::now();
+                    let ts = ping_base.elapsed().as_millis() as u64;
+                    let ping_txt = format!(r#"{{"t":"ping","ts":{ts}}}"#);
+                    let lp = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, ping_txt.as_bytes());
+                    if let Some(enc) = cipher.encrypt(DIR_CLIENT_TO_HOST, seq, &lp) {
+                        seq += 1;
+                        if sock.send_to(&enc, peer_addr).await.is_ok() {
+                            pending_ping = Some((ts, now));
+                        }
                     }
                 }
+            }
+            _ = abr_tick.tick() => {
+                let now = Instant::now();
                 let dec = abr.on_interval(reasm.take_loss_snapshot(), now);
                 if let Some(kbps) = dec.new_bitrate_kbps {
-                    let abr_txt = format!(r#"{{"t":"abr","kbps":{kbps}}}"#);
+                    let eff_kbps = lantern_net::abr::AbrController::video_kbps_for_fec(kbps, dec.fec_pct);
+                    let abr_txt = format!(r#"{{"t":"abr","kbps":{eff_kbps}}}"#);
                     let cseq = ctrl_tx.enqueue(abr_txt.clone(), now);
                     let lp = build_lp_packet(PKT_CTRL, 0, cseq, 0, 1, 0, 0, 0, abr_txt.as_bytes());
-                    if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
+                    if let Some(enc) = cipher.encrypt(DIR_CLIENT_TO_HOST, seq, &lp) {
                         seq += 1;
                         let _ = sock.send_to(&enc, peer_addr).await;
                     }
@@ -705,7 +744,7 @@ pub(super) async fn run_wan_1on1_client(
                     let idr_txt = r#"{"t":"idr"}"#;
                     let cseq = ctrl_tx.enqueue(idr_txt.to_string(), now);
                     let lp = build_lp_packet(PKT_CTRL, 0, cseq, 0, 1, 0, 0, 0, idr_txt.as_bytes());
-                    if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
+                    if let Some(enc) = cipher.encrypt(DIR_CLIENT_TO_HOST, seq, &lp) {
                         seq += 1;
                         let _ = sock.send_to(&enc, peer_addr).await;
                     }
@@ -714,7 +753,7 @@ pub(super) async fn run_wan_1on1_client(
                     let fec_txt = format!(r#"{{"t":"fec","pct":{fec_pct}}}"#);
                     let cseq = ctrl_tx.enqueue(fec_txt.clone(), now);
                     let lp = build_lp_packet(PKT_CTRL, 0, cseq, 0, 1, 0, 0, 0, fec_txt.as_bytes());
-                    if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
+                    if let Some(enc) = cipher.encrypt(DIR_CLIENT_TO_HOST, seq, &lp) {
                         seq += 1;
                         let _ = sock.send_to(&enc, peer_addr).await;
                     }
@@ -725,7 +764,7 @@ pub(super) async fn run_wan_1on1_client(
                     break;
                 }
                 let lp = build_lp_packet(PKT_KEEPALIVE, 0, 0, 0, 1, 0, 0, 0, &[]);
-                if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp) {
+                if let Some(enc) = cipher.encrypt(DIR_CLIENT_TO_HOST, seq, &lp) {
                     seq += 1;
                     let _ = sock.send_to(&enc, peer_addr).await;
                 }
@@ -734,7 +773,7 @@ pub(super) async fn run_wan_1on1_client(
     }
 
     let lp_bye = build_lp_packet(PKT_CTRL, 0, 0, 0, 1, 0, 0, 0, br#"{"t":"bye"}"#);
-    if let Some(enc) = encrypt_udp_packet(&key, DIR_CLIENT_TO_HOST, seq, &lp_bye) {
+    if let Some(enc) = cipher.encrypt(DIR_CLIENT_TO_HOST, seq, &lp_bye) {
         let _ = sock.send_to(&enc, peer_addr).await;
     }
     if let Some(tc) = active_turn_cancel {

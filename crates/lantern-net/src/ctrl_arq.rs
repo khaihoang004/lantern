@@ -103,7 +103,7 @@ impl CtrlArqSender {
     }
 
     pub fn update_rtt(&mut self, rtt_ms: u32) {
-        self.rto_ms = ((rtt_ms as u64 * 3) / 2 + 15).clamp(40, 180);
+        self.rto_ms = ((rtt_ms as u64 * 3) / 2 + 15).clamp(25, 600);
     }
 
     pub fn enqueue(&mut self, payload: String, now: Instant) -> u32 {
@@ -244,7 +244,7 @@ impl CtrlArqReceiver {
         let Some(since) = self.reorder_since else {
             return Vec::new();
         };
-        if now.duration_since(since) < Duration::from_millis(450) || self.reorder_buf.is_empty() {
+        if now.duration_since(since) < Duration::from_millis(280) || self.reorder_buf.is_empty() {
             return Vec::new();
         }
         let Some((&first_seq, _)) = self.reorder_buf.iter().next() else {

@@ -163,7 +163,21 @@ pub async fn race_tcp_endpoints(
     }
 
     let mut best: Option<RacedEndpoint> = None;
-    while let Some(res) = set.join_next().await {
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
+    loop {
+        let next = if let Some(dl) = grace_deadline {
+            let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match timeout(rem, set.join_next()).await {
+                Ok(item) => item,
+                Err(_) => break,
+            }
+        } else {
+            set.join_next().await
+        };
+        let Some(res) = next else { break };
         if let Ok(Some(ep)) = res {
             if ep.route == RouteKind::Lan {
                 set.abort_all();
@@ -171,6 +185,10 @@ pub async fn race_tcp_endpoints(
             }
             if best.as_ref().map_or(true, |b| ep.rtt_ms < b.rtt_ms) {
                 best = Some(ep);
+            }
+            if grace_deadline.is_none() {
+                // Don't block for 2-5s waiting on unreachable LAN IPs once a reachable route won.
+                grace_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(40));
             }
         }
     }

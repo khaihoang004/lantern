@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -129,6 +131,27 @@ fn parse_binding_response(pkt: &[u8], expected_tx_id: &[u8; 12]) -> Option<Socke
     xor_mapped.or(plain_mapped)
 }
 
+static STUN_DNS_CACHE: OnceLock<Mutex<HashMap<String, (SocketAddr, Instant)>>> = OnceLock::new();
+const STUN_DNS_TTL: Duration = Duration::from_secs(300);
+
+fn cached_stun_addr(server: &str) -> Option<SocketAddr> {
+    let cache = STUN_DNS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let guard = cache.lock().ok()?;
+    let (addr, ts) = guard.get(server)?;
+    if ts.elapsed() < STUN_DNS_TTL {
+        Some(*addr)
+    } else {
+        None
+    }
+}
+
+fn store_stun_addr(server: String, addr: SocketAddr) {
+    let cache = STUN_DNS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(server, (addr, Instant::now()));
+    }
+}
+
 /// Probe public NAT-mapped IPv4 addresses using an already bound UDP socket (so NAT bindings match media/punch ports).
 pub async fn probe_stun_on_socket(
     sock: &UdpSocket,
@@ -139,67 +162,109 @@ pub async fn probe_stun_on_socket(
     let mut mapped_addrs = Vec::new();
     let mut distinct_servers_ok = 0usize;
 
-    let dns_timeout = per_server_timeout.min(Duration::from_millis(750));
+    let dns_timeout = per_server_timeout.min(Duration::from_millis(600));
     let mut resolve_set = tokio::task::JoinSet::new();
+    let mut targets: Vec<SocketAddr> = Vec::with_capacity(servers.len());
     for &server in servers {
+        if let Some(addr) = cached_stun_addr(server) {
+            if !targets.contains(&addr) {
+                targets.push(addr);
+            }
+            continue;
+        }
         let srv = server.to_string();
         resolve_set.spawn(async move {
             let Ok(Ok(addrs)) = timeout(dns_timeout, lookup_host(srv.as_str())).await else {
                 return None;
             };
-            addrs.into_iter().find(|a| matches!(a.ip(), IpAddr::V4(_)))
+            let found = addrs.into_iter().find(|a| matches!(a.ip(), IpAddr::V4(_)))?;
+            store_stun_addr(srv, found);
+            Some(found)
         });
     }
 
-    let mut targets: Vec<SocketAddr> = Vec::with_capacity(servers.len());
-    while let Some(res) = resolve_set.join_next().await {
-        if let Ok(Some(addr)) = res {
-            if !targets.contains(&addr) {
-                targets.push(addr);
-            }
-        }
-    }
-
-    let mut pending: Vec<([u8; 12], bool)> = Vec::with_capacity(targets.len());
+    let mut pending: Vec<(SocketAddr, [u8; 12], [u8; 20], bool, bool)> =
+        Vec::with_capacity(servers.len());
     for target in targets {
         let mut tx_id = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut tx_id);
         let req = build_binding_request(&tx_id);
         if sock.send_to(&req, target).await.is_ok() {
-            pending.push((tx_id, false));
+            pending.push((target, tx_id, req, false, false));
         }
     }
 
-    let recv_deadline = tokio::time::Instant::now() + per_server_timeout;
+    let start = tokio::time::Instant::now();
+    let mut recv_deadline = start + per_server_timeout;
+    let retransmit_at = start + Duration::from_millis(150);
     let mut buf = [0u8; 512];
-    while !pending.is_empty() {
+    loop {
         let now = tokio::time::Instant::now();
         if now >= recv_deadline {
             break;
         }
-        let rem = recv_deadline.saturating_duration_since(now);
-        match timeout(rem, sock.recv_from(&mut buf)).await {
-            Ok(Ok((n, _from))) => {
-                for (tx_id, answered) in pending.iter_mut() {
-                    if *answered {
-                        continue;
-                    }
-                    if let Some(mapped) = parse_binding_response(&buf[..n], tx_id) {
-                        *answered = true;
-                        distinct_servers_ok += 1;
-                        if !mapped_addrs.contains(&mapped) {
-                            mapped_addrs.push(mapped);
-                        }
-                        break;
-                    }
-                }
-                if distinct_servers_ok >= 2 || distinct_servers_ok >= pending.len() {
-                    break;
+        if now >= retransmit_at {
+            for (target, _tx_id, req, answered, retried) in pending.iter_mut() {
+                if !*answered && !*retried {
+                    *retried = true;
+                    let _ = sock.send_to(req, *target).await;
                 }
             }
-            _ => break,
+        }
+        if distinct_servers_ok >= 2
+            || (resolve_set.is_empty() && (pending.is_empty() || distinct_servers_ok >= pending.len()))
+        {
+            break;
+        }
+        let next_wake = if now < retransmit_at && !pending.is_empty() {
+            retransmit_at.min(recv_deadline)
+        } else {
+            recv_deadline
+        };
+        let rem = next_wake.saturating_duration_since(now);
+        tokio::select! {
+            res = resolve_set.join_next(), if !resolve_set.is_empty() => {
+                if let Some(Ok(Some(addr))) = res {
+                    if !pending.iter().any(|(t, ..)| *t == addr) {
+                        let mut tx_id = [0u8; 12];
+                        rand::thread_rng().fill_bytes(&mut tx_id);
+                        let req = build_binding_request(&tx_id);
+                        if sock.send_to(&req, addr).await.is_ok() {
+                            pending.push((addr, tx_id, req, false, false));
+                        }
+                    }
+                }
+            }
+            recv = timeout(rem, sock.recv_from(&mut buf)), if !pending.is_empty() => {
+                if let Ok(Ok((n, _from))) = recv {
+                    for (_target, tx_id, _req, answered, _retried) in pending.iter_mut() {
+                        if *answered {
+                            continue;
+                        }
+                        if let Some(mapped) = parse_binding_response(&buf[..n], tx_id) {
+                            *answered = true;
+                            distinct_servers_ok += 1;
+                            if !mapped_addrs.contains(&mapped) {
+                                mapped_addrs.push(mapped);
+                            }
+                            if distinct_servers_ok == 1 {
+                                // Cap extra wait after first STUN reply to 180ms so one dead server cannot stall setup.
+                                let cap = tokio::time::Instant::now() + Duration::from_millis(180);
+                                if cap < recv_deadline {
+                                    recv_deadline = cap;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep(rem), if pending.is_empty() => {
+                break;
+            }
         }
     }
+    resolve_set.abort_all();
 
     let distinct_ports: std::collections::HashSet<u16> =
         mapped_addrs.iter().map(|a| a.port()).collect();

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -243,12 +243,18 @@ struct PartialFrame {
     orig_len: Option<u32>,
     parity_received: u16,
     parity_chunks: Vec<Option<Vec<u8>>>,
+    created_at: Instant,
 }
 
-pub struct UdpFrameReassembler {
+#[derive(Default)]
+struct KindReassembler {
     frames: BTreeMap<u32, PartialFrame>,
     completed_frames: BTreeSet<u32>,
     newest_id: u32,
+}
+
+pub struct UdpFrameReassembler {
+    by_kind: BTreeMap<u8, KindReassembler>,
     chunks_received: u32,
     chunks_lost: u32,
     video_frames_completed: u32,
@@ -264,9 +270,7 @@ impl Default for UdpFrameReassembler {
 impl UdpFrameReassembler {
     pub fn new() -> Self {
         Self {
-            frames: BTreeMap::new(),
-            completed_frames: BTreeSet::new(),
-            newest_id: 0,
+            by_kind: BTreeMap::new(),
             chunks_received: 0,
             chunks_lost: 0,
             video_frames_completed: 0,
@@ -289,24 +293,36 @@ impl UdpFrameReassembler {
     }
 
     fn accept_frame_id(&mut self, frame_id: u32, kind: u8) -> bool {
-        if frame_id > self.newest_id {
-            if self.newest_id > 0 && frame_id > self.newest_id + 1 {
-                let skipped = (frame_id - self.newest_id - 1).min(32);
+        let window: u32 = if kind == 1 || kind == 3 { 8 } else { 12 };
+        let hard_window: u32 = window.saturating_mul(2);
+        let now = Instant::now();
+        let kr = self.by_kind.entry(kind).or_default();
+
+        if frame_id > kr.newest_id {
+            // Only count large unrecoverable jumps (beyond reorder window) immediately;
+            // smaller out-of-order jumps are resolved accurately when frames complete or evict.
+            if kr.newest_id > 0 && frame_id > kr.newest_id.saturating_add(window) {
+                let skipped = (frame_id - kr.newest_id - window).min(32);
                 self.chunks_lost = self.chunks_lost.saturating_add(skipped);
                 if kind == 1 {
                     self.video_frames_dropped = self.video_frames_dropped.saturating_add(skipped);
                 }
             }
-            self.newest_id = frame_id;
+            kr.newest_id = frame_id;
         }
-        if self.completed_frames.contains(&frame_id) || frame_id.saturating_add(4) < self.newest_id {
+        if kr.completed_frames.contains(&frame_id)
+            || frame_id.saturating_add(hard_window) < kr.newest_id
+        {
             return false;
         }
-        let newest = self.newest_id;
+        let newest = kr.newest_id;
         let mut evicted_lost = 0u32;
         let mut evicted_vdrop = 0u32;
-        self.frames.retain(|&fid, pf| {
-            if fid.saturating_add(4) >= newest {
+        kr.frames.retain(|&fid, pf| {
+            let within_window = fid.saturating_add(window) >= newest;
+            let within_grace = fid.saturating_add(hard_window) >= newest
+                && now.duration_since(pf.created_at) < Duration::from_millis(80);
+            if within_window || within_grace {
                 true
             } else {
                 let missing = pf.total_chunks.saturating_sub(pf.received) as u32;
@@ -319,13 +335,14 @@ impl UdpFrameReassembler {
         });
         self.chunks_lost = self.chunks_lost.saturating_add(evicted_lost);
         self.video_frames_dropped = self.video_frames_dropped.saturating_add(evicted_vdrop);
-        self.completed_frames
-            .retain(|&fid| fid.saturating_add(16) >= newest);
+        kr.completed_frames
+            .retain(|&fid| fid.saturating_add(32) >= newest);
         true
     }
 
-    fn try_finish_partial(&mut self, frame_id: u32) -> Option<DecodedMediaFrame> {
-        let can_complete = self
+    fn try_finish_partial(&mut self, kind: u8, frame_id: u32) -> Option<DecodedMediaFrame> {
+        let kr = self.by_kind.get_mut(&kind)?;
+        let can_complete = kr
             .frames
             .get(&frame_id)
             .map(|e| {
@@ -337,7 +354,8 @@ impl UdpFrameReassembler {
         if !can_complete {
             return None;
         }
-        let done = self.frames.remove(&frame_id)?;
+        let done = kr.frames.remove(&frame_id)?;
+        let mut lost_data = 0u32;
         let merged = if done.received == done.total_chunks {
             let total_len: usize = done.chunks.iter().flatten().map(|c| c.len()).sum();
             let mut m = Vec::with_capacity(total_len);
@@ -351,12 +369,14 @@ impl UdpFrameReassembler {
             let m = done.fec_m as usize;
             let recovered =
                 rs_recover_frame(&done.chunks, &done.parity_chunks, k, m, orig_len)?;
-            let lost_data = done.total_chunks.saturating_sub(done.received) as u32;
-            self.chunks_lost = self.chunks_lost.saturating_add(lost_data);
+            lost_data = done.total_chunks.saturating_sub(done.received) as u32;
             recovered
         };
 
-        self.completed_frames.insert(frame_id);
+        kr.completed_frames.insert(frame_id);
+        if lost_data > 0 {
+            self.chunks_lost = self.chunks_lost.saturating_add(lost_data);
+        }
         if done.kind == 1 {
             self.video_frames_completed = self.video_frames_completed.saturating_add(1);
         }
@@ -392,9 +412,10 @@ impl UdpFrameReassembler {
         }
         self.chunks_received = self.chunks_received.saturating_add(1);
 
+        let kr = self.by_kind.entry(kind).or_default();
         if total_chunks == 1 {
-            self.frames.remove(&frame_id);
-            self.completed_frames.insert(frame_id);
+            kr.frames.remove(&frame_id);
+            kr.completed_frames.insert(frame_id);
             if kind == 1 {
                 self.video_frames_completed = self.video_frames_completed.saturating_add(1);
             }
@@ -407,7 +428,7 @@ impl UdpFrameReassembler {
             });
         }
 
-        let entry = self.frames.entry(frame_id).or_insert_with(|| PartialFrame {
+        let entry = kr.frames.entry(frame_id).or_insert_with(|| PartialFrame {
             flags,
             kind,
             codec,
@@ -419,6 +440,7 @@ impl UdpFrameReassembler {
             orig_len: None,
             parity_received: 0,
             parity_chunks: Vec::new(),
+            created_at: Instant::now(),
         });
         if entry.total_chunks != total_chunks {
             return None;
@@ -428,7 +450,7 @@ impl UdpFrameReassembler {
             entry.chunks[idx] = Some(payload.to_vec());
             entry.received += 1;
         }
-        self.try_finish_partial(frame_id)
+        self.try_finish_partial(kind, frame_id)
     }
 
     pub fn push_fec_chunk(&mut self, pt: &[u8]) -> Option<DecodedMediaFrame> {
@@ -464,7 +486,8 @@ impl UdpFrameReassembler {
         }
         self.chunks_received = self.chunks_received.saturating_add(1);
 
-        let entry = self.frames.entry(frame_id).or_insert_with(|| PartialFrame {
+        let kr = self.by_kind.entry(kind).or_default();
+        let entry = kr.frames.entry(frame_id).or_insert_with(|| PartialFrame {
             flags,
             kind,
             codec,
@@ -476,6 +499,7 @@ impl UdpFrameReassembler {
             orig_len: Some(orig_len),
             parity_received: 0,
             parity_chunks: vec![None; m as usize],
+            created_at: Instant::now(),
         });
         if entry.total_chunks != k {
             return None;
@@ -492,7 +516,7 @@ impl UdpFrameReassembler {
             entry.parity_chunks[pidx] = Some(parity_payload.to_vec());
             entry.parity_received += 1;
         }
-        self.try_finish_partial(frame_id)
+        self.try_finish_partial(kind, frame_id)
     }
 
     pub fn push_media_chunk_wire(&mut self, pt: &[u8]) -> Option<Vec<u8>> {
@@ -505,6 +529,9 @@ impl UdpFrameReassembler {
 }
 
 pub fn clamp_ctrl_json_bitrate(txt: &str, cap_kbps: u32) -> String {
+    if !txt.contains("\"start\"") && !txt.contains("\"abr\"") {
+        return txt.to_string();
+    }
     let Ok(mut v) = serde_json::from_str::<serde_json::Value>(txt) else {
         return txt.to_string();
     };
@@ -610,25 +637,39 @@ where
             }
         }
     }
-    if opts.public_stun {
-        let stun = probe_stun_on_socket(
-            &sockets.v4,
-            DEFAULT_STUN_SERVERS,
-            Duration::from_millis(opts.stun_timeout_ms),
-        )
-        .await;
+    let stun_fut = async {
+        if opts.public_stun {
+            Some(
+                probe_stun_on_socket(
+                    &sockets.v4,
+                    DEFAULT_STUN_SERVERS,
+                    Duration::from_millis(opts.stun_timeout_ms),
+                )
+                .await,
+            )
+        } else {
+            None
+        }
+    };
+    let portmap_fut = async {
+        if opts.router_portmap {
+            try_map_udp_port(port_v4, 300, Duration::from_millis(250)).await
+        } else {
+            None
+        }
+    };
+    let (stun_opt, pm_opt) = tokio::join!(stun_fut, portmap_fut);
+    if let Some(stun) = stun_opt {
         for sa in stun.predicted_candidates() {
             if !cands.contains(&sa) {
                 cands.push(sa);
             }
         }
     }
-    if opts.router_portmap {
-        if let Some(pm) = try_map_udp_port(port_v4, 300, Duration::from_millis(250)).await {
-            let sa = SocketAddr::new(pm.external_ip, pm.external_port);
-            if !cands.contains(&sa) {
-                cands.push(sa);
-            }
+    if let Some(pm) = pm_opt {
+        let sa = SocketAddr::new(pm.external_ip, pm.external_port);
+        if !cands.contains(&sa) {
+            cands.push(sa);
         }
     }
     cands
