@@ -10,9 +10,12 @@ import android.hardware.camera2.CaptureRequest
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
+import android.util.Range
 import android.view.Surface
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -43,6 +46,29 @@ class AndroidCameraCapturer {
     fun isRunning(): Boolean = running.get()
     fun isFront(): Boolean = useFront
 
+    fun setBitrate(kbps: Int) {
+        val mc = encoder ?: return
+        val clamped = kbps.coerceIn(200, 4_000)
+        try {
+            val b = Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, clamped * 1_000)
+            }
+            mc.setParameters(b)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun requestIdr() {
+        val mc = encoder ?: return
+        try {
+            val b = Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+            }
+            mc.setParameters(b)
+        } catch (_: Throwable) {
+        }
+    }
+
     @SuppressLint("MissingPermission")
     fun start(context: Context, front: Boolean = useFront): Boolean {
         stop()
@@ -53,16 +79,37 @@ class AndroidCameraCapturer {
         return try {
             val w = 640
             val h = 480
-            val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+            fun createCoreFormat() = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, 900_000)
+                setInteger(MediaFormat.KEY_BIT_RATE, 550_000)
                 setInteger(MediaFormat.KEY_FRAME_RATE, 24)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             }
+            val fmt = createCoreFormat().apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    setInteger(MediaFormat.KEY_PRIORITY, 0)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    setInteger(MediaFormat.KEY_LATENCY, 0)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+            }
             val mc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            mc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            try {
+                mc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (_: Throwable) {
+                mc.reset()
+                mc.configure(createCoreFormat(), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
             val surf = mc.createInputSurface()
             mc.start()
+
+            val targetFpsRange = chooseTargetFpsRange(mgr, camId)
 
             val ht = HandlerThread("LanternCam2").apply { start() }
             val handler = Handler(ht.looper)
@@ -93,6 +140,7 @@ class AndroidCameraCapturer {
                             val reqBuilder = cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                                 addTarget(surf)
                                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, targetFpsRange)
                             }
                             @Suppress("DEPRECATION")
                             cam.createCaptureSession(
@@ -143,6 +191,20 @@ class AndroidCameraCapturer {
 
     fun switchCamera(context: Context): Boolean {
         return start(context, !useFront)
+    }
+
+    private fun chooseTargetFpsRange(mgr: CameraManager, camId: String): Range<Int> {
+        val desired = Range(15, 24)
+        val ranges = mgr.getCameraCharacteristics(camId)
+            .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?: return desired
+        ranges.firstOrNull { it.lower == 15 && it.upper == 24 }?.let { return it }
+        ranges.firstOrNull { it.lower == 24 && it.upper == 24 }?.let { return it }
+        ranges.filter { it.lower <= 24 && it.upper == 24 }
+            .maxByOrNull { it.lower }?.let { return it }
+        ranges.filter { it.upper <= 30 }
+            .minByOrNull { kotlin.math.abs(it.upper - 24) }?.let { return it }
+        return desired
     }
 
     private fun chooseCameraId(mgr: CameraManager, preferFront: Boolean): String? {

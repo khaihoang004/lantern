@@ -25,7 +25,7 @@ class VoiceMixerPlayer {
         private const val CHANNELS = 1
         private const val MIX_FRAME_SAMPLES = 960 // 20 ms @ 48 kHz
         private const val RING_CAP_SAMPLES = 9600 // 200 ms
-        private const val MAX_BACKLOG_SAMPLES = 3840 // 80 ms latency cap
+        private const val MAX_BACKLOG_SAMPLES = 1920 // 40 ms latency cap
         private const val MAX_PEERS = 16
         private const val IDLE_EVICT_MS = 15_000L
         private const val SOFT_CLIP_KNEE = 28_000
@@ -159,7 +159,7 @@ class VoiceMixerPlayer {
                             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                             .build(),
                     )
-                    .setBufferSizeInBytes(minBuf * 2)
+                    .setBufferSizeInBytes(minBuf)
                     .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                     .build()
                 at.play()
@@ -219,7 +219,7 @@ class VoiceMixerPlayer {
 
             if (!peers.values.any { it.buffered >= MIX_FRAME_SAMPLES }) {
                 try {
-                    Thread.sleep(10)
+                    Thread.sleep(4)
                 } catch (_: InterruptedException) {
                     break
                 }

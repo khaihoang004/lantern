@@ -608,10 +608,26 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        if (v.optString("t") == "clip") {
-            val txt = v.optString("text")
-            if (txt.isNotEmpty()) {
-                copyText(txt, "Đã nhận Clipboard từ PC")
+        when (v.optString("t")) {
+            "clip" -> {
+                val txt = v.optString("text")
+                if (txt.isNotEmpty()) {
+                    copyText(txt, "Đã nhận Clipboard từ PC")
+                }
+            }
+            "abr" -> {
+                val kbps = v.optInt("kbps", 0)
+                if (kbps > 0) {
+                    if (screenCapturer.isRunning()) {
+                        screenCapturer.setBitrate(kbps)
+                    } else if (cameraCapturer.isRunning()) {
+                        cameraCapturer.setBitrate(kbps)
+                    }
+                }
+            }
+            "idr" -> {
+                if (screenCapturer.isRunning()) screenCapturer.requestIdr()
+                if (cameraCapturer.isRunning()) cameraCapturer.requestIdr()
             }
         }
     }
