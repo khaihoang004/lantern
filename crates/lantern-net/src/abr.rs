@@ -129,21 +129,25 @@ impl AbrController {
             (Some(ewma), Some(min_rtt)) => (ewma - min_rtt as f32).max(0.0),
             _ => 0.0,
         };
+        let min_rtt_f = self.min_rtt_ms.unwrap_or(0) as f32;
+        let rtt_congestion_thresh = (min_rtt_f * 0.35).max(45.0);
+        let rtt_drop_thresh = (min_rtt_f * 0.20).max(25.0);
+        let rtt_recover_thresh = (min_rtt_f * 0.18).max(20.0);
 
         if loss_pct >= 8.0 || snap.video_frames_dropped >= 3 {
             self.current_kbps = (self.current_kbps.saturating_mul(65) / 100).max(self.min_kbps);
             self.clean_ticks = 0;
             self.state = AbrState::Congested;
         } else if loss_pct >= 3.0
-            || rtt_delta >= 45.0
-            || (snap.video_frames_dropped >= 1 && rtt_delta >= 25.0)
+            || rtt_delta >= rtt_congestion_thresh
+            || (snap.video_frames_dropped >= 1 && rtt_delta >= rtt_drop_thresh)
         {
             self.current_kbps = (self.current_kbps.saturating_mul(78) / 100).max(self.min_kbps);
             self.clean_ticks = 0;
             self.state = AbrState::Congested;
         } else if loss_pct < 1.0
             && snap.video_frames_dropped == 0
-            && rtt_delta < 20.0
+            && rtt_delta < rtt_recover_thresh
             && snap.chunks_received > 0
         {
             self.clean_ticks = self.clean_ticks.saturating_add(1);
@@ -381,5 +385,34 @@ mod tests {
             }
         }
         assert!(off_tick.is_some());
+    }
+
+    #[test]
+    fn abr_tolerates_normal_jitter_on_high_rtt_intercontinental_link() {
+        let mut abr = AbrController::new(2_500);
+        let t0 = Instant::now();
+        abr.on_rtt_sample(200, t0);
+
+        let clean = FrameLossSnapshot {
+            chunks_received: 90,
+            chunks_lost: 0,
+            video_frames_completed: 25,
+            video_frames_dropped: 0,
+        };
+        // Intercontinental jitter between 200ms and 248ms with 0% loss must NOT falsely cut bitrate.
+        for i in 1..=6u64 {
+            abr.on_rtt_sample(200 + ((i % 2) * 48) as u32, t0 + Duration::from_millis(i * 150));
+        }
+        let d_normal = abr.on_interval(clean, t0 + Duration::from_millis(1000));
+        assert_eq!(d_normal.state, AbrState::Normal);
+        assert_eq!(d_normal.new_bitrate_kbps, None);
+
+        // Sustained +95ms bloat (295ms) exceeds 0.35 * 200 = 70ms -> triggers Congested cut.
+        for i in 1..=8u64 {
+            abr.on_rtt_sample(295, t0 + Duration::from_millis(1000 + i * 50));
+        }
+        let d_bloat = abr.on_interval(clean, t0 + Duration::from_millis(1500));
+        assert_eq!(d_bloat.state, AbrState::Congested);
+        assert_eq!(d_bloat.new_bitrate_kbps, Some(1_950));
     }
 }
