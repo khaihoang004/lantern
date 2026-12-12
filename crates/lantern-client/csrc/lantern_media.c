@@ -1882,6 +1882,25 @@ int lantern_client_run(const LanternStreamParams* params) {
         SDL_Event ev;
         bool have_ev = g_state.render_thread_started ? (SDL_WaitEventTimeout(&ev, 8) != 0) : (SDL_PollEvent(&ev) != 0);
         if (have_ev) {
+            bool pending_rel = false;
+            Sint32 rel_dx = 0, rel_dy = 0;
+            bool pending_abs = false;
+            Sint32 abs_x = 0, abs_y = 0;
+#define FLUSH_COALESCED_MOUSE() \
+            do { \
+                if (pending_rel && (rel_dx != 0 || rel_dy != 0)) { \
+                    if (rel_dx < -32767) rel_dx = -32767; else if (rel_dx > 32767) rel_dx = 32767; \
+                    if (rel_dy < -32767) rel_dy = -32767; else if (rel_dy > 32767) rel_dy = 32767; \
+                    LiSendMouseMoveEvent((short)rel_dx, (short)rel_dy); \
+                } \
+                pending_rel = false; rel_dx = 0; rel_dy = 0; \
+                if (pending_abs) { \
+                    int ww = 1, wh = 1; \
+                    SDL_GetWindowSize(g_state.window, &ww, &wh); \
+                    LiSendMousePositionEvent((short)abs_x, (short)abs_y, (short)ww, (short)wh); \
+                    pending_abs = false; \
+                } \
+            } while (0)
             do {
                 switch (ev.type) {
                     case SDL_QUIT:
@@ -1908,6 +1927,7 @@ int lantern_client_run(const LanternStreamParams* params) {
                         break;
                     case SDL_KEYDOWN:
                     case SDL_KEYUP: {
+                        FLUSH_COALESCED_MOUSE();
                         bool is_down = (ev.type == SDL_KEYDOWN);
                         Uint16 mod = ev.key.keysym.mod;
                         if (is_down && ev.key.keysym.scancode == SDL_SCANCODE_F3) {
@@ -1937,20 +1957,19 @@ int lantern_client_run(const LanternStreamParams* params) {
                     }
                     case SDL_MOUSEMOTION: {
                         if (g_state.relative_mouse) {
-                            Sint32 rx = ev.motion.xrel;
-                            Sint32 ry = ev.motion.yrel;
-                            if (rx < -32767) rx = -32767; else if (rx > 32767) rx = 32767;
-                            if (ry < -32767) ry = -32767; else if (ry > 32767) ry = 32767;
-                            LiSendMouseMoveEvent((short)rx, (short)ry);
+                            rel_dx += ev.motion.xrel;
+                            rel_dy += ev.motion.yrel;
+                            pending_rel = true;
                         } else {
-                            int ww = 1, wh = 1;
-                            SDL_GetWindowSize(g_state.window, &ww, &wh);
-                            LiSendMousePositionEvent((short)ev.motion.x, (short)ev.motion.y, (short)ww, (short)wh);
+                            abs_x = ev.motion.x;
+                            abs_y = ev.motion.y;
+                            pending_abs = true;
                         }
                         break;
                     }
                     case SDL_MOUSEBUTTONDOWN:
                     case SDL_MOUSEBUTTONUP: {
+                        FLUSH_COALESCED_MOUSE();
                         int btn = sdl_button_to_ml(ev.button.button);
                         if (btn != 0) {
                             LiSendMouseButtonEvent(
@@ -1961,6 +1980,7 @@ int lantern_client_run(const LanternStreamParams* params) {
                         break;
                     }
                     case SDL_MOUSEWHEEL: {
+                        FLUSH_COALESCED_MOUSE();
                         Sint32 wv = ev.wheel.y * 120;
                         if (wv < -32767) wv = -32767; else if (wv > 32767) wv = 32767;
                         short amount = (short)wv;
@@ -2018,6 +2038,8 @@ int lantern_client_run(const LanternStreamParams* params) {
                         break;
                 }
             } while (atomic_load(&g_state.running) && SDL_PollEvent(&ev));
+            FLUSH_COALESCED_MOUSE();
+#undef FLUSH_COALESCED_MOUSE
         }
 
         if (!g_state.render_thread_started) {
@@ -2141,26 +2163,32 @@ struct LanternMemDecoder {
     AVCodecContext* ctx;
     AVPacket* pkt;
     AVFrame* frame;
+    AVFrame* latest;
     struct SwsContext* sws;
     uint8_t* rgba_buf;
     int rgba_cap;
 };
 
 LanternMemDecoder* lantern_mem_decoder_create(int codec_id) {
-    enum AVCodecID cid = (codec_id == 1) ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264;
+    enum AVCodecID cid = (codec_id == 2) ? AV_CODEC_ID_AV1 : ((codec_id == 1) ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264);
     const AVCodec* codec = avcodec_find_decoder(cid);
+    if (!codec && cid == AV_CODEC_ID_AV1) {
+        codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+    }
     if (!codec) return NULL;
     LanternMemDecoder* dec = (LanternMemDecoder*)calloc(1, sizeof(LanternMemDecoder));
     if (!dec) return NULL;
     dec->ctx = avcodec_alloc_context3(codec);
     dec->pkt = av_packet_alloc();
     dec->frame = av_frame_alloc();
-    if (!dec->ctx || !dec->pkt || !dec->frame) {
+    dec->latest = av_frame_alloc();
+    if (!dec->ctx || !dec->pkt || !dec->frame || !dec->latest) {
         lantern_mem_decoder_destroy(dec);
         return NULL;
     }
     dec->ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
     dec->ctx->flags2 |= AV_CODEC_FLAG2_FAST;
+    dec->ctx->thread_type = FF_THREAD_SLICE;
     dec->ctx->thread_count = 2;
     if (avcodec_open2(dec->ctx, codec, NULL) < 0) {
         lantern_mem_decoder_destroy(dec);
@@ -2183,23 +2211,35 @@ int lantern_mem_decoder_decode(
     if (avcodec_send_packet(dec->ctx, dec->pkt) < 0) {
         return -1;
     }
-    int rc = avcodec_receive_frame(dec->ctx, dec->frame);
-    if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) {
+    bool got_frame = false;
+    while (1) {
+        int rc = avcodec_receive_frame(dec->ctx, dec->frame);
+        if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) {
+            break;
+        }
+        if (rc < 0) {
+            if (!got_frame) return -1;
+            break;
+        }
+        av_frame_unref(dec->latest);
+        av_frame_move_ref(dec->latest, dec->frame);
+        got_frame = true;
+    }
+    if (!got_frame) {
         return 0;
     }
-    if (rc < 0) return -1;
 
-    int w = dec->frame->width;
-    int h = dec->frame->height;
+    int w = dec->latest->width;
+    int h = dec->latest->height;
     if (w <= 0 || h <= 0) {
-        av_frame_unref(dec->frame);
+        av_frame_unref(dec->latest);
         return 0;
     }
     int need = w * h * 4;
     if (need > dec->rgba_cap) {
         uint8_t* nb = (uint8_t*)realloc(dec->rgba_buf, (size_t)need);
         if (!nb) {
-            av_frame_unref(dec->frame);
+            av_frame_unref(dec->latest);
             return -1;
         }
         dec->rgba_buf = nb;
@@ -2207,26 +2247,26 @@ int lantern_mem_decoder_decode(
     }
     dec->sws = sws_getCachedContext(
         dec->sws,
-        w, h, (enum AVPixelFormat)dec->frame->format,
+        w, h, (enum AVPixelFormat)dec->latest->format,
         w, h, AV_PIX_FMT_RGBA,
-        SWS_BILINEAR, NULL, NULL, NULL
+        SWS_POINT, NULL, NULL, NULL
     );
     if (!dec->sws) {
-        av_frame_unref(dec->frame);
+        av_frame_unref(dec->latest);
         return -1;
     }
     uint8_t* dst_slices[4] = { dec->rgba_buf, NULL, NULL, NULL };
     int dst_stride[4] = { w * 4, 0, 0, 0 };
     sws_scale(
         dec->sws,
-        (const uint8_t* const*)dec->frame->data,
-        dec->frame->linesize,
+        (const uint8_t* const*)dec->latest->data,
+        dec->latest->linesize,
         0,
         h,
         dst_slices,
         dst_stride
     );
-    av_frame_unref(dec->frame);
+    av_frame_unref(dec->latest);
     *out_rgba = dec->rgba_buf;
     *out_w = w;
     *out_h = h;
@@ -2236,6 +2276,7 @@ int lantern_mem_decoder_decode(
 void lantern_mem_decoder_destroy(LanternMemDecoder* dec) {
     if (!dec) return;
     if (dec->sws) sws_freeContext(dec->sws);
+    if (dec->latest) av_frame_free(&dec->latest);
     if (dec->frame) av_frame_free(&dec->frame);
     if (dec->pkt) av_packet_free(&dec->pkt);
     if (dec->ctx) avcodec_free_context(&dec->ctx);
@@ -2248,6 +2289,8 @@ struct LanternOpusSink {
     SDL_AudioDeviceID dev;
     int channels;
     int sample_rate;
+    bool prebuffering;
+    int16_t stretch_buf[5764 * 2];
 };
 
 LanternOpusSink* lantern_opus_sink_create(int sample_rate, int channels) {
@@ -2269,7 +2312,7 @@ LanternOpusSink* lantern_opus_sink_create(int sample_rate, int channels) {
     want.samples = 480;
     SDL_AudioDeviceID dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
     if (dev != 0) {
-        SDL_PauseAudioDevice(dev, 0);
+        SDL_PauseAudioDevice(dev, 1);
     }
     LanternOpusSink* sink = (LanternOpusSink*)calloc(1, sizeof(LanternOpusSink));
     if (!sink) {
@@ -2281,6 +2324,7 @@ LanternOpusSink* lantern_opus_sink_create(int sample_rate, int channels) {
     sink->dev = dev;
     sink->channels = channels;
     sink->sample_rate = sample_rate;
+    sink->prebuffering = true;
     return sink;
 }
 
@@ -2288,13 +2332,72 @@ void lantern_opus_sink_push(LanternOpusSink* sink, const uint8_t* data, int len)
     if (!sink || !sink->opus || !data || len <= 0 || sink->dev == 0) return;
     int16_t pcm[5760 * 2];
     int samples = opus_decode(sink->opus, data, len, pcm, 5760, 0);
-    if (samples > 0) {
-        Uint32 max_q = (Uint32)(sink->sample_rate * sink->channels * 2 / 8); // ~125ms cap
-        if (SDL_GetQueuedAudioSize(sink->dev) > max_q) {
-            SDL_ClearQueuedAudio(sink->dev);
+    if (samples <= 0) return;
+
+    uint32_t rate = sink->sample_rate > 0 ? (uint32_t)sink->sample_rate : 48000U;
+    uint32_t ch = sink->channels > 0 ? (uint32_t)sink->channels : 2U;
+    uint32_t bytes_per_ms = (rate * ch * 2U) / 1000U;
+    if (bytes_per_ms == 0) bytes_per_ms = 192U;
+
+    uint32_t rtt_var = atomic_load(&g_state.cached_rtt_var_ms);
+    uint32_t jitter_pad = rtt_var * 2U;
+    if (jitter_pad > 25U) jitter_pad = 25U;
+    uint32_t target_ms = 15U + jitter_pad; // 15 ms LAN -> up to 40 ms jittery Wi-Fi/WAN
+
+    Uint32 queued = SDL_GetQueuedAudioSize(sink->dev);
+    if (sink->prebuffering) {
+        if (queued + (Uint32)(samples * (int)ch * 2) >= target_ms * bytes_per_ms) {
+            sink->prebuffering = false;
+            SDL_PauseAudioDevice(sink->dev, 0);
         }
-        SDL_QueueAudio(sink->dev, pcm, (Uint32)(samples * sink->channels * 2));
     }
+
+    if (queued > 100U * bytes_per_ms) {
+        return; // Hard ceiling (>100ms stall) without harsh flush click
+    }
+
+    const int16_t* out_ptr = pcm;
+    int out_samples = samples;
+
+    if (samples > 16 && queued > (target_ms + 20U) * bytes_per_ms) {
+        int mid = samples / 2;
+        memcpy(sink->stretch_buf, pcm, (size_t)mid * (size_t)ch * sizeof(int16_t));
+        for (uint32_t c = 0; c < ch; c++) {
+            int32_t s = ((int32_t)pcm[mid * (int)ch + (int)c] +
+                         (int32_t)pcm[(mid + 1) * (int)ch + (int)c]) / 2;
+            sink->stretch_buf[mid * (int)ch + (int)c] = (int16_t)s;
+        }
+        int tail = samples - mid - 2;
+        if (tail > 0) {
+            memcpy(
+                sink->stretch_buf + (mid + 1) * (int)ch,
+                pcm + (mid + 2) * (int)ch,
+                (size_t)tail * (size_t)ch * sizeof(int16_t)
+            );
+        }
+        out_ptr = sink->stretch_buf;
+        out_samples = samples - 1;
+    } else if (!sink->prebuffering && samples > 16 && queued < 5U * bytes_per_ms) {
+        int mid = samples / 2;
+        memcpy(sink->stretch_buf, pcm, (size_t)(mid + 1) * (size_t)ch * sizeof(int16_t));
+        for (uint32_t c = 0; c < ch; c++) {
+            int32_t s = ((int32_t)pcm[mid * (int)ch + (int)c] +
+                         (int32_t)pcm[(mid + 1) * (int)ch + (int)c]) / 2;
+            sink->stretch_buf[(mid + 1) * (int)ch + (int)c] = (int16_t)s;
+        }
+        int tail = samples - mid - 1;
+        if (tail > 0) {
+            memcpy(
+                sink->stretch_buf + (mid + 2) * (int)ch,
+                pcm + (mid + 1) * (int)ch,
+                (size_t)tail * (size_t)ch * sizeof(int16_t)
+            );
+        }
+        out_ptr = sink->stretch_buf;
+        out_samples = samples + 1;
+    }
+
+    SDL_QueueAudio(sink->dev, out_ptr, (Uint32)(out_samples * (int)ch * 2));
 }
 
 void lantern_opus_sink_destroy(LanternOpusSink* sink) {

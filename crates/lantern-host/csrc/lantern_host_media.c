@@ -1744,12 +1744,17 @@ static void* video_worker_fn(void* arg) {
     uint32_t sec_frames = 0;
     uint32_t seen_format_gen = pw_ctx ? atomic_load(&pw_ctx->format_gen) : 0;
     bool have_real_frame = false;
+    bool has_encoded_once = false;
+    bool force_next_idr = false;
+    uint64_t last_change_us = 0;
+    uint64_t last_emit_us = 0;
 
     int applied_bitrate_kbps = bitrate;
     while (atomic_load(&g_host.session_active)) {
         uint64_t t_start = mono_us();
         bool va_frame_populated = false;
         bool va_direct_mapped = false;
+        bool idr_now = (frame_idx == 1) || force_next_idr || atomic_exchange(&g_host.idr_requested, false);
         AVFrame* fill_target = enc_frame;
         enum AVPixelFormat fill_fmt = (enc->pix_fmt == AV_PIX_FMT_VAAPI) ? AV_PIX_FMT_NV12 : enc->pix_fmt;
 
@@ -1776,6 +1781,16 @@ static void* video_worker_fn(void* arg) {
 
             bool has_new_pw = (pw_ctx->dmabuf_fd >= 0) ||
                               (pw_ctx->frame_updated && pw_ctx->frame_buf && pw_ctx->frame_w > 0 && pw_ctx->frame_h > 0);
+            if (has_new_pw) {
+                last_change_us = t_start;
+            } else if (!idr_now) {
+                idr_now = atomic_exchange(&g_host.idr_requested, false);
+            }
+            if (!g_host.cfg.synthetic && !has_new_pw && has_encoded_once && !idr_now &&
+                (t_start - last_change_us) >= 100000ULL && (t_start - last_emit_us) < 750000ULL) {
+                pthread_mutex_unlock(&pw_ctx->frame_lock);
+                continue;
+            }
             if (!has_new_pw && have_real_frame && enc_frame->buf[0] != NULL) {
                 pthread_mutex_unlock(&pw_ctx->frame_lock);
                 va_frame_populated = true;
@@ -2158,16 +2173,34 @@ static void* video_worker_fn(void* arg) {
             enc_frame->colorspace = AVCOL_SPC_BT2020_NCL;
             enc_frame->color_range = AVCOL_RANGE_MPEG;
         }
-        if (atomic_exchange(&g_host.idr_requested, false) || frame_idx == 1) {
+        if (idr_now) {
             enc_frame->pict_type = AV_PICTURE_TYPE_I;
             enc_frame->flags |= AV_FRAME_FLAG_KEY;
         } else {
             enc_frame->pict_type = AV_PICTURE_TYPE_NONE;
             enc_frame->flags &= ~AV_FRAME_FLAG_KEY;
         }
+        force_next_idr = false;
 
         int want_kbps = atomic_load(&g_host.target_bitrate_kbps);
         if (want_kbps > 0 && want_kbps != applied_bitrate_kbps) {
+            if (enc->pix_fmt == AV_PIX_FMT_VAAPI && abs(want_kbps - applied_bitrate_kbps) * 5 >= applied_bitrate_kbps) {
+                AVBufferRef* new_dev = NULL;
+                AVBufferRef* new_frames = NULL;
+                AVCodecContext* new_enc = open_video_encoder_vaapi(
+                    w, h, fps, want_kbps, g_host.video_format, &new_dev, &new_frames
+                );
+                if (new_enc) {
+                    avcodec_free_context(&enc);
+                    if (va_frames_ctx) av_buffer_unref(&va_frames_ctx);
+                    if (va_dev_ctx) av_buffer_unref(&va_dev_ctx);
+                    enc = new_enc;
+                    va_dev_ctx = new_dev;
+                    va_frames_ctx = new_frames;
+                    have_real_frame = false;
+                    force_next_idr = true;
+                }
+            }
             enc->bit_rate = (int64_t)want_kbps * 1000LL;
             enc->rc_max_rate = enc->bit_rate;
             int vbv_frames = (atomic_load(&g_host.net_profile) == 1) ? 2 : 4;
@@ -2192,6 +2225,8 @@ static void* video_worker_fn(void* arg) {
                 if (enc->codec->id == AV_CODEC_ID_HEVC) actual_codec = 1;
                 else if (enc->codec->id == AV_CODEC_ID_AV1) actual_codec = 2;
                 emit_web_frame(1, is_idr ? 1 : 0, actual_codec, t_start, pkt->data, (uint32_t)pkt->size);
+                has_encoded_once = true;
+                last_emit_us = t_start;
                 if (g_host.video_peer_ready) {
                     send_video_frame_fec_fast(&scratch, pkt->data, (size_t)pkt->size, is_idr, frame_idx, &lowseq, tenth_ms, rtp_ts);
                 }
@@ -2333,6 +2368,9 @@ static void* audio_worker_fn(void* arg) {
         return NULL;
     }
     opus_multistream_encoder_ctl(opus_ms, OPUS_SET_BITRATE(opus_bps));
+    opus_multistream_encoder_ctl(opus_ms, OPUS_SET_DTX(1));
+    opus_multistream_encoder_ctl(opus_ms, OPUS_SET_INBAND_FEC(1));
+    opus_multistream_encoder_ctl(opus_ms, OPUS_SET_PACKET_LOSS_PERC(5));
 
     reed_solomon* rs = reed_solomon_new(RTPA_DATA_SHARDS, RTPA_FEC_SHARDS);
     static const unsigned char openfec_parity[8] = {0x77, 0x40, 0x38, 0x0e, 0xc7, 0xa7, 0x0d, 0x6c};
@@ -2357,6 +2395,7 @@ static void* audio_worker_fn(void* arg) {
     fec_pkt.fecHeader.payloadType = 97;
 
     uint64_t last_pa_retry_us = mono_us();
+    uint64_t last_audio_emit_us = 0;
     while (atomic_load(&g_host.session_active)) {
         uint64_t t0 = mono_us();
         if (!g_host.cfg.synthetic && !pa && t0 - last_pa_retry_us >= 2000000ULL) {
@@ -2388,7 +2427,11 @@ static void* audio_worker_fn(void* arg) {
 
         int encoded = opus_multistream_encode(opus_ms, pcm, 240, opus_out, sizeof(opus_out));
         if (encoded > 0) {
-            emit_web_frame(2, 0, 0, t0, opus_out, (uint32_t)encoded);
+            bool suppress_dtx = (!g_host.cfg.synthetic && encoded <= 2 && (t0 - last_audio_emit_us) < 1000000ULL);
+            if (!suppress_dtx) {
+                emit_web_frame(2, 0, 0, t0, opus_out, (uint32_t)encoded);
+                last_audio_emit_us = t0;
+            }
             if (!g_host.audio_peer_ready) {
                 seq++;
                 rtp_ts += 5;
@@ -3287,7 +3330,7 @@ int lantern_host_start_web_stream(int width, int height, int fps, int bitrate_kb
     if (nh < 240) nh = 240; else if (nh > 4320) nh = 4320;
     if (nfps < 15) nfps = 15; else if (nfps > 240) nfps = 240;
     if (nb < 500) nb = 500; else if (nb > 150000) nb = 150000;
-    int nfmt = (video_fmt == 1) ? 1 : 0;
+    int nfmt = (video_fmt == 2) ? 2 : ((video_fmt == 1) ? 1 : 0);
     if (atomic_load(&g_host.session_active) && !g_host.web_stream_only) {
         atomic_store(&g_host.idr_requested, true);
         pthread_mutex_unlock(&g_host.lock);

@@ -465,8 +465,6 @@ typedef struct WinCaptureCtx {
     ID3D11Texture2D* staging;
     int cap_w;
     int cap_h;
-    uint8_t* bgra_buf;
-    int bgra_stride;
 
     HDC hdc_screen;
     HDC hdc_mem;
@@ -483,7 +481,6 @@ static void destroy_win_capture(WinCaptureCtx* cap) {
     if (cap->hbmp) { DeleteObject(cap->hbmp); cap->hbmp = NULL; }
     if (cap->hdc_mem) { DeleteDC(cap->hdc_mem); cap->hdc_mem = NULL; }
     if (cap->hdc_screen) { ReleaseDC(NULL, cap->hdc_screen); cap->hdc_screen = NULL; }
-    free(cap->bgra_buf);
     memset(cap, 0, sizeof(*cap));
 }
 
@@ -508,10 +505,8 @@ static bool init_win_gdi_fallback(WinCaptureCtx* cap) {
     SelectObject(cap->hdc_mem, cap->hbmp);
     cap->cap_w = w;
     cap->cap_h = h;
-    cap->bgra_stride = w * 4;
-    cap->bgra_buf = (uint8_t*)malloc((size_t)cap->bgra_stride * (size_t)h);
     cap->use_dxgi = false;
-    return cap->bgra_buf != NULL;
+    return true;
 }
 
 static bool init_win_capture(WinCaptureCtx* cap) {
@@ -577,23 +572,43 @@ static bool init_win_capture(WinCaptureCtx* cap) {
         return init_win_gdi_fallback(cap);
     }
 
-    cap->bgra_stride = cap->cap_w * 4;
-    cap->bgra_buf = (uint8_t*)malloc((size_t)cap->bgra_stride * (size_t)cap->cap_h);
-    if (!cap->bgra_buf) {
-        destroy_win_capture(cap);
-        return false;
-    }
     cap->use_dxgi = true;
     return true;
 }
 
-static bool grab_win_frame(WinCaptureCtx* cap) {
-    if (!cap->bgra_buf) return false;
+static bool grab_win_frame_to_yuv(
+    WinCaptureCtx* cap,
+    struct SwsContext** sws,
+    int* sws_w,
+    int* sws_h,
+    AVFrame* yuv,
+    int dst_w,
+    int dst_h,
+    bool* frame_changed
+) {
+    *frame_changed = false;
     if (!cap->use_dxgi) {
+        if (!cap->dib_bits) return false;
         if (!BitBlt(cap->hdc_mem, 0, 0, cap->cap_w, cap->cap_h, cap->hdc_screen, 0, 0, SRCCOPY | CAPTUREBLT)) {
             return false;
         }
-        memcpy(cap->bgra_buf, cap->dib_bits, (size_t)cap->bgra_stride * (size_t)cap->cap_h);
+        if (!*sws || *sws_w != cap->cap_w || *sws_h != cap->cap_h) {
+            if (*sws) sws_freeContext(*sws);
+            *sws = sws_getContext(
+                cap->cap_w, cap->cap_h, AV_PIX_FMT_BGRA,
+                dst_w, dst_h, AV_PIX_FMT_YUV420P,
+                SWS_FAST_BILINEAR, NULL, NULL, NULL
+            );
+            *sws_w = cap->cap_w;
+            *sws_h = cap->cap_h;
+        }
+        if (*sws) {
+            av_frame_make_writable(yuv);
+            const uint8_t* src_slices[4] = {(const uint8_t*)cap->dib_bits, NULL, NULL, NULL};
+            int src_strides[4] = {cap->cap_w * 4, 0, 0, 0};
+            sws_scale(*sws, src_slices, src_strides, 0, cap->cap_h, yuv->data, yuv->linesize);
+            *frame_changed = true;
+        }
         return true;
     }
 
@@ -601,7 +616,8 @@ static bool grab_win_frame(WinCaptureCtx* cap) {
     IDXGIResource* res = NULL;
     HRESULT hr = cap->dup->lpVtbl->AcquireNextFrame(cap->dup, 4, &fi, &res);
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-        return true; // Reuse latest frame cleanly
+        *frame_changed = false;
+        return true;
     }
     if (FAILED(hr) || !res) {
         destroy_win_capture(cap);
@@ -614,11 +630,22 @@ static bool grab_win_frame(WinCaptureCtx* cap) {
         cap->dev_ctx->lpVtbl->CopyResource(cap->dev_ctx, (ID3D11Resource*)cap->staging, (ID3D11Resource*)tex);
         D3D11_MAPPED_SUBRESOURCE mapped = {0};
         if (SUCCEEDED(cap->dev_ctx->lpVtbl->Map(cap->dev_ctx, (ID3D11Resource*)cap->staging, 0, D3D11_MAP_READ, 0, &mapped))) {
-            int row_bytes = cap->cap_w * 4;
-            for (int y = 0; y < cap->cap_h; y++) {
-                memcpy(cap->bgra_buf + (size_t)y * (size_t)cap->bgra_stride,
-                       (const uint8_t*)mapped.pData + (size_t)y * (size_t)mapped.RowPitch,
-                       (size_t)row_bytes);
+            if (!*sws || *sws_w != cap->cap_w || *sws_h != cap->cap_h) {
+                if (*sws) sws_freeContext(*sws);
+                *sws = sws_getContext(
+                    cap->cap_w, cap->cap_h, AV_PIX_FMT_BGRA,
+                    dst_w, dst_h, AV_PIX_FMT_YUV420P,
+                    SWS_FAST_BILINEAR, NULL, NULL, NULL
+                );
+                *sws_w = cap->cap_w;
+                *sws_h = cap->cap_h;
+            }
+            if (*sws && mapped.pData) {
+                av_frame_make_writable(yuv);
+                const uint8_t* src_slices[4] = {(const uint8_t*)mapped.pData, NULL, NULL, NULL};
+                int src_strides[4] = {(int)mapped.RowPitch, 0, 0, 0};
+                sws_scale(*sws, src_slices, src_strides, 0, cap->cap_h, yuv->data, yuv->linesize);
+                *frame_changed = true;
             }
             cap->dev_ctx->lpVtbl->Unmap(cap->dev_ctx, (ID3D11Resource*)cap->staging, 0);
         }
@@ -858,66 +885,86 @@ static void draw_synthetic_frame_bgra(uint8_t* dst, int stride, int w, int h, ui
     }
 }
 
-static void* video_worker_fn(void* arg) {
-    (void)arg;
-    int w = g_host.width;
-    int h = g_host.height;
-    int fps = g_host.fps;
-    int kbps = g_host.bitrate_kbps;
-    bool want_hevc = (g_host.video_format == 1);
+static void apply_win_encoder_opts(AVCodecContext* ctx, const char* name) {
+    if (!ctx || !name) return;
+    if (strstr(name, "nvenc")) {
+        av_opt_set(ctx->priv_data, "preset", "p1", 0);
+        av_opt_set(ctx->priv_data, "tune", "ull", 0);
+        av_opt_set(ctx->priv_data, "rc", "vbr", 0);
+        av_opt_set(ctx->priv_data, "cq", "22", 0);
+        av_opt_set(ctx->priv_data, "zerolatency", "1", 0);
+        av_opt_set(ctx->priv_data, "delay", "0", 0);
+        av_opt_set(ctx->priv_data, "rc-lookahead", "0", 0);
+        av_opt_set(ctx->priv_data, "forced-idr", "1", 0);
+        av_opt_set(ctx->priv_data, "no-scenecut", "1", 0);
+        av_opt_set(ctx->priv_data, "b_ref_mode", "0", 0);
+        av_opt_set(ctx->priv_data, "spatial_aq", "0", 0);
+        av_opt_set(ctx->priv_data, "temporal_aq", "0", 0);
+        av_opt_set(ctx->priv_data, "intra-refresh", "1", 0);
+        av_opt_set(ctx->priv_data, "single-slice-intra-refresh", "1", 0);
+    } else if (strstr(name, "qsv")) {
+        av_opt_set(ctx->priv_data, "async_depth", "1", 0);
+        av_opt_set(ctx->priv_data, "low_delay_brc", "1", 0);
+        av_opt_set(ctx->priv_data, "preset", "veryfast", 0);
+    } else if (strstr(name, "amf")) {
+        av_opt_set(ctx->priv_data, "usage", "ultralowlatency", 0);
+        av_opt_set(ctx->priv_data, "rc", "vbr_latency", 0);
+        av_opt_set(ctx->priv_data, "quality", "speed", 0);
+    } else if (strstr(name, "_mf")) {
+        av_opt_set(ctx->priv_data, "scenario", "live_streaming", 0);
+    } else if (strstr(name, "libx264")) {
+        av_opt_set(ctx->priv_data, "preset", "ultrafast", 0);
+        av_opt_set(ctx->priv_data, "tune", "zerolatency", 0);
+        av_opt_set(ctx->priv_data, "x264-params", "intra-refresh=1:sliced-threads=1", 0);
+    } else if (strstr(name, "libx265")) {
+        av_opt_set(ctx->priv_data, "preset", "ultrafast", 0);
+        av_opt_set(ctx->priv_data, "tune", "zerolatency", 0);
+    }
+}
 
-    const char* hevc_names[] = {"hevc_nvenc", "hevc_amf", "hevc_qsv", "libx265", "hevc_mf", NULL};
-    const char* h264_names[] = {"h264_nvenc", "h264_amf", "h264_qsv", "libx264", "h264_mf", NULL};
-    const char* synth_hevc_names[] = {"libx265", "hevc_mf", NULL};
-    const char* synth_h264_names[] = {"libx264", "h264_mf", NULL};
-    const char** list = g_host.cfg.synthetic
-        ? (want_hevc ? synth_hevc_names : synth_h264_names)
-        : (want_hevc ? hevc_names : h264_names);
+static AVCodecContext* open_win_video_encoder(
+    int w, int h, int fps, int kbps, int video_fmt, bool synthetic, bool* is_hw_out
+) {
+    static const char* h264_names[] = {"h264_nvenc", "h264_amf", "h264_qsv", "libx264", "h264_mf", NULL};
+    static const char* hevc_names[] = {"hevc_nvenc", "hevc_amf", "hevc_qsv", "libx265", "hevc_mf", NULL};
+    static const char* av1_names[] = {"av1_nvenc", "av1_amf", "av1_qsv", "hevc_nvenc", "hevc_amf", "hevc_qsv", "h264_nvenc", "libx264", NULL};
+    static const char* synth_h264_names[] = {"libx264", "h264_mf", NULL};
+    static const char* synth_hevc_names[] = {"libx265", "hevc_mf", NULL};
+    const char** list = synthetic
+        ? (video_fmt == 1 ? synth_hevc_names : synth_h264_names)
+        : (video_fmt == 2 ? av1_names : (video_fmt == 1 ? hevc_names : h264_names));
 
-    const AVCodec* codec = NULL;
-    bool is_hw = false;
     for (int i = 0; list[i]; i++) {
         const AVCodec* c = avcodec_find_encoder_by_name(list[i]);
         if (!c) continue;
-        AVCodecContext* probe = avcodec_alloc_context3(c);
-        if (!probe) continue;
-        probe->width = w;
-        probe->height = h;
-        probe->time_base = (AVRational){1, fps};
-        probe->framerate = (AVRational){fps, 1};
-        probe->pix_fmt = AV_PIX_FMT_YUV420P;
-        probe->bit_rate = (int64_t)kbps * 1000LL;
-        probe->rc_max_rate = probe->bit_rate;
-        probe->rc_buffer_size = (int)(probe->bit_rate / fps) * 3;
-        probe->gop_size = fps * 2;
-        probe->max_b_frames = 0;
-        probe->flags |= AV_CODEC_FLAG_LOW_DELAY;
-        if (strstr(list[i], "nvenc")) {
-            av_opt_set(probe->priv_data, "preset", "p1", 0);
-            av_opt_set(probe->priv_data, "tune", "ull", 0);
-            av_opt_set(probe->priv_data, "rc", "cbr", 0);
-        } else if (strstr(list[i], "libx264") || strstr(list[i], "libx265")) {
-            av_opt_set(probe->priv_data, "preset", "ultrafast", 0);
-            av_opt_set(probe->priv_data, "tune", "zerolatency", 0);
+        AVCodecContext* ctx = avcodec_alloc_context3(c);
+        if (!ctx) continue;
+        ctx->width = w;
+        ctx->height = h;
+        ctx->time_base = (AVRational){1, fps};
+        ctx->framerate = (AVRational){fps, 1};
+        ctx->pix_fmt = AV_PIX_FMT_YUV420P;
+        ctx->bit_rate = (int64_t)kbps * 1000LL;
+        ctx->rc_max_rate = ctx->bit_rate;
+        int vbv = (int)(ctx->bit_rate / fps) * 2;
+        ctx->rc_buffer_size = vbv > 65536 ? vbv : 65536;
+        ctx->gop_size = fps * 2;
+        ctx->max_b_frames = 0;
+        ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+        apply_win_encoder_opts(ctx, list[i]);
+        if (avcodec_open2(ctx, c, NULL) == 0) {
+            if (is_hw_out) *is_hw_out = (strstr(list[i], "libx") == NULL);
+            return ctx;
         }
-        if (avcodec_open2(probe, c, NULL) == 0) {
-            codec = c;
-            is_hw = (strstr(list[i], "libx") == NULL);
-            avcodec_free_context(&probe);
-            break;
-        }
-        avcodec_free_context(&probe);
+        avcodec_free_context(&ctx);
     }
 
-    if (!codec) {
-        codec = avcodec_find_encoder(want_hevc ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264);
-    }
-    if (!codec) {
-        atomic_store(&g_host.session_active, false);
-        return NULL;
-    }
-
-    AVCodecContext* ctx = avcodec_alloc_context3(codec);
+    enum AVCodecID cid = (video_fmt == 2) ? AV_CODEC_ID_AV1 : ((video_fmt == 1) ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264);
+    const AVCodec* fallback = avcodec_find_encoder(cid);
+    if (!fallback && cid == AV_CODEC_ID_AV1) fallback = avcodec_find_encoder(AV_CODEC_ID_H264);
+    if (!fallback) return NULL;
+    AVCodecContext* ctx = avcodec_alloc_context3(fallback);
+    if (!ctx) return NULL;
     ctx->width = w;
     ctx->height = h;
     ctx->time_base = (AVRational){1, fps};
@@ -925,21 +972,30 @@ static void* video_worker_fn(void* arg) {
     ctx->pix_fmt = AV_PIX_FMT_YUV420P;
     ctx->bit_rate = (int64_t)kbps * 1000LL;
     ctx->rc_max_rate = ctx->bit_rate;
-    ctx->rc_buffer_size = (int)(ctx->bit_rate / fps) * 3;
+    int vbv = (int)(ctx->bit_rate / fps) * 2;
+    ctx->rc_buffer_size = vbv > 65536 ? vbv : 65536;
     ctx->gop_size = fps * 2;
     ctx->max_b_frames = 0;
     ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
-    if (codec->name && strstr(codec->name, "nvenc")) {
-        av_opt_set(ctx->priv_data, "preset", "p1", 0);
-        av_opt_set(ctx->priv_data, "tune", "ull", 0);
-        av_opt_set(ctx->priv_data, "rc", "cbr", 0);
-    } else if (codec->name && (strstr(codec->name, "libx264") || strstr(codec->name, "libx265"))) {
-        av_opt_set(ctx->priv_data, "preset", "ultrafast", 0);
-        av_opt_set(ctx->priv_data, "tune", "zerolatency", 0);
-    }
-
-    if (avcodec_open2(ctx, codec, NULL) < 0) {
+    if (fallback->name) apply_win_encoder_opts(ctx, fallback->name);
+    if (avcodec_open2(ctx, fallback, NULL) < 0) {
         avcodec_free_context(&ctx);
+        return NULL;
+    }
+    if (is_hw_out) *is_hw_out = (!fallback->name || strstr(fallback->name, "libx") == NULL);
+    return ctx;
+}
+
+static void* video_worker_fn(void* arg) {
+    (void)arg;
+    int w = g_host.width;
+    int h = g_host.height;
+    int fps = g_host.fps;
+    int kbps = g_host.bitrate_kbps;
+
+    bool is_hw = false;
+    AVCodecContext* ctx = open_win_video_encoder(w, h, fps, kbps, g_host.video_format, g_host.cfg.synthetic, &is_hw);
+    if (!ctx) {
         atomic_store(&g_host.session_active, false);
         return NULL;
     }
@@ -973,6 +1029,10 @@ static void* video_worker_fn(void* arg) {
     uint64_t fps_win_t0 = mono_us();
     uint32_t fps_win_cnt = 0;
     int last_kbps = kbps;
+    bool has_encoded_once = false;
+    bool force_next_idr = false;
+    uint64_t last_change_us = 0;
+    uint64_t last_emit_us = 0;
     bool timer_hi = (timeBeginPeriod(1) == TIMERR_NOERROR);
 
     while (atomic_load(&g_host.session_active)) {
@@ -982,43 +1042,68 @@ static void* video_worker_fn(void* arg) {
         int abr = atomic_load(&g_host.target_bitrate_kbps);
         int desired = req_web > 0 ? req_web : (abr > 0 ? abr : last_kbps);
         if (desired != last_kbps && desired >= 500) {
+            bool need_reopen = ctx->codec && ctx->codec->name &&
+                (strstr(ctx->codec->name, "amf") || strstr(ctx->codec->name, "qsv") || strstr(ctx->codec->name, "_mf"));
+            if (need_reopen && abs(desired - last_kbps) * 5 >= last_kbps) {
+                bool next_hw = is_hw;
+                AVCodecContext* new_ctx = open_win_video_encoder(
+                    w, h, fps, desired, g_host.video_format, g_host.cfg.synthetic, &next_hw
+                );
+                if (new_ctx) {
+                    avcodec_free_context(&ctx);
+                    ctx = new_ctx;
+                    is_hw = next_hw;
+                    atomic_store(&g_host.telem_hw_active, is_hw);
+                    force_next_idr = true;
+                }
+            }
             ctx->bit_rate = (int64_t)desired * 1000LL;
             ctx->rc_max_rate = ctx->bit_rate;
-            ctx->rc_buffer_size = (int)(ctx->bit_rate / fps) * 3;
+            int vbv = (int)(ctx->bit_rate / fps) * 2;
+            ctx->rc_buffer_size = vbv > 65536 ? vbv : 65536;
             last_kbps = desired;
             atomic_store(&g_host.telem_bitrate_kbps, (unsigned)desired);
         }
 
-        const uint8_t* src_bgra = NULL;
-        int src_w = w, src_h = h, src_stride = w * 4;
-        if (cap_ok && grab_win_frame(&cap)) {
-            src_bgra = cap.bgra_buf;
-            src_w = cap.cap_w;
-            src_h = cap.cap_h;
-            src_stride = cap.bgra_stride;
+        bool idr_now = (frame_idx == 0 || force_next_idr || atomic_exchange(&g_host.idr_requested, false));
+        bool frame_changed = false;
+        if (cap_ok) {
+            if (!grab_win_frame_to_yuv(&cap, &sws, &sws_w, &sws_h, yuv, w, h, &frame_changed)) {
+                frame_changed = false;
+            }
         } else if (synth_buf) {
             draw_synthetic_frame_bgra(synth_buf, w * 4, w, h, frame_idx);
-            src_bgra = synth_buf;
-        }
-        if (src_bgra) {
-            if (!sws || sws_w != src_w || sws_h != src_h) {
+            if (!sws || sws_w != w || sws_h != h) {
                 if (sws) sws_freeContext(sws);
-                sws = sws_getContext(src_w, src_h, AV_PIX_FMT_BGRA, w, h, AV_PIX_FMT_YUV420P, SWS_BILINEAR, NULL, NULL, NULL);
-                sws_w = src_w;
-                sws_h = src_h;
+                sws = sws_getContext(w, h, AV_PIX_FMT_BGRA, w, h, AV_PIX_FMT_YUV420P, SWS_FAST_BILINEAR, NULL, NULL, NULL);
+                sws_w = w;
+                sws_h = h;
             }
             if (sws) {
                 av_frame_make_writable(yuv);
-                const uint8_t* src_slices[4] = {src_bgra, NULL, NULL, NULL};
-                int src_strides[4] = {src_stride, 0, 0, 0};
-                sws_scale(sws, src_slices, src_strides, 0, src_h, yuv->data, yuv->linesize);
+                const uint8_t* src_slices[4] = {synth_buf, NULL, NULL, NULL};
+                int src_strides[4] = {w * 4, 0, 0, 0};
+                sws_scale(sws, src_slices, src_strides, 0, h, yuv->data, yuv->linesize);
+                frame_changed = true;
+            }
+        }
+
+        if (frame_changed) {
+            last_change_us = t_start;
+        }
+        if (!g_host.cfg.synthetic && cap_ok && !frame_changed && has_encoded_once && !idr_now) {
+            if ((t_start - last_change_us) >= 100000ULL && (t_start - last_emit_us) < 750000ULL) {
+                uint64_t spent = mono_us() - t_start;
+                if (spent < period_us) {
+                    sleep_us_precise(period_us - spent);
+                }
+                continue;
             }
         }
 
         yuv->pts = frame_idx;
-        yuv->pict_type = (frame_idx == 0 || atomic_exchange(&g_host.idr_requested, false))
-            ? AV_PICTURE_TYPE_I
-            : AV_PICTURE_TYPE_NONE;
+        yuv->pict_type = idr_now ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+        force_next_idr = false;
 
         if (avcodec_send_frame(ctx, yuv) == 0) {
             while (avcodec_receive_packet(ctx, pkt) == 0) {
@@ -1027,7 +1112,12 @@ static void* video_worker_fn(void* arg) {
                 bool is_idr = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
                 if (is_idr) atomic_store(&g_host.last_idr_frame_idx, frame_idx);
 
-                emit_web_frame(1, is_idr ? 1 : 0, want_hevc ? 1U : 0U, t_enc, pkt->data, (uint32_t)pkt->size);
+                uint32_t actual_codec = (ctx->codec && ctx->codec->id == AV_CODEC_ID_AV1)
+                    ? 2U
+                    : ((ctx->codec && ctx->codec->id == AV_CODEC_ID_HEVC) ? 1U : 0U);
+                emit_web_frame(1, is_idr ? 1 : 0, actual_codec, t_enc, pkt->data, (uint32_t)pkt->size);
+                has_encoded_once = true;
+                last_emit_us = t_start;
 
                 if (g_host.video_peer_ready && !g_host.cfg.synthetic) {
                     // On headless synthetic Windows hosts keep full FEC pipeline ready too
@@ -1144,7 +1234,7 @@ static bool init_wasapi_loopback(WinWasapiCtx* w) {
         w->is_float = (memcmp(&ext->SubFormat, &LANTERN_SUBTYPE_IEEE_FLOAT, sizeof(GUID)) == 0);
     }
 
-    REFERENCE_TIME hns_req = 200000; // 20 ms
+    REFERENCE_TIME hns_req = 100000; // 10 ms
     hr = w->audio_client->lpVtbl->Initialize(
         w->audio_client, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
         hns_req, 0, w->mix_fmt, NULL
@@ -1198,6 +1288,9 @@ static void* audio_worker_fn(void* arg) {
         return NULL;
     }
     opus_multistream_encoder_ctl(opus_ms, OPUS_SET_BITRATE(ch > 2 ? 256000 : 96000));
+    opus_multistream_encoder_ctl(opus_ms, OPUS_SET_DTX(1));
+    opus_multistream_encoder_ctl(opus_ms, OPUS_SET_INBAND_FEC(1));
+    opus_multistream_encoder_ctl(opus_ms, OPUS_SET_PACKET_LOSS_PERC(5));
 
     WinWasapiCtx wasapi;
     if (!g_host.cfg.synthetic) {
@@ -1219,6 +1312,7 @@ static void* audio_worker_fn(void* arg) {
     uint16_t seq = 0;
     uint32_t rtp_ts = 0;
     int max_shard_bytes = 0;
+    uint64_t last_audio_emit_us = 0;
     bool encrypt_audio = (g_host.encryption_enabled & SS_ENC_AUDIO) != 0;
     EVP_CIPHER_CTX* cbc_ctx = NULL;
 
@@ -1270,6 +1364,11 @@ static void* audio_worker_fn(void* arg) {
                 }
                 wasapi.cap_client->lpVtbl->ReleaseBuffer(wasapi.cap_client, frames_avail);
             }
+            if (ring_frames > 720) {
+                int drop = ring_frames - 240;
+                memmove(ring, ring + drop * ch, 240U * (size_t)ch * sizeof(int16_t));
+                ring_frames = 240;
+            }
             if (ring_frames >= 240) {
                 memcpy(pcm, ring, 240 * (size_t)ch * sizeof(int16_t));
                 int rem = ring_frames - 240;
@@ -1283,7 +1382,11 @@ static void* audio_worker_fn(void* arg) {
         }
         int encoded = opus_multistream_encode(opus_ms, pcm, 240, opus_out, sizeof(opus_out));
         if (encoded > 0) {
-            emit_web_frame(2, 0, 0, t0, opus_out, (uint32_t)encoded);
+            bool suppress_dtx = (!g_host.cfg.synthetic && encoded <= 2 && (t0 - last_audio_emit_us) < 1000000ULL);
+            if (!suppress_dtx) {
+                emit_web_frame(2, 0, 0, t0, opus_out, (uint32_t)encoded);
+                last_audio_emit_us = t0;
+            }
             if (g_host.audio_peer_ready) {
                 int slot = seq % RTPA_DATA_SHARDS;
                 int out_len = encoded;
@@ -1355,6 +1458,13 @@ static void dispatch_control_msg(EVP_CIPHER_CTX** cbc_ctx, bool from_encrypted, 
         uint32_t lost = read_le32(payload);
         if (lost > 0) {
             atomic_store(&g_host.dynamic_fec_pct, 25);
+        } else {
+            unsigned cur = atomic_load(&g_host.dynamic_fec_pct);
+            unsigned base_fec = g_host.cfg.fec_percentage > 0 ? (unsigned)g_host.cfg.fec_percentage : 0U;
+            if (cur > base_fec) {
+                unsigned next_fec = (cur > base_fec + 5U) ? (cur - 5U) : base_fec;
+                atomic_store(&g_host.dynamic_fec_pct, next_fec);
+            }
         }
     } else if (type == IDX_INPUT_DATA && len >= 4) {
         if (from_encrypted) {
@@ -1824,7 +1934,9 @@ void lantern_host_get_telemetry(LanternHostTelemetry* out) {
 
 int lantern_host_probe_codecs(void) {
     int mask = 0x0001 | 0x0100; // H264 + HEVC available via HW or x264/x265 fallback
-    if (avcodec_find_encoder_by_name("av1_nvenc") || avcodec_find_encoder_by_name("av1_amf")) {
+    if (avcodec_find_encoder_by_name("av1_nvenc") ||
+        avcodec_find_encoder_by_name("av1_amf") ||
+        avcodec_find_encoder_by_name("av1_qsv")) {
         mask |= 0x10000;
     }
     return mask;
@@ -1843,7 +1955,7 @@ int lantern_host_start_web_stream(int width, int height, int fps, int bitrate_kb
     g_host.height = (height >= 240 && height <= 4320) ? height : 720;
     g_host.fps = (fps >= 15 && fps <= 240) ? fps : 60;
     g_host.bitrate_kbps = (bitrate_kbps >= 500 && bitrate_kbps <= 150000) ? bitrate_kbps : 12000;
-    g_host.video_format = (video_fmt == 1) ? 1 : 0;
+    g_host.video_format = (video_fmt == 2) ? 2 : ((video_fmt == 1) ? 1 : 0);
     g_host.audio_channels = 2;
     int rc = start_active_media_ex(true);
     pthread_mutex_unlock(&g_host.lock);

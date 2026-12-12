@@ -678,6 +678,9 @@ static PwCaptureCtx* start_pipewire_capture_from_fd(
 
     uint8_t pod_buf[1024];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
+    uint32_t req_w = (g_host.width > 0) ? (uint32_t)g_host.width : 1920u;
+    uint32_t req_h = (g_host.height > 0) ? (uint32_t)g_host.height : 1080u;
+    uint32_t req_fps = (g_host.fps > 0) ? (uint32_t)g_host.fps : 60u;
     const struct spa_pod* params[1];
     params[0] = (const struct spa_pod*)spa_pod_builder_add_object(
         &b,
@@ -689,9 +692,9 @@ static PwCaptureCtx* start_pipewire_capture_from_fd(
             SPA_VIDEO_FORMAT_RGBx, SPA_VIDEO_FORMAT_RGBA, SPA_VIDEO_FORMAT_NV12,
             SPA_VIDEO_FORMAT_xBGR_210LE),
         SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(
-            &SPA_RECTANGLE(1920, 1080), &SPA_RECTANGLE(64, 64), &SPA_RECTANGLE(7680, 4320)),
+            &SPA_RECTANGLE(req_w, req_h), &SPA_RECTANGLE(64, 64), &SPA_RECTANGLE(7680, 4320)),
         SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(
-            &SPA_FRACTION(120, 1), &SPA_FRACTION(0, 1), &SPA_FRACTION(240, 1))
+            &SPA_FRACTION(req_fps, 1), &SPA_FRACTION(0, 1), &SPA_FRACTION(240, 1))
     );
 
     pw_stream_connect(
@@ -830,7 +833,8 @@ static void fill_synthetic_frame(AVFrame* frame, enum AVPixelFormat fmt, int w, 
 static void apply_nvenc_ull_opts(AVCodecContext* ctx) {
     av_opt_set(ctx->priv_data, "preset", "p1", 0);
     av_opt_set(ctx->priv_data, "tune", "ull", 0);
-    av_opt_set(ctx->priv_data, "rc", "cbr", 0);
+    av_opt_set(ctx->priv_data, "rc", "vbr", 0);
+    av_opt_set(ctx->priv_data, "cq", "22", 0);
     av_opt_set(ctx->priv_data, "zerolatency", "1", 0);
     av_opt_set(ctx->priv_data, "delay", "0", 0);
     av_opt_set(ctx->priv_data, "forced-idr", "1", 0);
@@ -983,7 +987,7 @@ static AVCodecContext* open_video_encoder_vaapi(
         ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
 
         av_opt_set(ctx->priv_data, "rc_mode", "CBR", 0);
-        av_opt_set(ctx->priv_data, "async_depth", "2", 0);
+        av_opt_set(ctx->priv_data, "async_depth", "1", 0);
         if (strstr(names[i], "h264_vaapi")) {
             av_opt_set(ctx->priv_data, "quality", "8", 0);
         }
